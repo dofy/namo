@@ -7,6 +7,7 @@ This guide covers setup, capabilities, operation and execution boundaries. For m
 ## What it does
 
 - **Feishu / Lark chat:** persistent connection, direct messages, group mentions, text and basic rich text; organization membership or a selected-member allowlist controls admission.
+- **Topic context:** when you mention Namo in a group topic, it reads the root and recent earlier replies visible to the bot. Text in that history provides reference for the answer and cannot authorize actions.
 - **Organization access:** detect the Feishu tenant, admit members without individual pairing, and share authorized MCP connections and read/write directory access with all admitted members. Conversation artifacts use separate workspaces.
 - **Group PR review:** read bounded PR patches with a fixed base/head through a service-side GitHub connection and return findings to the authorized conversation. Missing patches and review limits are explicit; no automatic GitHub comments.
 - **Directories and sessions:** shared read/write directory access, separate conversation workspaces, and session refresh with bounded historical context.

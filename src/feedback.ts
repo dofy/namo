@@ -1,18 +1,22 @@
 import type { Store } from './store.js';
 import type { Sender } from './engine.js';
 import type { Task } from './tasks.js';
-import { renderTaskCard, taskTitleSummary } from './cards.js';
+import { isDeepStrictEqual } from 'node:util';
+import { renderTaskCard, sharedProgressCard, taskTitleSummary } from './cards.js';
 import { progressState } from './task-progress.js';
 import { Waits } from './waits.js';
 import { savedTitle } from './title-summary.js';
 import { digest } from './paths.js';
+import { FEISHU_CARD_BODY_LIMIT, feishuCardUpdateBody } from './feishu-message-body.js';
 export { progressState, recordActivity, type ActivityPhase } from './task-progress.js';
 
 const waitCardUpdateAgeMs = 14 * 86_400_000;
+type ProgressTarget = { id: number; platformId: string };
 
 /** One receiver-owned writer. No retry after uncertain side effects. */
 export class Feedback {
   private progressBusy = false;
+  private progressWrite?: { id: number; settled: Promise<void> };
   private reactionBusy = false;
   private finalizers = 0;
   private readRetryAt = new Map<number,number>();
@@ -53,6 +57,44 @@ export class Feedback {
       while(this.progressBusy)await new Promise(r=>setTimeout(r,20));this.progressBusy=true;
       try {await this.progress(0,30000,taskId);}finally {this.progressBusy=false;}
     } finally {this.finalizers--;}
+  }
+  progressTarget(inboxKey: string): ProgressTarget | undefined {
+    if (!this.sender.updateCard) return;
+    return this.store.db.prepare(`SELECT id,platformId FROM outbox
+      WHERE inboxKey=? AND kind='progress' AND part=0 AND mutableProgress=1 AND state='sent'
+        AND progressRetired=0 AND platformId IS NOT NULL AND acceptedAt>=?
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.schema')='2.0' ELSE 0 END`)
+      .get(inboxKey, Date.now() - waitCardUpdateAgeMs) as ProgressTarget | undefined;
+  }
+  async replaceProgress(target: ProgressTarget, card: object, authorize: () => void): Promise<string | undefined> {
+    // The result outbox owns this patch. Stop the progress writer before the
+    // network call so a delayed status update cannot overwrite the result.
+    this.retire(target.id);
+    if (this.progressWrite?.id === target.id) await this.progressWrite.settled;
+    authorize();
+    const last = this.store.db.prepare('SELECT state FROM progress_updates WHERE outboxId=? ORDER BY version DESC LIMIT 1').get(target.id);
+    if (last?.state === 'unknown' || last?.state === 'sending') return;
+    try {
+      await this.sender.updateCard!(target.platformId, card);
+    } catch (error) {
+      if ((error as { unknown?: boolean } | null)?.unknown === false) {
+        this.store.db.prepare('UPDATE outbox SET progressRetired=0 WHERE id=?').run(target.id);
+        if ((error as { code?: string }).code === 'feishu_230025') throw error;
+        return;
+      }
+      // A timeout can mean the edit already landed. Verify once and let the
+      // durable result remain uncertain if Feishu cannot prove acceptance.
+      try {
+        const actual = await this.sender.readCard?.(target.platformId);
+        if (actual) {
+          const received = JSON.parse(actual) as { body?: { elements?: { element_id?: string }[] } };
+          const expected = (card as typeof received).body?.elements?.[0]?.element_id;
+          if (isDeepStrictEqual(received, card) || (expected && received.body?.elements?.[0]?.element_id === expected)) return target.platformId;
+        }
+      } catch { /* Preserve the original delivery error. */ }
+      throw error;
+    }
+    return target.platformId;
   }
   private retire(outputId: number): void {
     this.store.db.prepare('UPDATE outbox SET progressRetired=1 WHERE id=?').run(outputId);
@@ -124,6 +166,7 @@ export class Feedback {
       const title=(renderTaskCard(task,'','result',0,[],undefined,undefined,undefined,this.redact(summary)) as {header:{title:{content:string}}}).header.title.content;
       if(card.header.title.content===title){this.retire(Number(row.outputId));continue;}
       card.header.title.content=title;const content=JSON.stringify(card),version=Number(last?.version??0)+1;
+      if (Buffer.byteLength(JSON.stringify(feishuCardUpdateBody(content))) > FEISHU_CARD_BODY_LIMIT) { this.retire(Number(row.outputId)); continue; }
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending','title',?,?,?)").run(row.outputId,version,content,Date.now(),digest(title));
       try{await this.sender.updateCard(String(row.platformId),card);this.store.db.prepare("UPDATE progress_updates SET state='sent' WHERE outboxId=? AND version=?").run(row.outputId,version);this.retire(Number(row.outputId));}
       catch(e){const error=e as {unknown?:boolean;code?:string};this.store.db.prepare('UPDATE progress_updates SET state=?,error=? WHERE outboxId=? AND version=?').run(error.unknown===false?'failed':'unknown',error.code??'update_unknown',row.outputId,version);}
@@ -199,8 +242,14 @@ export class Feedback {
   }
   private async progress(cadence: number, heartbeat: number, taskId?:string): Promise<void> {
     if(!this.sender.updateCard)return;
-    const rows=this.store.db.prepare(`SELECT o.id AS outputId,o.platformId,o.payload,o.acceptedAt,t.* FROM outbox o JOIN tasks t ON t.inboxKey=o.inboxKey WHERE o.kind='progress' AND o.mutableProgress=1 AND o.progressRetired=0 AND o.state='sent' AND o.payload IS NOT NULL AND (? IS NULL OR t.id=?) ORDER BY o.id`).all(taskId??null,taskId??null);
+    const rows=this.store.db.prepare(`SELECT o.id AS outputId,o.platformId,o.payload,o.acceptedAt,t.* FROM outbox o JOIN tasks t ON t.inboxKey=o.inboxKey
+      WHERE o.kind='progress' AND o.mutableProgress=1 AND o.progressRetired=0 AND o.state='sent' AND o.payload IS NOT NULL AND (? IS NULL OR t.id=?)
+        AND (? IS NOT NULL OR t.state IN ('queued','running','waiting') OR NOT EXISTS (
+          SELECT 1 FROM outbox r WHERE r.inboxKey=o.inboxKey AND r.kind='result' AND r.part=0 AND r.state IN ('pending','sending')))
+      ORDER BY o.id`).all(taskId??null,taskId??null,taskId??null);
     for(const row of rows){
+      // Readback of a preceding row can yield while delivery retires this one.
+      if (this.store.db.prepare('SELECT progressRetired FROM outbox WHERE id=?').get(row.outputId)?.progressRetired !== 0) continue;
       if(!this.canAccess(row as unknown as Task)){
         if(!['queued','running','waiting'].includes(String(row.state)))this.retire(Number(row.outputId));
         continue;
@@ -220,17 +269,33 @@ export class Feedback {
       }
       const important=state.terminal||task.state==='waiting';
       if(!important&&now-Number(last?.createdAt??row.acceptedAt??0)<(changed?cadence:heartbeat))continue;
-      const card=renderTaskCard(task,state.content,'progress',0,[],state.totals,undefined,undefined,summary);
+      let card=renderTaskCard(task,state.content,'progress',0,[],state.totals,undefined,undefined,summary);
       // Preserve only the original authorized action tokens, whose acceptance rechecks current task/version.
-      if(!state.terminal){const actions=original.elements?.filter((x:{tag:string})=>x.tag==='action')??[];(card as {elements:unknown[]}).elements.push(...actions);}
+      if (original.schema === '2.0') {
+        const shared = sharedProgressCard(card);
+        if (!state.terminal) shared.body.elements.push(...original.body.elements.filter((x: { tag: string }) => x.tag === 'button'));
+        card = shared;
+      } else if (!state.terminal) {
+        const actions = original.elements?.filter((x: { tag: string }) => x.tag === 'action') ?? [];
+        (card as { elements: unknown[] }).elements.push(...actions);
+      }
       const content=JSON.stringify(card),version=Number(last?.version??0)+1;
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending',?,?,?,?)").run(row.outputId,version,state.phase,content,now,revision);
-      try {await this.sender.updateCard(String(row.platformId),card);this.store.db.prepare("UPDATE progress_updates SET state='sent' WHERE outboxId=? AND version=?").run(row.outputId,version);if(state.terminal)this.retire(Number(row.outputId));}
-      catch(e){const error=e as {unknown?:boolean;code?:string};this.store.db.prepare('UPDATE progress_updates SET state=?,error=? WHERE outboxId=? AND version=?').run(error.unknown===false?'failed':'unknown',error.code??'update_unknown',row.outputId,version);}
-      // A terminal commit may race this HTTP request. Correct it in this same
-      // writer; independent final delivery never waits on this HTTP lane.
+      const settled = (async () => {
+        try { await this.sender.updateCard!(String(row.platformId), card); }
+        catch (e) {
+          const error = e as { unknown?: boolean; code?: string };
+          this.store.db.prepare('UPDATE progress_updates SET state=?,error=? WHERE outboxId=? AND version=?')
+            .run(error.unknown === false ? 'failed' : 'unknown', error.code ?? 'update_unknown', row.outputId, version);
+          return;
+        }
+        this.store.db.prepare("UPDATE progress_updates SET state='sent' WHERE outboxId=? AND version=?").run(row.outputId, version);
+        if (state.terminal) this.retire(Number(row.outputId));
+      })();
+      this.progressWrite = { id: Number(row.outputId), settled };
+      try { await settled; } finally { this.progressWrite = undefined; }
       const current=this.store.db.prepare('SELECT state FROM tasks WHERE id=?').get(task.id);
-      if(current&&current.state!==task.state&&!['queued','running','waiting'].includes(String(current.state)))await this.progress(0,heartbeat,task.id);
+      if(taskId&&current&&current.state!==task.state&&!['queued','running','waiting'].includes(String(current.state)))await this.progress(0,heartbeat,taskId);
       return;
     }
   }

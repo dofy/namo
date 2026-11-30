@@ -8,6 +8,17 @@ import { plainMessage } from './richtext.js';
 import type { MaterialReadAdapter } from './materials.js';
 import type { PreparedArtifact } from './artifacts.js';
 import { admitted } from './access.js';
+import { feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
+import { earlierInTopic, topicReplyLimit, type TopicMessage, type TopicReader } from './topic-context.js';
+
+function messageRequestError(error: unknown, fallback: string): SendError {
+  const response = (error as { response?: { status?: number; data?: { code?: number } } } | null)?.response;
+  const code = response?.data?.code;
+  if (response?.status && response.status >= 400 && response.status < 500 && Number.isInteger(code) && code !== 0) {
+    return new SendError(false, `feishu_${code}`);
+  }
+  return new SendError(true, fallback);
+}
 
 export interface FeishuEvent {
   sender?: { sender_type?: string; sender_id?: { open_id?: string }; tenant_key?: string };
@@ -23,7 +34,8 @@ export function normalizeEvent(event: FeishuEvent, config: Config['feishu'], bot
   const senderId = event.sender?.sender_id?.open_id;
   if (event.sender?.sender_type !== 'user' || !senderId || !m?.message_id || !m.chat_id) return;
   if (!admitted(config,senderId,m.chat_id,event.sender?.tenant_key)) return;
-  if (config.access && !['p2p','group'].includes(m.chat_type??'')) return;
+  const chatType = m.chat_type === 'p2p' ? 'p2p' : ['group','topic_group'].includes(m.chat_type??'') ? 'group' : undefined;
+  if (config.access && !chatType) return;
   const mentioned = m.mentions?.filter(x => x.id?.open_id === botId) ?? [];
   // A standalone merged-forward cannot carry an @ mention. Keep it as
   // sender-scoped material; it never starts a model turn on its own.
@@ -58,14 +70,18 @@ export function normalizeEvent(event: FeishuEvent, config: Config['feishu'], bot
   }
   for (const mention of mentioned) text = text.split(mention.key).join('');
   text = text.trim();
-  if (!text && !materials.length) text = '/help';
+  if (!text && !materials.length) {
+    text = chatType === 'group' && m.thread_id && mentioned.length
+      ? '请根据本话题前文回应最新尚未解答的问题，只提供信息或建议。如果没有明确问题，请简要概括话题。'
+      : '/help';
+  }
   if (text.length > 16_000) text = '/too-long';
   const chatKey = `${config.appId}:${m.chat_id}`;
   const scopeKey = m.thread_id ? `${chatKey}:thread:${m.thread_id}` : chatKey;
   return { key: `${config.appId}:${m.message_id}`, messageId: m.message_id,
     chatKey, chatId: m.chat_id, senderId, text,
     envelope: { version: 1, type: m.message_type ?? 'unknown', kind: !text && materials.length ? 'material' : 'instruction', scopeKey,
-      chatType: m.chat_type === 'p2p' ? 'p2p' : m.chat_type === 'group' ? 'group' : undefined,
+      chatType, ...(mentioned.length ? { mentionedBot: true } : {}),
       tenantKey: event.sender?.tenant_key,
       threadId: m.thread_id, parentId: m.parent_id, rootId: m.root_id,
       sentAt: m.create_time && /^\d+$/.test(m.create_time) ? Number(m.create_time) : undefined,
@@ -168,17 +184,61 @@ export class FeishuTransport implements Sender {
   }
   async updateCard(messageId: string, card: object): Promise<void> {
     let response;
-    try {response=await this.client.im.message.patch({path:{message_id:messageId},data:{content:JSON.stringify(card)}});}
-    catch {throw new SendError(true,'card_update_unknown');}
+    try {response=await this.client.im.message.patch({path:{message_id:messageId},data:feishuCardUpdateBody(JSON.stringify(card))});}
+    catch (error) {throw messageRequestError(error,'card_update_unknown');}
     if(response.code!==0)throw new SendError(false,`feishu_${response.code}`);
   }
   async readCard(messageId: string): Promise<string> {
     let response;
-    try {response=await this.client.im.message.get({path:{message_id:messageId}});}
+    try {response=await this.client.im.message.get({path:{message_id:messageId},params:{card_msg_content_type:'user_card_content'}});}
     catch {throw new SendError(true,'card_read_unknown');}
     if(response.code!==0)throw new SendError(false,`feishu_${response.code}`);
     return response.data?.items?.[0]?.body?.content??'';
   }
+  readonly readTopic: TopicReader = async (source, signal) => {
+    const output: TopicMessage[] = [];
+    let partial = false;
+    const project = (item: {
+      message_id?: string; chat_id?: string; thread_id?: string; root_id?: string; create_time?: string;
+      update_time?: string; msg_type?: string; body?: { content?: string }; deleted?: boolean;
+      sender?: { sender_type?: string; sender_name?: string };
+    }): TopicMessage => ({
+      messageId: item.message_id, chatId: item.chat_id, threadId: item.thread_id, rootId: item.root_id,
+      sentAt: Number(item.create_time), editedAt: Number(item.update_time), type: item.msg_type, body: item.body?.content,
+      deleted: item.deleted, authorType: item.sender?.sender_type, authorName: item.sender?.sender_name,
+    });
+    const options = { card_msg_content_type: 'user_card_content', with_sender_name: true };
+    const readRoot = async () => {
+      if (!source.rootId || source.rootId === source.messageId) return;
+      const response = await this.client.im.message.get({ path: { message_id: source.rootId }, params: options });
+      if (response.code !== 0) throw Error('topic_root_unavailable');
+      const item = response.data?.items?.find(message => message.message_id === source.rootId);
+      if (item) output.push(project(item));
+    };
+    const readReplies = async () => {
+      let token: string | undefined;
+      let replies = 0;
+      for (let page = 0; page < 2; page++) {
+        signal.throwIfAborted();
+        const response = await this.client.im.message.list({ params: {
+          container_id_type: 'thread', container_id: source.threadId, sort_type: 'ByCreateTimeDesc', page_size: 50, page_token: token, ...options,
+        } });
+        if (response.code !== 0) throw Error('topic_replies_unavailable');
+        const items = (response.data?.items ?? []).map(project);
+        const preceding = items.filter(item => earlierInTopic(item, source));
+        output.push(...preceding);
+        replies += preceding.filter(item => item.messageId !== source.rootId).length;
+        if (!response.data?.has_more) return;
+        token = response.data.page_token;
+        if (replies >= topicReplyLimit || !token) break;
+      }
+      partial = true;
+    };
+    signal.throwIfAborted();
+    const settled = await Promise.allSettled([readRoot(), readReplies()]);
+    if (settled.every(result => result.status === 'rejected')) throw Error('topic_history_unavailable');
+    return { messages: output, partial: partial || settled[1].status === 'rejected' };
+  };
   readonly materials: MaterialReadAdapter = {
     readMessage: async request => {
       const result = await this.client.im.message.get({path:{message_id:request.messageId}});
@@ -218,11 +278,11 @@ export class FeishuTransport implements Sender {
   private async createMessage(chatId:string,type:string,content:string,uuid:string,route?:DeliveryRoute):Promise<string> {
     let response: Awaited<ReturnType<typeof this.client.im.message.create>>;
     try {
-      response = route ? await this.client.im.message.reply({path:{message_id:route.messageId},data:{msg_type:type,content,uuid,reply_in_thread:route.thread}}) : await this.client.im.message.create({
+      response = route ? await this.client.im.message.reply({path:{message_id:route.messageId},data:feishuReplyBody(type,content,uuid,route.thread)}) : await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
-        data: { receive_id: chatId, msg_type: type, content, uuid },
+        data: feishuMessageBody(chatId,type,content,uuid),
       });
-    } catch { throw new SendError(true, 'feishu_transport_unknown'); }
+    } catch (error) { throw messageRequestError(error, 'feishu_transport_unknown'); }
     if (response.code !== 0) throw new SendError(false, `feishu_${response.code ?? 'rejected'}`);
     if (!response.data?.message_id) throw new SendError(true, 'feishu_missing_receipt');
     return response.data.message_id;

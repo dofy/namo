@@ -1,4 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { DeliveryRoute } from './engine.js';
+import { FEISHU_CARD_BODY_LIMIT, feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
 import type { Store, Outbox, Incoming } from './store.js';
 import { Tasks, type Task } from './tasks.js';
 import { digest } from './paths.js';
@@ -12,6 +14,17 @@ import { savedTitle } from './title-summary.js';
 
 export interface CardEvent { operator?: { open_id?: string; tenant_key?: string }; context?: { open_chat_id?: string; open_message_id?: string }; action?: { value?: { namo?: string } }; }
 const plain=(content:string)=>({tag:'plain_text',content});
+
+type ProgressElement = { tag: string; elements?: object[]; actions?: (Record<string, unknown> & { value?: unknown })[] };
+
+export function sharedProgressCard(card: object) {
+  const { config: _legacyConfig, elements, ...header } = card as { config: object; elements: ProgressElement[]; header?: object };
+  return { schema: '2.0', config: { update_multi: true }, ...header, body: { elements: elements.flatMap<object>(element => {
+    if (element.tag === 'action') return element.actions!.map(({ value, ...button }) => ({ ...button, behaviors: [{ type: 'callback', value }] }));
+    if (element.tag === 'note') return element.elements!.map(text => ({ tag: 'div', text: { ...text, text_size: 'notation' } }));
+    return [element];
+  }) } };
+}
 
 /** Short excerpts are derived from the same task and result, not model-generated claims. */
 export function taskTitleSummary(store:Store,task:Task,kind:string,content:string,redact:(text:string)=>string = text=>text):string|undefined {
@@ -119,8 +132,105 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
       ...(questions ? [...grouped,{tag:'hr'}] : answers.length?[buttons(answers),{tag:'hr'}]:[]),
       ...(controls.length?[buttons(controls)]:[])]};
 }
+
+function hasResultCard(store: Store, task: Task, content: string): boolean {
+  return task.state !== 'succeeded' || readEvidence(store,task.id).some(hasExecution)
+    || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content);
+}
+
+export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string, update: boolean): number {
+  const route: DeliveryRoute | undefined = output.route ? JSON.parse(output.route) : undefined;
+  const body = update ? feishuCardUpdateBody(payload)
+    : route ? feishuReplyBody('interactive', payload, output.uuid, route.thread)
+    : feishuMessageBody(output.chatId, 'interactive', payload, output.uuid);
+  return Buffer.byteLength(JSON.stringify(body));
+}
+
+function cardComponents(value: unknown): number {
+  if (!value || typeof value !== 'object') return 0;
+  return Object.values(value).reduce<number>((count, child) => count + cardComponents(child), 'tag' in value ? 1 : 0);
+}
+
 export class Cards {
   constructor(private store: Store, private canAccess: (task:Task)=>boolean = ()=>true, private directoryDecision?:(id:string,input:Incoming,approve:boolean)=>string, private mcpDecision?:(id:string,input:Incoming,action:'approve'|'reject',always:boolean)=>{ok:boolean;text:string}, private redact:(text:string)=>string = text=>text) {}
+
+  /** Pack the still-unsent result as cards before any part reaches the platform. */
+  prepareResult(output: Outbox, update: boolean, smallerLimit?: number): Outbox {
+    if (output.kind !== 'result' || (!smallerLimit && (output.part !== 0 || output.payload))) return output;
+    const task = this.store.db.prepare('SELECT * FROM tasks WHERE inboxKey=?').get(output.inboxKey) as unknown as Task | undefined;
+    if (!task) return output;
+    return this.store.transaction(() => {
+      const allRows = this.store.db.prepare("SELECT * FROM outbox WHERE inboxKey=? AND kind='result' ORDER BY part").all(output.inboxKey) as unknown as Outbox[];
+      const rows = allRows.filter(row => row.part >= output.part);
+      if (rows[0]?.state !== 'sending' || rows.slice(1).some(row => row.state !== 'pending' || (!smallerLimit && row.payload))) return output;
+      const source = rows.map(row => row.content).join('');
+      if (!smallerLimit && !update && rows.length === 1 && !hasResultCard(this.store, task, source)) return output;
+
+      const title = taskTitleSummary(this.store, task, 'result', source, this.redact);
+      const context = resultContext(this.store, task);
+      const token = randomBytes(24).toString('base64url');
+      const chars = Array.from(source);
+      const earlier = allRows.filter(row => row.part < output.part).map(row => row.content).join('');
+      const parts: { content: string; payload: string; uuid: string }[] = [];
+      for (let offset = 0; offset < chars.length;) {
+        const part = output.part + parts.length;
+        const uuid = smallerLimit && !parts.length ? randomUUID() : rows[parts.length]?.uuid ?? randomUUID();
+        const fence = openFence(earlier + chars.slice(0, offset).join(''));
+        const render = (end: number) => {
+          const content = chars.slice(offset, end).join('');
+          const card = renderTaskCard(task, (fence ? fence + '\n' : '') + content, 'result', part,
+            part ? [] : [{ action: 'details', token }], undefined, context, undefined, title) as { body: { elements: object[] } };
+          if (update && !part && card.body.elements[0]) {
+            // Feishu normalizes raw card reads. This ID identifies the exact result edit.
+            Object.assign(card.body.elements[0], { element_id: `r${uuid.replaceAll('-', '').slice(0, 19)}` });
+          }
+          const payload = JSON.stringify(card);
+          const limit = parts.length ? FEISHU_CARD_BODY_LIMIT : smallerLimit ?? FEISHU_CARD_BODY_LIMIT;
+          const fits = resultCardRequestBytes({ ...output, uuid }, payload, update && !part) <= limit && cardComponents(card.body) <= 200;
+          return { content, payload, uuid, fits };
+        };
+        let packed = render(chars.length);
+        if (!packed.fits) {
+          let low = offset + 1, high = chars.length - 1, end = offset;
+          while (low <= high) {
+            const middle = Math.floor((low + high) / 2);
+            if (render(middle).fits) { end = middle; low = middle + 1; }
+            else high = middle - 1;
+          }
+          if (end === offset) {
+            if (smallerLimit) return output;
+            throw Error('result_card_budget_exhausted');
+          }
+          const nearEnd = offset + (end - offset) * 0.9;
+          const lastNewline = chars.lastIndexOf('\n', end - 1) + 1;
+          const boundary = lastNewline > nearEnd ? lastNewline : chars.lastIndexOf(' ', end - 1) + 1;
+          const atBoundary = boundary > nearEnd ? render(boundary) : undefined;
+          packed = atBoundary?.fits ? atBoundary : render(end);
+        }
+        parts.push(packed);
+        offset += Array.from(packed.content).length;
+      }
+
+      if (smallerLimit && parts[0]!.content.length >= output.content.length) return output;
+      const replace = this.store.db.prepare('UPDATE outbox SET content=?,payload=?,uuid=? WHERE id=?');
+      const append = this.store.db.prepare("INSERT INTO outbox(inboxKey,chatId,kind,part,content,payload,uuid,createdAt,route) VALUES(?,?,'result',?,?,?,?,?,?)");
+      for (const [index, packed] of parts.entries()) {
+        const row = rows[index];
+        if (row) replace.run(packed.content, packed.payload, packed.uuid, row.id);
+        else append.run(output.inboxKey, output.chatId, output.part + index, packed.content, packed.payload, packed.uuid, Date.now(), output.route ?? null);
+      }
+      this.store.db.prepare("DELETE FROM outbox WHERE inboxKey=? AND kind='result' AND part>=?").run(output.inboxKey, output.part + parts.length);
+      if (output.part === 0) {
+        this.store.db.prepare('DELETE FROM card_actions WHERE outboxId=?').run(output.id);
+        this.store.db.prepare('INSERT INTO card_actions(token,outboxId,taskId,action,inputVersion,expiresAt) VALUES(?,?,?,?,?,?)')
+          .run(token, output.id, task.id, 'details', task.inputVersion, Date.now() + 900_000);
+      }
+      if (smallerLimit) this.store.db.prepare("UPDATE outbox SET state='pending',sendStartedAt=NULL WHERE id=?").run(output.id);
+      const { content, payload, uuid } = parts[0]!;
+      return { ...output, content, payload, uuid };
+    });
+  }
+
   prepare(output: Outbox): object | undefined {
     if(output.payload) {const p=JSON.parse(output.payload);return p.textOnly||p.noCard?undefined:p;}
     if(!['progress','result'].includes(output.kind) && !output.kind.startsWith('wait:') && !output.kind.startsWith('directory-approval:') && !output.kind.startsWith('mcp-approval:')) return;
@@ -152,7 +262,7 @@ export class Cards {
           {tag:'div',text:plain(output.content)}, {tag:'action',actions:actions.map(a=>({tag:'button',text:plain(a.action==='approve'?'确认':'拒绝'),type:a.action==='approve'?'primary':'default',value:{namo:a.token}}))}]};
         this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(payload),output.id);return payload;
       }
-      if(output.kind==='result'&&task.state==='succeeded'&&!readEvidence(this.store,task.id).some(hasExecution) && !/(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(output.content)) {
+      if(output.kind==='result'&&!hasResultCard(this.store,task,output.content)) {
         this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify({noCard:true}),output.id);
         return;
       }
@@ -168,10 +278,11 @@ export class Cards {
       const prefix=output.part?this.store.db.prepare('SELECT content FROM outbox WHERE inboxKey=? AND kind=? AND part<? ORDER BY part').all(output.inboxKey,output.kind,output.part).map(row=>String(row.content)).join(''):'';
       const fence=output.kind==='result'?openFence(prefix):undefined;
       const display=(fence?fence+'\n':'')+content;
-      const payload=renderTaskCard(task,display,wait&&linkedExternalWait(this.store,wait.id)?'external-wait':output.kind,output.part,actions,progress?.totals,output.kind==='result'?resultContext(this.store,task):undefined,output.part?undefined:questions,taskTitleSummary(this.store,task,output.kind,output.content,this.redact));
+      let payload=renderTaskCard(task,display,wait&&linkedExternalWait(this.store,wait.id)?'external-wait':output.kind,output.part,actions,progress?.totals,output.kind==='result'?resultContext(this.store,task):undefined,output.part?undefined:questions,taskTitleSummary(this.store,task,output.kind,output.content,this.redact));
       // Receipt text is not host formatting. Keep it literal beside the
       // structured Markdown progress block, including on the first card.
       if(output.kind==='progress'&&output.content&&['queued','running','waiting'].includes(task.state))(payload as {elements:unknown[]}).elements.unshift({tag:'div',text:plain(output.content)});
+      if(output.kind==='progress') payload=sharedProgressCard(payload);
       this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(payload),output.id);
       return payload;
     });

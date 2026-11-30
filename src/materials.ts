@@ -158,6 +158,7 @@ function parsePost(raw: string): string | undefined {
       if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
       const item = rawItem as Record<string, unknown>;
       if (item.tag === 'text' && typeof item.text === 'string') line += item.text;
+      else if (item.tag === 'md' && typeof item.text === 'string') line += item.text;
       else if (item.tag === 'a') {
         const label = typeof item.text === 'string' ? item.text : '';
         const href = typeof item.href === 'string' && item.href.length <= 2_048 && !CONTROL.test(item.href) ? item.href : '';
@@ -173,7 +174,7 @@ function parsePost(raw: string): string | undefined {
   return lines.join('\n').trim() || undefined;
 }
 
-function parseMessageBody(type: string, body: string | undefined): { text?: string; error?: string; unsupported?: boolean } {
+export function parseMessageBody(type: string, body: string | undefined): { text?: string; error?: string; unsupported?: boolean } {
   if (type === 'text') {
     const parsed = body === undefined ? undefined : parseJson(body);
     return typeof parsed?.text === 'string' ? { text: parsed.text } : { error: 'invalid_text_body' };
