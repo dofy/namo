@@ -72,9 +72,22 @@ test('topic and quote metadata survive normalization without trusting body ident
   const m = normalizeEvent(e, config, 'ou_bot')!;
   assert.equal(m.chatKey, 'app:chat'); assert.equal(m.envelope?.scopeKey, 'app:chat:thread:thread');
   assert.equal(m.envelope?.parentId, 'parent'); assert.equal(m.envelope?.rootId, 'root'); assert.equal(m.envelope?.sentAt, 1792990000000);
+  assert.equal(m.envelope?.mentionedBot, true);
   const forwarded = event(); forwarded.message!.message_type = 'merge_forward'; forwarded.message!.content = '{}';
   const f = normalizeEvent(forwarded, config, 'ou_bot')!;
   assert.equal(f.envelope?.kind, 'material'); assert.match(f.envelope?.materials[0].limitation ?? '', /未下载、解析或展开/);
+});
+
+test('a bare bot mention asks for context only inside a group topic', () => {
+  const e = event();
+  e.message!.content = JSON.stringify({ text: '@_user_1' });
+  assert.equal(normalizeEvent(e, config, 'ou_bot')?.text, '/help');
+  Object.assign(e.message!, { chat_type: 'topic_group', thread_id: 'topic' });
+  const organization = { ...config, access: { mode: 'organization' as const, tenantKey: 'tenant' } };
+  e.sender!.tenant_key = 'tenant';
+  assert.match(normalizeEvent(e, organization, 'ou_bot')?.text ?? '', /本话题前文/);
+  assert.equal(normalizeEvent(e, organization, 'ou_bot')?.envelope?.chatType, 'group');
+  assert.equal(normalizeEvent(e, organization, 'ou_other'), undefined);
 });
 
 test('malformed content and rich text cannot poison the receiver callback', () => {

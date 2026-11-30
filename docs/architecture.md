@@ -104,7 +104,7 @@ The workbench shows per-user queue summaries and the 20 most recent extraction r
 
 ### Feedback
 
-By default the first card has a 200 ms coalescing window, progress updates use a 5 s interval and status confirmations use a 30 s interval. These values control scheduling. Client display latency is measured separately. Slow reactions or card updates cannot block the final result. Progress summarizes actual public events and excludes private reasoning and invented completion percentages. Image previews and streaming cards are still pending.
+By default the first card has a 200 ms coalescing window, progress updates use a 5 s interval and status confirmations use a 30 s interval. These values control scheduling. Client display latency is measured separately. An eligible progress card becomes the first result card after any in-flight update to that card settles. Namo splits the result when the rendered Feishu request or card exceeds a platform limit, including explicit size rejections from Feishu. When Feishu definitively rejects the edit for another reason, Namo sends a separate result. An uncertain edit is checked by reading the card and reported as uncertain if acceptance cannot be confirmed. Progress summarizes actual public events and excludes private reasoning and invented completion percentages. Image previews and streaming cards are still pending.
 
 ### External operations and known limits
 

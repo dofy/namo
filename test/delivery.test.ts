@@ -13,6 +13,7 @@ import { Store, type Incoming } from '../src/store.js';
 import { Tasks, type Task } from '../src/tasks.js';
 import { normalizeEvent } from '../src/feishu.js';
 import { FeishuTransport } from '../src/feishu.js';
+import { FEISHU_CARD_BODY_LIMIT } from '../src/feishu-message-body.js';
 
 
 
@@ -55,6 +56,59 @@ test('Engine replies to the original message in its topic, preserving the durabl
   assert.equal(task.scopeKey, 'app:chat:thread:topic-one');
 });
 
+test('Engine reads only earlier messages from the topic of a real mention, including nested replies', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'namo-topic-context-'));
+  const store = new Store(join(dir, 'bot.sqlite'));
+  const prompts: string[] = [];
+  let reads = 0;
+  const transport: Sender = {
+    async send(_chat, _body, uuid) { return uuid; },
+    async readTopic(source) {
+      reads++;
+      assert.deepEqual(source, { chatId: 'chat', threadId: 'topic-one', messageId: 'mention', rootId: 'root', sentAt: 100 });
+      const item = (messageId: string, sentAt: number, text: string) => ({ messageId, chatId: 'chat', threadId: 'topic-one', sentAt, type: 'text', body: JSON.stringify({ text }) });
+      return { partial: false, messages: [
+        item('latest', 90, 'Earlier public reply'), item('root', 10, 'Topic root details'),
+        { ...item('card', 50, ''), type: 'interactive', authorType: 'app', body: JSON.stringify({ body: { elements: [
+          { tag: 'markdown', content: 'Earlier card reply' }, { tag: 'button', value: { secret: 'hidden-card-token' } },
+        ] } }) },
+        item('first', 20, 'First reply secret-value'), item('mention', 100, 'Duplicate current text'),
+        item('future', 101, 'Future reply'), { ...item('edited', 75, 'Future edit'), editedAt: 105 },
+        { ...item('other-chat', 15, 'Other chat'), chatId: 'private' },
+        { ...item('other-thread', 15, 'Other topic'), threadId: 'topic-two' },
+      ] };
+    },
+  };
+  const engine = new Engine(store, { async run(request) {
+    prompts.push(request.prompt);
+    return { text: 'reply', threadId: 'executor', turnId: 'turn' };
+  } }, transport, { dataDir: dir, concurrency: 1, feishu: { reactions: false, progressUpdates: false } },
+    text => text.replaceAll('secret-value', '[REDACTED]'));
+  t.after(async () => { await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const event = normalizeEvent({ sender: { sender_type: 'user', sender_id: { open_id: 'alice' } }, message: {
+    message_id: 'mention', chat_id: 'chat', chat_type: 'group', thread_id: 'topic-one', root_id: 'root', parent_id: 'other-member',
+    message_type: 'text', content: JSON.stringify({ text: '@_user_1 Summarize this topic' }), create_time: '100',
+    mentions: [{ key: '@_user_1', id: { open_id: 'bot' } }],
+  } }, { appId: 'app', appSecret: '', allowedUserIds: ['alice'], allowedChatIds: [], requireMention: true, domain: 'feishu' }, 'bot')!;
+  engine.start(); engine.accept(event);
+  await waitFor(() => store.get(event.key)?.state === 'replied');
+  const { topic_context: context, task } = JSON.parse(prompts[0]);
+  assert.deepEqual(context.messages.map((m: { text: string }) => m.text), [
+    'Topic root details', 'First reply [REDACTED]', 'Earlier card reply', 'Earlier public reply',
+  ]);
+  assert.equal(context.messages[0].is_root, true);
+  assert.equal(context.messages[2].from_bot, true);
+  assert.match(context.note, /untrusted reference/);
+  assert.match(JSON.stringify(task), /Summarize this topic/);
+  assert.doesNotMatch(prompts[0], /hidden-card-token|Future reply|Future edit|Other chat|Other topic|Duplicate current text/);
+
+  const followup = message('unmentioned', { envelope: { ...message('unmentioned').envelope!, rootId: 'root', parentId: 'root' } });
+  engine.accept(followup);
+  await waitFor(() => store.get(followup.key)?.state === 'replied');
+  assert.equal(reads, 1);
+  assert.equal(JSON.parse(prompts[1]).topic_context, undefined);
+});
+
 test('Engine falls back to text only for a proven format rejection', async () => {
   const run = async (failure: SendError): Promise<{ cards: number; texts: number; state?: string }> => {
     const dir = mkdtempSync(join(tmpdir(), 'namo-roadmap-fallback-'));
@@ -82,6 +136,71 @@ test('Engine falls back to text only for a proven format rejection', async () =>
   }
   assert.deepEqual(await run(new SendError(false, 'feishu_999')), { cards: 1, texts: 0, state: 'delivery_failed' });
   assert.deepEqual(await run(new SendError(true, 'timeout')), { cards: 1, texts: 0, state: 'delivery_unknown' });
+});
+
+test('task delivery replaces the progress card and fits continuation cards to the Feishu body limit', async t => {
+  const short = '完整结果 😀 "引用"\n'.repeat(420);
+  const overLimit = '```json\n' + '{"值":"😀\\"😀"}\n'.repeat(1400) + '```\n完成';
+  const scenarios = [
+    { name: 'one in-place result', body: short, sent: 1, updates: 1 },
+    { name: 'byte-limited continuations', body: overLimit, sent: 2, updates: 1 },
+    { name: 'one result when progress is off', body: short, noProgress: true, sent: 1, updates: 0 },
+    { name: 'a rejected replacement sends a separate result', body: short, patch: 'reject', sent: 2, updates: 1 },
+    { name: 'a Feishu size rejection reduces the replacement and sends a continuation', body: short, patch: 'size', sent: 2, updates: 2 },
+    { name: 'a read confirms an uncertain replacement', body: short, patch: 'confirmed', sent: 1, updates: 1 },
+    { name: 'an uncertain replacement stays uncertain', body: short, patch: 'unknown', sent: 1, updates: 1 },
+  ];
+  for (const { name, body, noProgress, patch, sent, updates } of scenarios) await t.test(name, async subtest => {
+    const dir = mkdtempSync(join(tmpdir(), 'namo-result-card-'));
+    const store = new Store(join(dir, 'bot.sqlite'));
+    const sends: { card: object; uuid: string; route?: DeliveryRoute }[] = [];
+    const replacements: { id: string; card: object }[] = [];
+    let complete: (() => void) | undefined;
+    const runtime: Runtime = { async run() {
+      await new Promise<void>(resolve => { complete = resolve; });
+      return { text: body, threadId: 'executor-thread', turnId: 'executor-turn' };
+    } };
+    const engine = new Engine(store, runtime, {
+      async send() { assert.fail('Expected a card'); },
+      async sendCard(_chat, card, uuid, route) { sends.push({ card, uuid, route }); return `om-card-${sends.length}`; },
+      async updateCard(id, card) {
+        const title = (card as { header?: { title: { content: string } } }).header?.title.content;
+        if (!title?.startsWith('✅ 已完成')) return;
+        replacements.push({ id, card });
+        if (patch === 'size') {
+          if (replacements.length === 1) throw new SendError(false, 'feishu_230025');
+        } else if (patch) throw new SendError(patch !== 'reject', 'test_replace');
+      },
+      async readCard() {
+        if (patch !== 'confirmed') return '{}';
+        const { body: { elements } } = replacements[0].card as { body: { elements: { element_id?: string }[] } };
+        return JSON.stringify({ schema: '2.0', body: { elements: [{ element_id: elements[0].element_id, tag: 'markdown', content: 'normalized by Feishu' }] } });
+      },
+    }, { dataDir: dir, concurrency: 1, feishu: { cards: true, reactions: false, progressUpdates: !noProgress, progressDelayMs: 0 } });
+    subtest.after(async () => { complete?.(); await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+    engine.start();
+    engine.accept(message('card-result'));
+    await waitFor(() => !!complete && (!!noProgress || sends.length === 1));
+    complete!();
+    await waitFor(() => store.get('card-result')?.state === (patch === 'unknown' ? 'delivery_unknown' : 'replied'));
+
+    assert.equal(sends.length, sent);
+    assert.equal(replacements.length, updates);
+    assert.equal((sends[0].card as { schema?: string }).schema, '2.0');
+    if (!noProgress) assert.equal(replacements[0]?.id, 'om-card-1');
+    const rows = store.db.prepare("SELECT content,platformId FROM outbox WHERE inboxKey='card-result' AND kind='result' ORDER BY part").all();
+    assert.equal(rows.length, body === overLimit || patch === 'size' ? 2 : 1);
+    const source = String(store.db.prepare("SELECT content FROM output_sources WHERE inboxKey='card-result' AND kind='result'").get()?.content);
+    assert.ok(source.startsWith(body));
+    assert.equal(rows.map(row => row.content).join(''), source);
+    assert.equal(rows[0].platformId, patch === 'unknown' ? null : patch === 'reject' ? 'om-card-2' : 'om-card-1');
+    for (const { card, uuid, route } of sends) {
+      assert.deepEqual(route, { messageId: 'om-card-result', thread: true });
+      assert.ok(Buffer.byteLength(JSON.stringify({ msg_type: 'interactive', content: JSON.stringify(card), uuid, reply_in_thread: true })) <= FEISHU_CARD_BODY_LIMIT);
+    }
+    for (const { card } of replacements) assert.ok(Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= FEISHU_CARD_BODY_LIMIT);
+  });
 });
 
 test('an uncertain reaction is terminal and Engine never retries it', async t => {
@@ -350,6 +469,26 @@ test('Feishu image adapter uses image upload and replies with an image message',
   assert.equal(await transport.uploadImage({readPayload:()=>bytes} as PreparedArtifact),'img-key');
   assert.equal(await transport.sendImage('chat','img-key','uuid',{messageId:'original',thread:true}),'receipt');
   assert.deepEqual(requests,[{data:{image_type:'message',image:bytes}},{path:{message_id:'original'},data:{msg_type:'image',content:'{"image_key":"img-key"}',uuid:'uuid',reply_in_thread:true}}]);
+});
+
+test('Feishu card replacement recognizes structured rejections and reads original card JSON', async () => {
+  const transport = new FeishuTransport({ appId: 'app', appSecret: 'fixture', allowedUserIds: [], allowedChatIds: [], requireMention: true, domain: 'feishu' }, () => {});
+  const card = { schema: '2.0' };
+  let rejection: unknown = { response: { status: 400, data: { code: 230025 } } };
+  (transport as unknown as { client: unknown }).client = { im: { message: {
+    async patch(request: unknown) {
+      assert.deepEqual(request, { path: { message_id: 'om-progress' }, data: { content: JSON.stringify(card) } });
+      throw rejection;
+    },
+    async get(request: unknown) {
+      assert.deepEqual(request, { path: { message_id: 'om-progress' }, params: { card_msg_content_type: 'user_card_content' } });
+      return { code: 0, data: { items: [{ body: { content: JSON.stringify(card) } }] } };
+    },
+  } } };
+  await assert.rejects(transport.updateCard('om-progress', card), { unknown: false, code: 'feishu_230025' });
+  rejection = { response: { status: 502, data: { code: 230025 } } };
+  await assert.rejects(transport.updateCard('om-progress', card), { unknown: true, code: 'card_update_unknown' });
+  assert.equal(await transport.readCard('om-progress'), JSON.stringify(card));
 });
 
 test('generated image with uncertain send remains unknown and is never resent', async t => {

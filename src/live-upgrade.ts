@@ -13,7 +13,7 @@ import { RuntimeHost } from './runtime-host.js';
 
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
 const HOST_FILES = ['cli', 'service-bootstrap', 'runtime-host', 'live-upgrade', 'release-check',
-  'feishu', 'access', 'store', 'schema', 'schema-migrations', 'config', 'paths', 'safety', 'richtext', 'codex-updates', 'codex-installation',
+  'feishu', 'feishu-message-body', 'access', 'store', 'schema', 'schema-migrations', 'config', 'paths', 'safety', 'richtext', 'codex-updates', 'codex-installation',
   'claude-updates', 'claude-installation', 'cli-maintenance', 'cli-update-scheduler', 'version',
   // These modules read or write durable JSON shared with the pinned receiver.
   // A byte change requires restart until a versioned cross-release codec exists.
@@ -21,7 +21,7 @@ const HOST_FILES = ['cli', 'service-bootstrap', 'runtime-host', 'live-upgrade', 
   'memory','memory-access','auto-memory','schedules','feedback','cards','mcp-connections','mcp-write-approval',
   'github-api','github-access','github-review','approval-service','approvals','recovery','artifact-delivery','inbox-retention',
   'assistant','profiles','agent-models','model-preferences','task-progress','public-progress','evidence','artifacts','model-catalog',
-  'task-context','image-inputs','memory-commands','memory-extractor','materials','task-materials','mcp-oauth',
+  'task-context','topic-context','image-inputs','memory-commands','memory-extractor','materials','task-materials','mcp-oauth',
   'conversation-control','control-classifier','directory-approval','title-summary',
   // Row codecs and startup migrations imported by the modules above.
   'record-table','schema-directory-migration'];

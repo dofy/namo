@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store, type Incoming } from '../src/store.js';
+import { Store, type Incoming, type Outbox } from '../src/store.js';
 import { Engine, SendError, type Sender } from '../src/engine.js';
 import { Tasks, PROGRESS_DELAY_MS } from '../src/tasks.js';
 import { RuntimeError, type Runtime, type RunRequest, type RunResult } from '../src/runtime.js';
@@ -231,7 +231,7 @@ test('default first feedback is 200ms; cold execution and a pending reaction do 
   reaction.release();f.finish();await waitFor(()=>f.store.get('first')?.state==='replied');assert.equal(cards,1);
 });
 
-test('final answer delivery does not wait for a slow progress patch; same card is terminally corrected',async t=>{
+test('a result replaces the progress card after the earlier write to that card settles',async t=>{
   const patch=gate();const cards:object[]=[],updates:object[]=[],texts:string[]=[];
   t.after(async()=>{patch.release();});
   const f=progressFeedbackFixture(t,{async send(_chat,text){texts.push(text);return 'final';},async sendCard(_chat,card){cards.push(card);return 'live-card';},
@@ -239,10 +239,11 @@ test('final answer delivery does not wait for a slow progress patch; same card i
   f.engine.start();f.engine.accept(progressFeedbackMessage('slow-patch'));await waitFor(()=>cards.length===1);
   f.request()!.onProgress?.({id:'step',kind:'commentary',status:'completed',text:'已定位入口，正在检查相关实现。'});
   await f.engine.pump();await waitFor(()=>updates.length===1);
-  f.finish();await waitFor(()=>texts.some(text=>text.startsWith('final answer')));
-  assert.equal(updates.length,1);assert.equal(f.store.get('slow-patch')?.state,'replied');
-  patch.release();await waitFor(()=>updates.length===2);assert.match(JSON.stringify(updates[1]),/处理结束/);
-  assert.equal(cards.length,1);
+  f.finish();await waitFor(()=>f.store.db.prepare("SELECT state FROM outbox WHERE kind='result'").get()?.state==='sending');
+  assert.equal(updates.length,1);assert.equal(texts.length,0);
+  patch.release();await waitFor(()=>f.store.get('slow-patch')?.state==='replied');
+  assert.equal(updates.length,2);assert.match(JSON.stringify(updates[1]),/final answer/);
+  assert.equal(cards.length,1);assert.equal(texts.length,0);
 });
 
 test('a queued task gets readable feedback before the occupied executor is available',async t=>{
@@ -350,8 +351,16 @@ test('viewing details repeatedly does not stop shared progress updates or repeat
   await feedback.tick({cadenceMs:0,heartbeatMs:0});cards.accept(event);cards.accept(event);
   f.store.db.prepare('UPDATE tasks SET startedAt=startedAt-5000 WHERE id=?').run(f.task.id);
   await feedback.tick({cadenceMs:0,heartbeatMs:0});assert.equal(patches.length,2);assert.notDeepEqual(patches[0],patches[1]);
-  f.tasks.finish(f.task,f.run,'done');await feedback.tick({cadenceMs:0,heartbeatMs:0});await feedback.tick({cadenceMs:0,heartbeatMs:0});
+  f.tasks.finish(f.task,f.run,'done');
+  const result = f.store.db.prepare("SELECT * FROM outbox WHERE kind='result'").get() as unknown as Outbox;
+  f.store.sending(result.id);
+  const prepared = cards.prepareResult(result, true);
+  const receipt = await feedback.replaceProgress(feedback.progressTarget('m')!, JSON.parse(prepared.payload!), () => {});
+  assert.equal(receipt, 'card-id');
+  f.store.sent(result.id, receipt!);
+  await feedback.tick({cadenceMs:0,heartbeatMs:0});
   assert.equal(patches.length,3);for(const patch of patches)assert.equal(patch.config.update_multi,true);
+  assert.match(JSON.stringify(patches[2]), /done/);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind LIKE 'card-status:%'").get()?.n,1);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result'").get()?.n,1);
 });
