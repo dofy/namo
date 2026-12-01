@@ -55,7 +55,9 @@ test('task and result card titles show short, sanitized task and result excerpts
 test('progress card updates preserve the title and avatar and show observed plan steps',async t=>{
   const f=fixture(t);f.store.db.prepare('UPDATE inbox SET text=? WHERE key=?').run('整理并检查文档','message');
   recordActivity(f.store,f.run,'working');f.store.addOutput('message','progress','已收到');
-  const out=f.store.nextOutput()!;new Cards(f.store,undefined,undefined,undefined,undefined,'img_namo').prepare(out);f.store.sending(out.id);f.store.sent(out.id,'card');
+  const out=f.store.nextOutput()!;const initial=new Cards(f.store,undefined,undefined,undefined,undefined,'img_namo').prepare(out) as any;
+  assert.equal(initial.config.summary.content,'进行中 · 整理并检查文档');
+  f.store.sending(out.id);f.store.sent(out.id,'card');
   const done = {label:'检查文档 SECRET_VALUE <at id="all">',status:'completed'} as const;
   const active = {label:'验证引用',status:'inProgress'} as const;
   const redact = makeRedactor(['SECRET_VALUE']);
@@ -68,6 +70,7 @@ test('progress card updates preserve the title and avatar and show observed plan
   const patches:any[]=[];const feedback=new Feedback(f.store,{async send(){return 'unused';},async updateCard(_id,card){patches.push(card);}});
   await feedback.tick({cadenceMs:0});
   assert.equal(patches.length,1);
+  assert.equal(patches[0].config.summary.content,'进行中 · 整理并检查文档');
   const heading=patches[0].body.elements[0];
   assert.equal(heading.columns[0].elements[0].img_key,'img_namo');
   assert.equal(heading.columns[1].elements[0].content,'**整理并检查文档**');

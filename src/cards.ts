@@ -65,6 +65,10 @@ function taskSteps(task: Task, progress: TaskCardProgress): object[] {
   return elements;
 }
 
+function progressCardConfig(status: string, title: string | undefined) {
+  return { update_multi: true, width_mode: 'compact', summary: { content: title ? `${status} · ${title}` : status } };
+}
+
 export function renderProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined, avatar: string | undefined, actions: object[]) {
   const steps = taskSteps(task, progress);
   const started = task.state === 'running' && !['lost', 'finishing', 'execution_failed'].includes(progress.phase);
@@ -72,7 +76,7 @@ export function renderProgressCard(task: Task, progress: TaskCardProgress, title
   const count = progress.steps?.filter(step => step.status === 'completed').length;
   const caption = progress.steps?.length ? `做完 ${count} / ${progress.steps.length} · ${taskElapsed(task)}`
     : started ? `${progress.label} · ${taskElapsed(task)}` : taskElapsed(task);
-  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, body: { elements: [
+  return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
     taskHeading(title ?? 'Namo 任务', status, started || task.state === 'queued' ? 'blue' : 'orange', caption, avatar),
     ...(steps.length ? [{ tag: 'hr' }, ...steps] : []), ...progress.notes.map(muted), ...actions,
   ] } };
@@ -85,8 +89,9 @@ export function renderCompletedProgressCard(task: Task, progress: TaskCardProgre
   const summary = total ? `${done === total ? total : `${done} / ${total}`} 步 · ` : '';
   const elapsed = task.startedAt ? `${summary}用时 ${taskElapsed(task)}` : '';
   const process = [...taskSteps(task, progress), ...actions];
-  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, body: { elements: [
-    taskHeading(title ?? 'Namo 任务', taskStateLabel(task.state), task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
+  const status = taskStateLabel(task.state);
+  return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
+    taskHeading(title ?? 'Namo 任务', status, task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
     ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : []),
   ] } };
 }
