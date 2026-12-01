@@ -1,4 +1,4 @@
-import { parseSelectedAction, type ConfigPrompter, type Option } from './config-prompts.js';
+import { Back, parseSelectedAction, type ConfigPrompter, type Option } from './config-prompts.js';
 import type { MessageKey } from './i18n.js';
 import { t } from './locale.js';
 import { ManagementError, type Management } from './management.js';
@@ -63,8 +63,6 @@ export async function manageUpdates(manager: Management, ui: ConfigPrompter, vie
   if (claude.status === 'fulfilled') targets.push(...claude.value);
   else errors.push(`Claude Code · ${updateError(claude.reason, true)}`);
   if (!targets.length) return errors.join('\n');
-  for (const error of errors) ui.info(error);
-
   const rows = targets.map(status => ({
     value: 'profileId' in status ? `claude:${status.profileId ?? ''}` : 'codex',
     label: 'profileId' in status ? status.label : 'Codex', detail: status.currentVersion ?? t('codexUpdate.unknown'),
@@ -77,43 +75,75 @@ export async function manageUpdates(manager: Management, ui: ConfigPrompter, vie
       shortcuts.push({ value: key, label: t(label), shortcut, action: true, targeted: true });
     }
   }
-  const selection = await ui.select(t('terminal.menuUpdate'), [...rows, ...shortcuts]);
-  const targeted = parseSelectedAction(selection);
-  const index = rows.findIndex(row => row.value === (targeted?.[1] ?? selection));
-  if (index < 0) return t('terminal.invalidChoice');
-  const status = targets[index], row = rows[index];
-  const describe = (value: Target) => value.automatic && view.application === 'pending'
-    ? statusText(value) + '\n' + t('codexUpdate.pendingApplication') : statusText(value);
-  const summary = describe(status);
-  if (!row.availableActions.length) return summary;
-  ui.screen?.(); ui.info(summary);
-  const chosen = targeted?.[0] ?? await ui.select(row.label, row.availableActions.map(action => ({
-    value: action, label: t(actions[action][0]),
-  })));
-  const action = row.availableActions.find(available => available === chosen);
-  if (!action) return summary;
+  let activeTarget: string | undefined;
+  for (;;) {
+    ui.screen?.();
+    for (const error of errors) ui.info(error);
+    const selection = await ui.select(t('terminal.menuUpdate'), [...rows, ...shortcuts], activeTarget);
+    const targeted = parseSelectedAction(selection);
+    const index = rows.findIndex(row => row.value === (targeted?.[1] ?? selection));
+    if (index < 0) return t('terminal.invalidChoice');
+    const row = rows[index], status = targets[index];
+    activeTarget = row.value;
+    const summary = describe(status, view);
+    if (!row.availableActions.length) return summary;
+    let activeAction: string | undefined;
+    try {
+      for (;;) {
+        ui.screen?.(); ui.info(summary);
+        const chosen = targeted?.[0] ?? await ui.select(row.label, row.availableActions.map(action => ({
+          value: action, label: t(actions[action][0]),
+        })), activeAction);
+        const action = row.availableActions.find(available => available === chosen);
+        if (!action) return summary;
+        try { return await applyUpdate(manager, ui, view, status, action); }
+        catch (error) {
+          if (!(error instanceof Back) || targeted) throw error;
+          activeAction = action;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Back)) throw error;
+    }
+  }
+}
 
+function describe(status: Target, view: ConfigView): string {
+  const summary = statusText(status);
+  return status.automatic && view.application === 'pending' ? summary + '\n' + t('codexUpdate.pendingApplication') : summary;
+}
+
+async function applyUpdate(manager: Management, ui: ConfigPrompter, view: ConfigView, status: Target, action: Action): Promise<string> {
   const isClaude = 'profileId' in status;
+  const label = isClaude ? status.label : 'Codex';
   let enabled: boolean | undefined;
   if (action === 'automatic') {
-    ui.info(t(isClaude ? 'claudeUpdate.automaticHelp' : 'codexUpdate.automaticHelp'));
-    enabled = await ui.confirm(t(isClaude ? 'claudeUpdate.automatic' : 'codexUpdate.automatic'), status.automatic);
-    if (enabled === status.automatic) return summary;
+    let choice = status.automatic;
+    for (;;) {
+      ui.screen?.(); ui.info(describe(status, view));
+      ui.info(t(isClaude ? 'claudeUpdate.automaticHelp' : 'codexUpdate.automaticHelp'));
+      choice = await ui.confirm(t(isClaude ? 'claudeUpdate.automatic' : 'codexUpdate.automatic'), choice);
+      if (choice === status.automatic) return describe(status, view);
+      try {
+        if (!await ui.confirm(`${label} · ${t('terminal.updateConfirm')}`)) return t('terminal.cancelled');
+        enabled = choice;
+        break;
+      } catch (error) { if (!(error instanceof Back)) throw error; }
+    }
+  } else if (action === 'check') {
+    ui.info(t('codexUpdate.checking'));
+  } else {
+    const confirm = action === 'upgrade' ? isClaude ? t('claudeUpdate.upgradeDescription') : t('codexUpdate.upgradeDescription', status.latestVersion)
+      : t('codexUpdate.rollbackDescription', isClaude ? undefined : status.previousVersion);
+    if (!await ui.confirm(`${label} · ${confirm}`)) return t('terminal.cancelled');
   }
-  let confirm = t('terminal.updateConfirm');
-  if (action === 'upgrade') {
-    confirm = isClaude ? t('claudeUpdate.upgradeDescription') : t('codexUpdate.upgradeDescription', status.latestVersion);
-  } else if (action === 'rollback' && !isClaude) {
-    confirm = t('codexUpdate.rollbackDescription', status.previousVersion);
-  }
-  if (!await ui.confirm(`${row.label} · ${confirm}`)) return t('terminal.cancelled');
 
   const input = { configRevision: view.revision, ...(enabled === undefined ? {} : { enabled }) };
   try {
-    if (!isClaude) return describe(await manager.codexUpdate({ ...input, action }));
+    if (!isClaude) return describe(await manager.codexUpdate({ ...input, action }, { waitForCheck: action === 'check' }), view);
     if (action === 'rollback') return t('terminal.invalidChoice');
     const statuses = await manager.claudeUpdate({ ...input, profileId: status.profileId }, action);
     const updated = statuses.find(result => result.profileId === status.profileId);
-    return updated ? describe(updated) : t('claudeUpdate.unavailable');
+    return updated ? describe(updated, view) : t('claudeUpdate.unavailable');
   } catch (error) { return updateError(error, isClaude); }
 }

@@ -22,7 +22,7 @@ import { loadConfig } from '../src/config.js';
 import { Schedules } from '../src/schedules.js';
 import { chatWorkspace } from '../src/safety.js';
 import { serviceLogs } from '../src/management-operations.js';
-import { Back, selectedAction } from '../src/config-prompts.js';
+import { Back, Home, selectedAction } from '../src/config-prompts.js';
 
 function fixture(t:any,deps:any={}){
  const dir=mkdtempSync(join(tmpdir(),'namo-ui-')),data=join(dir,'data'),project=join(dir,'project'),file=join(dir,'config.json');mkdirSync(data);mkdirSync(project);
@@ -886,6 +886,76 @@ test('terminal Codex update settings preserve revision and explicit choice',asyn
  const manager={claudeUpdate:async()=>[],codexUpdate:async(input?:unknown)=>{request=input;return {...status,automatic:!!input};}} as unknown as Management;
  const ui=terminalScript([selectedAction('automatic','codex')],[],[true,true]);await manageUpdates(manager,ui,{revision:'fixture-revision'} as any);
  assert.deepEqual(request,{action:'automatic',configRevision:'fixture-revision',enabled:true});
+});
+
+test('terminal version checks skip confirmation and display the completed result for the selected CLI', async () => {
+  const { manageUpdates } = await import('../src/terminal-updates.js');
+  const view = { revision: 'selected-revision' } as import('../src/ui-contract.js').ConfigView;
+  const status = { supported: true, currentVersion: '1.0', latestVersion: null, checkedAt: null, automatic: false,
+    state: 'idle' as const, updateAvailable: false, managed: false, previousVersion: null, error: null };
+  const claude = { ...status, profileId: null, label: 'Claude Code', updateSupported: true };
+  const calls: unknown[] = [];
+  const manager = {
+    async codexUpdate(input?: unknown, options?: unknown) {
+      if (!input) return status;
+      calls.push([input, options]);
+      return { ...status, latestVersion: '1.1', updateAvailable: true };
+    },
+    async claudeUpdate(input?: unknown, action?: string) {
+      if (!input) return [claude];
+      calls.push([input, action]);
+      return [{ ...claude, latestVersion: '1.0' }];
+    },
+  } as unknown as Management;
+  for (const [selections, version] of [
+    [[selectedAction('check', 'codex')], '1.1'],
+    [['codex', 'check'], '1.1'],
+    [[selectedAction('check', 'claude:')], '1.0'],
+    [['claude:', 'check'], '1.0'],
+  ] as const) {
+    const ui = { ...terminalScript([...selections]), async confirm(): Promise<boolean> { assert.fail('check asked for confirmation'); } };
+    const result = await manageUpdates(manager, ui, view);
+    assert.ok(result.includes(`最新：${version}`) || result.includes(`latest: ${version}`));
+    assert.match(result, version === '1.1' ? /有可用更新|Update available/ : /已是最新版本|Up to date/);
+    assert.ok(ui.messages.some(message => /正在检查更新|Checking for updates/.test(message)));
+  }
+  const codexCall = [{ configRevision: view.revision, action: 'check' }, { waitForCheck: true }];
+  const claudeCall = [{ configRevision: view.revision, profileId: null }, 'check'];
+  assert.deepEqual(calls, [codexCall, codexCall, claudeCall, claudeCall]);
+});
+
+test('terminal CLI update menus return one level at a time and restore the selected item', async () => {
+  const { manageUpdates } = await import('../src/terminal-updates.js');
+  const view = { revision: 'selected-revision' } as import('../src/ui-contract.js').ConfigView;
+  const status = { supported: true, currentVersion: '1.0', latestVersion: '1.1', checkedAt: 1, automatic: false,
+    state: 'idle' as const, updateAvailable: true, managed: false, previousVersion: null, error: null };
+  const manager = {
+    async codexUpdate(input?: unknown) { assert.equal(input, undefined); return status; },
+    async claudeUpdate(input?: unknown) {
+      assert.equal(input, undefined);
+      return [{ ...status, profileId: null, label: 'Claude Code', updateSupported: true }];
+    },
+  } as unknown as Management;
+  const script = terminalScript([selectedAction('automatic', 'codex'), 'claude:', 'automatic', '$escape', '$escape']);
+  const focus: (string | undefined)[] = [], preferences: (boolean | undefined)[] = [];
+  const ui = {
+    ...script,
+    async select(_label: string, _options: import('../src/config-prompts.js').Option[], initial?: string) {
+      focus.push(initial);
+      return script.select();
+    },
+    async confirm(_label: string, initial?: boolean) {
+      preferences.push(initial);
+      if (preferences.length === 2) return true;
+      throw new Back();
+    },
+  };
+  await assert.rejects(manageUpdates(manager, ui, view), Back);
+  assert.deepEqual(focus, [undefined, 'codex', undefined, 'automatic', 'claude:']);
+  assert.deepEqual(preferences, [false, false, undefined, true]);
+
+  const home = { ...terminalScript([selectedAction('automatic', 'codex')]), async confirm(): Promise<boolean> { throw new Home(); } };
+  await assert.rejects(manageUpdates(manager, home, view), Home);
 });
 
 test('terminal config enables Claude, edits its isolated model and selects the default executor independently', async t => {
