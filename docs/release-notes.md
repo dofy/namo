@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.8.1 — 2026-12-01
+
+- When a Feishu task completes, Namo updates the original progress card with
+  the result. Namo measures the serialized request body and adds continuation
+  cards when the result exceeds Feishu's limits.
+- When you mention Namo in a group topic, it reads the visible root message and
+  up to 20 earlier replies as context and answers in the same topic.
+- Updating an existing background service requires a receiver restart. Follow
+  the [offline upgrade procedure](operations.md#installation-upgrades-and-rollback).
+
 ## 0.8.0 — 2026-11-27
 
 - The workbench can be accessed remotely through an explicitly configured
