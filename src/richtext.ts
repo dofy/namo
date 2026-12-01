@@ -33,15 +33,32 @@ export function openFence(text:string):string|undefined {
 export function fenceState(text:string):boolean {return !!openFence(text);}
 const balanceFences=(text:string):string=>{const fence=openFence(text);return text+(fence?'\n'+fence:'');};
 /** Transform prose only: code fences must keep their literal contents. */
-function proseLines(text:string, transform:(line:string,index:number,lines:string[])=>string):string {
+function proseLines(text:string, transform:(line:string,index:number,lines:string[])=>string, code = (line:string)=>line):string {
   let fence:{mark:string;length:number}|undefined;
   const lines=text.split('\n');
   return lines.map((line,index)=>{
     const match=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if(fence){if(match&&match[1][0]===fence.mark&&match[1].length>=fence.length&&!match[2].trim())fence=undefined;return line;}
+    if(fence){if(match&&match[1][0]===fence.mark&&match[1].length>=fence.length&&!match[2].trim()){fence=undefined;return line;}return code(line);}
     if(match){fence={mark:match[1][0],length:match[1].length};return line;}
     return transform(line,index,lines);
   }).join('\n');
+}
+
+export function resultCardWidth(text: string): 'compact' | 'default' | 'fill' {
+  let wide = false, hasCode = false, proseCount = 0;
+  proseLines(text, (line, index, lines) => {
+    if (line.trim()) proseCount++;
+    const separator = lines[index + 1]?.trim().replace(/^\||\|$/g, '');
+    wide ||= line.trim().replace(/^\||\|$/g, '').includes('|')
+      && /^\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+$/.test(separator ?? '');
+    return line;
+  }, line => {
+    hasCode = true;
+    wide ||= line.replaceAll('\t', '    ').length > 88;
+    return line;
+  });
+  if (wide) return 'fill';
+  return !hasCode && text.trim().length <= 220 && proseCount <= 4 ? 'compact' : 'default';
 }
 const safeLink=(href:string):boolean=>{try {const url=new URL(href);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password;}catch{return false;}};
 export function safeMarkdown(text:string):string {

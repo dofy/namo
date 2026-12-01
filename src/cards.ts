@@ -7,7 +7,7 @@ import { digest } from './paths.js';
 import { readEvidence } from './evidence.js';
 import { hasExecution, taskStateLabel, taskStatus } from './presentation.js';
 import { progressState, taskElapsed } from './task-progress.js';
-import { cardMarkdown, resultMarkdown, hasMarkdown, openFence } from './richtext.js';
+import { cardMarkdown, resultMarkdown, resultCardWidth, hasMarkdown, openFence } from './richtext.js';
 import { Waits, WaitInputError, linkedExternalWait, type TaskWait } from './waits.js';
 import { makeRedactor } from './safety.js';
 import { savedTitle } from './title-summary.js';
@@ -72,7 +72,7 @@ export function renderProgressCard(task: Task, progress: TaskCardProgress, title
   const count = progress.steps?.filter(step => step.status === 'completed').length;
   const caption = progress.steps?.length ? `做完 ${count} / ${progress.steps.length} · ${taskElapsed(task)}`
     : started ? `${progress.label} · ${taskElapsed(task)}` : taskElapsed(task);
-  return { schema: '2.0', config: { update_multi: true }, body: { elements: [
+  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, body: { elements: [
     taskHeading(title ?? 'Namo 任务', status, started || task.state === 'queued' ? 'blue' : 'orange', caption, avatar),
     ...(steps.length ? [{ tag: 'hr' }, ...steps] : []), ...progress.notes.map(muted), ...actions,
   ] } };
@@ -85,7 +85,7 @@ export function renderCompletedProgressCard(task: Task, progress: TaskCardProgre
   const summary = total ? `${done === total ? total : `${done} / ${total}`} 步 · ` : '';
   const elapsed = task.startedAt ? `${summary}用时 ${taskElapsed(task)}` : '';
   const process = [...taskSteps(task, progress), ...actions];
-  return { schema: '2.0', config: { update_multi: true }, body: { elements: [
+  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, body: { elements: [
     taskHeading(title ?? 'Namo 任务', taskStateLabel(task.state), task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
     ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : []),
   ] } };
@@ -95,7 +95,7 @@ type ProgressElement = { tag: string; elements?: object[]; actions?: (Record<str
 
 export function sharedProgressCard(card: object) {
   const { config: _legacyConfig, elements, ...header } = card as { config: object; elements: ProgressElement[]; header?: object };
-  return { schema: '2.0', config: { update_multi: true }, ...header, body: { elements: elements.flatMap<object>(element => {
+  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, ...header, body: { elements: elements.flatMap<object>(element => {
     if (element.tag === 'action') return element.actions!.map(({ value, ...button }) => ({ ...button, behaviors: [{ type: 'callback', value }] }));
     if (element.tag === 'note') return element.elements!.map(text => ({ tag: 'div', text: { ...text, text_size: 'notation' } }));
     return [element];
@@ -195,7 +195,7 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
   const icon=part?'📝':kind==='external-wait'?'⏳':({queued:'⏳',running:'⏳',waiting:'💬',succeeded:'✅',failed:'⚠️',cancelled:'⏹️',interrupted:'⚠️',needs_attention:'⚠️'} as Record<string,string>)[t.state]??'ℹ️';
   const title=titleSummary?`${icon} ${state} · ${titleSummary}`:`${icon} ${state}`;
   if (kind==='result') return {
-    schema:'2.0',config:{update_multi:true},
+    schema:'2.0',config:{update_multi:true,width_mode:resultCardWidth(content)},
     header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':'orange'},
     body:{elements:[...structuredResult(content),
       ...(!part&&context?[resultProvenance(context)]:[]),

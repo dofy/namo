@@ -226,3 +226,13 @@ test('structured result escapes untrusted alert content and respects code fences
   assert.ok(box);assert.equal(box.columns[0].elements[0].margin,'10px 12px 10px 12px');assert.match(JSON.stringify(box),/注意/);assert.doesNotMatch(JSON.stringify(box),/<at/);
   assert.match(JSON.stringify(elements),/literal/);
 });
+
+test('result cards fit short answers, prose and wide Markdown content', t => {
+  const f = fixture(t);
+  const width = (text: string) => (renderTaskCard(f.task, text, 'result', 0) as { config: { width_mode: string } }).config.width_mode;
+  assert.equal(width('核对完毕，结果一致。'), 'compact');
+  assert.equal(width('这是一段需要正常阅读宽度的普通正文。'.repeat(16)), 'default');
+  assert.equal(width('项目 | 状态 | 说明\n--- | :---: | ---\n页面 | 通过 | 已核对'), 'fill');
+  assert.equal(width('```text\n项目 | 状态\n--- | ---\n```'), 'default');
+  assert.equal(width('```ts\n' + 'x'.repeat(100) + '\n```'), 'fill');
+});

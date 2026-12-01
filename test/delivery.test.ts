@@ -208,6 +208,7 @@ test('task delivery sends visible results independently of the progress card', a
       assert.equal(id, 'om-card-1');
       const json = JSON.stringify(card);
       assert.match(json, /img_namo/);
+      assert.equal((card as { config: { width_mode: string } }).config.width_mode, 'compact');
       assert.match(json, sendError === 'unknown' ? /回复投递待核对/ : /回复已发出/);
       assert.doesNotMatch(json, /完整结果|回复（续）|看详情/);
       const { elements } = (card as { body: { elements: { tag: string; expanded?: boolean; header?: { title: { content: string } } }[] } }).body;
