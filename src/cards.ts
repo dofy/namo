@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DeliveryRoute } from './engine.js';
-import { FEISHU_CARD_BODY_LIMIT, feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
+import { FEISHU_CARD_BODY_LIMIT, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
 import type { Store, Outbox, Incoming } from './store.js';
 import { Tasks, type Task } from './tasks.js';
 import { digest } from './paths.js';
@@ -78,18 +78,16 @@ export function renderProgressCard(task: Task, progress: TaskCardProgress, title
   ] } };
 }
 
-function renderResultCard(task: Task, content: string, part: number, title: string | undefined, avatar: string | undefined,
-  progress?: TaskCardProgress, context?: ResultContext, record?: TaskCardAction) {
-  const detail = folded(part ? '看续卡详情' : '看详情', structuredResult(content));
-  const steps = progress ? taskSteps(task, progress) : [];
-  const total = progress?.steps?.length ?? 0;
-  const done = progress?.steps?.filter(step => step.status === 'completed').length ?? 0;
+export function renderCompletedProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined,
+  avatar: string | undefined, delivery: string | undefined, actions: object[]) {
+  const total = progress.steps?.length ?? 0;
+  const done = progress.steps?.filter(step => step.status === 'completed').length ?? 0;
   const summary = total ? `${done === total ? total : `${done} / ${total}`} 步 · ` : '';
   const elapsed = task.startedAt ? `${summary}用时 ${taskElapsed(task)}` : '';
-  const process = [ ...steps, ...(context ? [resultProvenance(context)] : []), ...(record ? [cardButton(record)] : []) ];
-  return { schema: '2.0', config: { update_multi: true }, body: { elements: part ? [detail] : [
+  const process = [...taskSteps(task, progress), ...actions];
+  return { schema: '2.0', config: { update_multi: true }, body: { elements: [
     taskHeading(title ?? 'Namo 任务', taskStateLabel(task.state), task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
-    detail, ...(process.length ? [folded('看过程', process)] : []),
+    ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : []),
   ] } };
 }
 
@@ -221,10 +219,9 @@ function hasResultCard(store: Store, task: Task, content: string): boolean {
     || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content);
 }
 
-export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string, update: boolean): number {
+export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string): number {
   const route: DeliveryRoute | undefined = output.route ? JSON.parse(output.route) : undefined;
-  const body = update ? feishuCardUpdateBody(payload)
-    : route ? feishuReplyBody('interactive', payload, output.uuid, route.thread)
+  const body = route ? feishuReplyBody('interactive', payload, output.uuid, route.thread)
     : feishuMessageBody(output.chatId, 'interactive', payload, output.uuid);
   return Buffer.byteLength(JSON.stringify(body));
 }
@@ -238,7 +235,7 @@ export class Cards {
   constructor(private store: Store, private canAccess: (task:Task)=>boolean = ()=>true, private directoryDecision?:(id:string,input:Incoming,approve:boolean)=>string, private mcpDecision?:(id:string,input:Incoming,action:'approve'|'reject',always:boolean)=>{ok:boolean;text:string}, private redact:(text:string)=>string = text=>text, private avatar?: string) {}
 
   /** Pack the still-unsent result as cards before any part reaches the platform. */
-  prepareResult(output: Outbox, update: boolean, smallerLimit?: number): Outbox {
+  prepareResult(output: Outbox, smallerLimit?: number): Outbox {
     if (output.kind !== 'result' || (!smallerLimit && (output.part !== 0 || output.payload))) return output;
     const task = this.store.db.prepare('SELECT * FROM tasks WHERE inboxKey=?').get(output.inboxKey) as unknown as Task | undefined;
     if (!task) return output;
@@ -247,10 +244,10 @@ export class Cards {
       const rows = allRows.filter(row => row.part >= output.part);
       if (rows[0]?.state !== 'sending' || rows.slice(1).some(row => row.state !== 'pending' || (!smallerLimit && row.payload))) return output;
       const source = rows.map(row => row.content).join('');
-      if (!smallerLimit && !update && rows.length === 1 && !hasResultCard(this.store, task, source)) return output;
+      const hasProgress = !!this.store.db.prepare("SELECT 1 FROM outbox WHERE inboxKey=? AND kind='progress' AND mutableProgress=1 AND state='sent'").get(output.inboxKey);
+      if (!smallerLimit && !hasProgress && rows.length === 1 && !hasResultCard(this.store, task, source)) return output;
 
       const title = taskTitleSummary(this.store, task, 'progress', '', this.redact);
-      const progress = output.part ? undefined : progressState(this.store, task);
       const context = resultContext(this.store, task);
       const token = randomBytes(24).toString('base64url');
       const chars = Array.from(source);
@@ -262,15 +259,12 @@ export class Cards {
         const fence = openFence(earlier + chars.slice(0, offset).join(''));
         const render = (end: number) => {
           const content = chars.slice(offset, end).join('');
-          const card = renderResultCard(task, (fence ? fence + '\n' : '') + content, part, title, this.avatar,
-            progress, context, part ? undefined : { action: 'details', token });
-          if (update && !part && card.body.elements[0]) {
-            // Feishu normalizes raw card reads. This ID identifies the exact result edit.
-            Object.assign(card.body.elements[0], { element_id: `r${uuid.replaceAll('-', '').slice(0, 19)}` });
-          }
+          const card = renderTaskCard(task, (fence ? fence + '\n' : '') + content, 'result', part,
+            part ? [] : [{ action: 'details', token, label: '查看执行记录' }], undefined, context, undefined, part ? undefined : title) as { header?: object; body: object };
+          if (hasProgress && !part) delete card.header;
           const payload = JSON.stringify(card);
           const limit = parts.length ? FEISHU_CARD_BODY_LIMIT : smallerLimit ?? FEISHU_CARD_BODY_LIMIT;
-          const fits = resultCardRequestBytes({ ...output, uuid }, payload, update && !part) <= limit && cardComponents(card.body) <= 200;
+          const fits = resultCardRequestBytes({ ...output, uuid }, payload) <= limit && cardComponents(card.body) <= 200;
           return { content, payload, uuid, fits };
         };
         let packed = render(chars.length);

@@ -307,8 +307,7 @@ export class Tasks {
       new Waits(this.store).close(t.id, error === 'cancelled');
       const unresolved = this.store.db.prepare("SELECT 1 FROM task_messages WHERE taskId=? AND role='revision' AND dispatch NOT IN ('accepted','applied') LIMIT 1").get(t.id);
       const state = error === 'cancelled' ? 'cancelled' : ['interrupted','runner_lost'].includes(error ?? '') ? 'interrupted' : error ? 'failed' : unresolved ? 'needs_attention' : 'succeeded';
-      const progressSent=this.store.db.prepare("SELECT 1 FROM outbox WHERE inboxKey=? AND kind='progress' AND (state IN ('unknown','sending') OR EXISTS(SELECT 1 FROM progress_updates u WHERE u.outboxId=outbox.id AND u.state IN ('unknown','failed','sending')))").get(t.inboxKey);
-      this.store.finish(t.inboxKey, text + (progressSent?'\n\n本条是最终结果；进度卡若未同步，请以本条为准。':'') + (unresolved ? '\n\n注意：有补充要求尚未确认送入执行器，未自动重送。请询问任务状态后明确发起后续任务。' : ''), error);
+      this.store.finish(t.inboxKey, text + (unresolved ? '\n\n注意：有补充要求尚未确认送入执行器，未自动重送。请询问任务状态后明确发起后续任务。' : ''), error);
       this.store.db.prepare('UPDATE tasks SET state=?,error=?,finishedAt=? WHERE id=?').run(state, error ?? null, Date.now(), t.id);
       this.store.db.prepare('UPDATE task_runs SET state=?,error=?,finishedAt=? WHERE id=?').run(error ? state : 'succeeded', error ?? null, Date.now(), run);
       this.progress();
