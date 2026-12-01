@@ -8,8 +8,10 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { evidenceItem } from './evidence.js';
+import { openClaudeTool } from './claude-mcp.js';
 import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
 import { REVIEW_RESPONSE_STYLE } from './github-review.js';
+import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
 import { planProgress, type PublicPlanStep } from './public-progress.js';
 import type { AgentProfile, ClaudeGateway } from './agent-registry.js';
 import type { AutoMemoryInput } from './auto-memory.js';
@@ -21,6 +23,8 @@ import { RuntimeError, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type 
 import { codexEnvironment } from './safety.js';
 
 const TODO_TOOL = 'TodoWrite';
+const MCP_SERVER = 'namo_host';
+const CLAUDE_MCP_TOOL = `mcp__${MCP_SERVER}__${MCP_TOOL.name}`;
 const TODO_INSTRUCTIONS = '较长任务用 TodoWrite 登记本轮公开清单，完成实际工作后更新，并在答复前记录最后状态。保持步骤名称简短且稳定，不包含凭据、路径或内部推理。最终答复直接交付结果，省略步骤回顾。';
 
 function todoSteps(input: unknown): PublicPlanStep[] | undefined {
@@ -232,6 +236,13 @@ export class ClaudeRuntime implements Runtime {
     const sandbox = commandTools ? commandSandbox(policy, r.cwd, this.config.codex.networkAccess === true) : undefined;
     const review = commandTools && r.reviewUrl && r.onReview
       ? await openClaudeReview(this.config.dataDir, r.reviewUrl, r) : undefined;
+    const mcp = commandTools && !review && r.onMcp && this.config.mcpConnections?.length
+      ? await openClaudeTool(this.config.dataDir, r.signal, {
+        serverName: MCP_SERVER, tool: MCP_TOOL, callLimit: 30, run: r.onMcp,
+        unavailable: 'mcp_connection_failed', errorPrefix: 'mcp_',
+      })
+      : undefined;
+    const bridge = review ?? mcp;
     const reportTodos = !!(commandTools && r.onProgress);
     const builtIns = commandTools && !review ? ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] : [];
     if (reportTodos) builtIns.push(TODO_TOOL);
@@ -243,7 +254,7 @@ export class ClaudeRuntime implements Runtime {
         deny: policy?.deny ?? [], blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true,
         ...(permitted.length ? { allow: permitted } : {}),
       },
-      ...(review ? { disableClaudeAiConnectors: true } : {}),
+      ...(bridge ? { disableClaudeAiConnectors: true } : {}),
       ...(sandbox ? { sandbox } : {}),
     };
     const args = ['--print', '--restricted', '--no-chrome', '--strict-mcp-config',
@@ -252,10 +263,13 @@ export class ClaudeRuntime implements Runtime {
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       r.threadId ? '--resume' : '--session-id', threadId];
     const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
-    if (review) args.push('--disable-slash-commands', '--allowed-tools', [CLAUDE_REVIEW_TOOL, ...(reportTodos ? [TODO_TOOL] : [])].join(','),
-      '--mcp-config', review.configFile, '--append-system-prompt', [review.instructions, ...responseInstructions].join('\n'));
+    if (bridge) {
+      args.push('--disable-slash-commands', '--system-prompt-snapshot', 'off', '--mcp-config', bridge.configFile,
+        '--allowed-tools', [...permitted, review ? CLAUDE_REVIEW_TOOL : CLAUDE_MCP_TOOL].join(','));
+      responseInstructions.unshift(review?.instructions ?? MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
+    }
     else args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
-    if (commandTools && !review) args.push('--append-system-prompt', responseInstructions.join('\n'));
+    if (commandTools) args.push('--append-system-prompt', responseInstructions.join('\n'));
     if (checkpoint) args.push('--resume-session-at', checkpoint);
     if (model) args.push('--model', model);
     if (directories.length && !review) args.push('--add-dir', ...directories);
@@ -266,8 +280,8 @@ export class ClaudeRuntime implements Runtime {
         env.CLAUDE_CODE_ENABLE_TASKS = '0';
         env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
       }
-      if (extracting || review) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-      if (review) {
+      if (extracting || bridge) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+      if (bridge) {
         env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
         env.CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME = '1';
         env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
@@ -323,6 +337,10 @@ export class ClaudeRuntime implements Runtime {
           if (review && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_REVIEW_TOOL)
             || event.tools.some((tool: unknown) => tool !== CLAUDE_REVIEW_TOOL && !(reportTodos && tool === TODO_TOOL))))
             throw new RuntimeError('github_review_tool_unavailable');
+          if (mcp && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_MCP_TOOL)
+            || event.tools.some((tool: unknown) => typeof tool !== 'string'
+              || !builtIns.includes(tool) && tool !== CLAUDE_MCP_TOOL)))
+            throw new RuntimeError('claude_mcp_tool_unavailable');
           r.onActivity?.('working');
           if (isModelId(event.model)) { r.onModel?.(event.model); r.onRuntimeModel?.(event.model); }
         } else if (event.type === 'assistant') {
@@ -389,6 +407,6 @@ export class ClaudeRuntime implements Runtime {
       if (r.signal.aborted) cancel();
       child.stdin.end(input);
     });
-    return review ? result.finally(review.close) : result;
+    return bridge ? result.finally(bridge.close) : result;
   }
 }

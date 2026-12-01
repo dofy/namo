@@ -269,6 +269,66 @@ test('Claude PR reads send only the selected target to the authenticated host to
   assert.equal(existsSync(bridge.configFile),false);
 });
 
+test('Claude exposes Namo MCP in new and resumed task sessions with host authorization', async t => {
+  const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
+  const raw = JSON.parse(readFileSync(f.file, 'utf8'));
+  raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
+    gateway: { baseUrl: 'https://gateway.example', auth: 'bearer', secret: 'fixture-gateway-key' },
+  } } };
+  raw.mcpConnections = [{ id: 'linear', type: 'remote', url: 'https://mcp.linear.app/mcp', token: credential }];
+  writeFileSync(f.file, JSON.stringify(raw));
+  const write = { operation: 'call', connection: 'linear', tool: 'save_issue', arguments: { title: 'Fixture only' } };
+  writeFileSync(bin, `#!${process.execPath}
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { Client } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/sdk/client/index.js'))};
+import { StreamableHTTPClientTransport } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js'))};
+const args = process.argv.slice(2), arg = option => args[args.indexOf(option) + 1];
+assert.ok(args.includes('--strict-mcp-config') && args.includes('--restricted') && args.includes('--disable-slash-commands'));
+assert.equal(args.includes('--safe-mode'), false);
+assert.equal(arg('--system-prompt-snapshot'), 'off');
+assert.equal(JSON.parse(arg('--settings')).disableClaudeAiConnectors, true);
+assert.equal(process.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(config).mcpServers;
+assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
+assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
+assert.deepEqual(Object.keys(servers), ['namo_host']);
+const name = 'mcp__namo_host__mcp_read';
+assert.ok(arg('--allowed-tools').split(',').includes(name));
+assert.ok(arg('--append-system-prompt').includes(name));
+const connection = servers.namo_host;
+const client = new Client({ name: 'fixture', version: '1' });
+await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read']);
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const { session_id } = JSON.parse(input);
+assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name] }));
+for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
+  const reply = await client.callTool({ name: 'mcp_read', arguments: request });
+  assert.equal(reply.isError, undefined);
+  assert.deepEqual(JSON.parse(reply.content[0].text), { operation: request.operation });
+}
+await client.close();
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
+`, { mode: 0o700 });
+  const runtime = runtimeFor(loadConfig(f.file), 'claude');
+  const requests: unknown[] = [];
+  const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
+    onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false);
+      requests.push(args);
+      return { operation: (args as { operation: string }).operation };
+    },
+  };
+  const first = await runtime.run(request);
+  assert.equal(first.text, 'Connected');
+  assert.equal((await runtime.run({ ...request, threadId: first.threadId })).threadId, first.threadId);
+  const turnRequests = [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, write];
+  assert.deepEqual(requests, [...turnRequests, ...turnRequests]);
+});
+
 test('PR ast-grep matches syntax instead of text and bounds its output', async () => {
   const code = '// fetch("comment")\nconst text = "fetch(1)";\n  fetch(input);\n';
   assert.deepEqual(await scanReviewSource('src/index.ts',code,'fetch($ARG)'),{pattern:'fetch($ARG)',totalMatches:1,
