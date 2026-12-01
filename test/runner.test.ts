@@ -13,6 +13,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { loadConfig } from '../src/config.js';
 import { Store, type Incoming } from '../src/store.js';
 import { RuntimeError, type Runtime } from '../src/runtime.js';
+import { readProgress } from '../src/public-progress.js';
 import { requestDirectory, decideDirectory, applyDirectoryRequests, getDirectoryRequest } from '../src/directory-approval.js';
 import { Engine } from '../src/engine.js';
 import { RunnerRuntime } from '../src/runner.js';
@@ -137,6 +138,10 @@ appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, input, home: proce
 output({ type: 'system', subtype: 'init', session_id: id, model: 'claude-sonnet-test' });
 const text = input.message.content[0].text;
 if (text !== 'hold' && JSON.parse(text).messages?.[0]?.text === 'hello') {
+  for (const [callId, content, status, error] of [['todo-ok', '核对示例', 'completed', false], ['todo-denied', '被拒绝的计划', 'pending', true]]) {
+    output({ type: 'assistant', session_id: id, message: { content: [{ type: 'tool_use', name: 'TodoWrite', id: callId, input: { todos: [{ content, status }] } }] } });
+    output({ type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: callId, is_error: error }] } });
+  }
   output({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id: 'cmd-ok', input: { command: 'curl https://example.test/private-command-argument' } }] } });
   output({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd-ok', content: 'private-command-output' }] } });
   output({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id: 'cmd-failed', input: { command: 'git status' } }] } });
@@ -174,6 +179,10 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
     { kind: 'command', label: 'git status', status: 'failed' },
   ]);
   assert.doesNotMatch(JSON.stringify(evidence), /private-(?:command|failure)-/);
+  const progress = readProgress(f.store, evidence.runId);
+  assert.equal(progress?.steps?.length, 1);
+  assert.equal(progress?.steps?.[0].label, '核对示例');
+  assert.ok(progress?.steps?.[0].completedAt);
   const thread = f.tasks.thread(first);
   assert.match(thread ?? '', /^[0-9a-f-]{36}$/);
   await send('to-codex', '/agent codex');
@@ -188,12 +197,12 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
   assert.ok(rows[0].args.includes('--session-id'));
   assert.equal(rows[1].args[rows[1].args.indexOf('--resume') + 1], thread);
   assert.equal(rows[1].args[rows[1].args.indexOf('--model') + 1], 'sonnet');
-  assert.equal(rows[1].args[rows[1].args.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write,Bash');
+  assert.equal(rows[1].args[rows[1].args.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write,Bash,TodoWrite');
   assert.ok(rows[1].args.includes('--restricted'));
   assert.ok(rows[1].args.includes('--strict-mcp-config'));
   const policy = JSON.parse(rows[1].args[rows[1].args.indexOf('--settings') + 1]);
   assert.ok(policy.permissions.deny.includes(`Read(/${raw.codex.denyPaths[0]})`));
-  assert.deepEqual(policy.permissions.allow, ['Bash']);
+  assert.deepEqual(policy.permissions.allow, ['Bash','TodoWrite']);
   assert.equal(policy.sandbox.enabled, true);
   assert.equal(policy.sandbox.failIfUnavailable, true);
   assert.equal(policy.sandbox.allowUnsandboxedCommands, false);

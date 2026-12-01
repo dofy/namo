@@ -1,4 +1,5 @@
 import * as lark from '@larksuiteoapi/node-sdk';
+import { readFile } from 'node:fs/promises';
 import type { Config } from './config.js';
 import type { Incoming } from './store.js';
 import { SendError, type Sender, type DeliveryRoute } from './engine.js';
@@ -10,6 +11,49 @@ import type { PreparedArtifact } from './artifacts.js';
 import { admitted } from './access.js';
 import { feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
 import { earlierInTopic, topicReplyLimit, type TopicMessage, type TopicReader } from './topic-context.js';
+
+const avatarByteLimit = 2 * 1024 * 1024;
+
+function avatarSources(value: unknown, domain: Config['feishu']['domain']): URL[] {
+  if (typeof value !== 'string' || !URL.canParse(value)) return [];
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.port || url.username || url.password) return [];
+  const fileHost = domain === 'lark' ? 'internal-api-lark-file.larksuite.com' : 'internal-api-lark-file.feishu.cn';
+  const isCdn = /(?:^|\.)(?:feishucdn\.com|larksuitecdn\.com|larksuitedcn\.com)$/u.test(url.hostname);
+  if (!isCdn && url.hostname !== fileHost) return [];
+  if (!isCdn || !url.pathname.startsWith('/static-resource/v1/')) return [url];
+  // The OpenAPI file host serves the same static resource when a regional CDN is unreachable.
+  const file = new URL(url);
+  file.hostname = fileHost;
+  return [file, url];
+}
+
+async function downloadAvatar(sources: URL[]): Promise<Buffer | undefined> {
+  for (const source of sources) {
+    try {
+      const response = await fetch(source, { redirect: 'error', signal: AbortSignal.timeout(3_500) });
+      const mime = response.headers.get('content-type')?.split(';')[0];
+      if (!response.ok || !mime || !/^image\/(png|jpeg|webp|gif)$/i.test(mime)
+        || Number(response.headers.get('content-length')) > avatarByteLimit || !response.body) {
+        await response.body?.cancel();
+        continue;
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > avatarByteLimit) break;
+          chunks.push(value);
+        }
+        if (size > 0 && size <= avatarByteLimit) return Buffer.concat(chunks, size);
+      } finally { await reader.cancel().catch(() => {}); }
+    } catch { /* Try the next official source. */ }
+  }
+}
 
 function messageRequestError(error: unknown, fallback: string): SendError {
   const response = (error as { response?: { status?: number; data?: { code?: number } } } | null)?.response;
@@ -95,6 +139,8 @@ export class FeishuTransport implements Sender {
   }
   private client: lark.Client;
   private ws?: lark.WSClient;
+  private avatarUrls: URL[] = [];
+  private avatarUpload?: Promise<string | undefined>;
   constructor(private config: Config['feishu'], private log: (event: string, fields?: Record<string, unknown>) => void) {
     // All requests, including token acquisition, have a bounded transport wait.
     lark.defaultHttpInstance.defaults.timeout = 15_000;
@@ -114,8 +160,10 @@ export class FeishuTransport implements Sender {
     let identity: any;
     try { identity = await this.client.request({ method: 'GET', url: '/open-apis/bot/v3/info' }); }
     catch { throw new Error('飞书身份查询失败：请检查 App ID、Secret、网络和机器人能力'); }
-    const botId = identity?.bot?.open_id ?? identity?.data?.bot?.open_id;
+    const bot = identity?.bot ?? identity?.data?.bot;
+    const botId = bot?.open_id;
     if (identity?.code !== 0 || !botId) throw new Error('无法取得飞书 bot 身份，拒绝在身份不明时接收消息');
+    this.avatarUrls = avatarSources(bot.avatar_url, this.config.domain);
     const silent = () => {};
     this.ws = new lark.WSClient({ appId: this.config.appId, appSecret: this.config.appSecret,
       domain: this.config.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu,
@@ -145,6 +193,7 @@ export class FeishuTransport implements Sender {
       },
     });
     await this.ws.start({ eventDispatcher: dispatcher });
+    if (this.config.cards) void this.taskCardAvatar();
     // The SDK/server can delay its first retry by up to 30 seconds. Allow that
     // retry, but bound both an individual handshake and startup readiness.
     const deadline = Date.now() + 60_000;
@@ -268,6 +317,17 @@ export class FeishuTransport implements Sender {
       const result=await this.client.im.image.create({data:{image_type:'message',image:artifact.readPayload()}});
       if(!result?.image_key)throw new SendError(true,'image_upload_missing_receipt');return result.image_key;
     }catch(e){if(e instanceof SendError)throw e;throw new SendError(true,'image_upload_unknown');}
+  }
+  taskCardAvatar(): Promise<string | undefined> {
+    return this.avatarUpload ??= this.uploadTaskCardAvatar();
+  }
+  private async uploadTaskCardAvatar(): Promise<string | undefined> {
+    try {
+      const image = await downloadAvatar(this.avatarUrls) ?? await readFile(new URL('../../assets/namo-logo.png', import.meta.url));
+      const result = await this.client.im.image.create({ data: { image_type: 'message', image } });
+      if (result?.image_key) return result.image_key;
+    } catch { /* The card remains available if the branding upload fails. */ }
+    this.log('task_card_avatar_unavailable');
   }
   async sendImage(chatId:string,imageKey:string,uuid:string,route:DeliveryRoute):Promise<string>{
     return this.createMessage(chatId,'image',JSON.stringify({image_key:imageKey}),uuid,route);

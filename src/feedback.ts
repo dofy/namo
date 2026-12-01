@@ -2,7 +2,7 @@ import type { Store } from './store.js';
 import type { Sender } from './engine.js';
 import type { Task } from './tasks.js';
 import { isDeepStrictEqual } from 'node:util';
-import { renderTaskCard, sharedProgressCard, taskTitleSummary } from './cards.js';
+import { renderProgressCard, renderTaskCard, sharedProgressCard, taskTitleSummary } from './cards.js';
 import { progressState } from './task-progress.js';
 import { Waits } from './waits.js';
 import { savedTitle } from './title-summary.js';
@@ -269,15 +269,23 @@ export class Feedback {
       }
       const important=state.terminal||task.state==='waiting';
       if(!important&&now-Number(last?.createdAt??row.acceptedAt??0)<(changed?cadence:heartbeat))continue;
-      let card=renderTaskCard(task,state.content,'progress',0,[],state.totals,undefined,undefined,summary);
-      // Preserve only the original authorized action tokens, whose acceptance rechecks current task/version.
-      if (original.schema === '2.0') {
-        const shared = sharedProgressCard(card);
-        if (!state.terminal) shared.body.elements.push(...original.body.elements.filter((x: { tag: string }) => x.tag === 'button'));
-        card = shared;
-      } else if (!state.terminal) {
-        const actions = original.elements?.filter((x: { tag: string }) => x.tag === 'action') ?? [];
-        (card as { elements: unknown[] }).elements.push(...actions);
+      const first = original.body?.elements?.[0];
+      const buttons = original.body?.elements?.filter((x: { tag: string }) => x.tag === 'button') ?? [];
+      let card: object;
+      if (!state.terminal && first?.element_id === 'task_heading') {
+        const avatar = first.columns?.[0]?.elements?.[0]?.img_key;
+        card = renderProgressCard(task, state, summary, avatar, buttons);
+      } else {
+        // Older cards and a card retired after a separate result keep their layout.
+        const legacy = renderTaskCard(task,state.content,'progress',0,[],state.totals,undefined,undefined,summary) as { elements: object[] };
+        if (original.schema === '2.0') {
+          const shared = sharedProgressCard(legacy);
+          if (!state.terminal) shared.body.elements.push(...buttons);
+          card = shared;
+        } else {
+          if (!state.terminal) legacy.elements.push(...(original.elements?.filter((x: { tag: string }) => x.tag === 'action') ?? []));
+          card = legacy;
+        }
       }
       const content=JSON.stringify(card),version=Number(last?.version??0)+1;
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending',?,?,?,?)").run(row.outputId,version,state.phase,content,now,revision);

@@ -17,6 +17,7 @@ export interface Task extends Workstream {
 export interface Revision { inboxKey: string; text: string; version: number; dispatch: string; }
 export const scopeOf = (m: Incoming) => m.envelope?.scopeKey ?? m.chatKey;
 export const sessionKey = (w: string) => `workstream:${w}`;
+export const toolSessionKey = (threadId: string) => `control-tools-v5-thread:${threadId}`;
 export const PROGRESS_DELAY_MS = 200;
 const id = (prefix: string) => `${prefix}-${randomBytes(6).toString('hex').toUpperCase()}`;
 export class TaskInputError extends Error {}
@@ -43,7 +44,7 @@ export class Tasks {
   upgradeToolSession(t:Task):void {
     if (this.selection(t.id)?.adapter === 'claude') return;
     const key=this.sessionKey(t), thread=this.store.thread(key);
-    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(`control-tools-v4-thread:${thread}`)) return;
+    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread))) return;
     this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run(`session-refresh:${key}`,JSON.stringify({before:Date.now(),previousThread:thread}));
     this.store.clearThread(key);

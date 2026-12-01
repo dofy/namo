@@ -53,7 +53,7 @@ test('long task gets one compact progress card and completion does not resend it
   await waitFor(hold.started); assert.equal(f.cards.length, 0);
   f.age('slow'); await f.engine.pump(); await waitFor(() => f.cards.length === 1);
   const visible = JSON.stringify(f.cards[0]);
-  assert.match(visible, /正在处理/); assert.match(visible, /停止任务/);
+  assert.match(visible, /进行中/); assert.match(visible, /停止任务/);
   assert.doesNotMatch(visible, /N-[A-F0-9]{12}|W-[A-F0-9]{12}|输入版本|接收记录|\/amend/);
   hold.finish(); await waitFor(() => f.store.get('slow')?.state === 'replied');
   await f.engine.pump(); assert.equal(f.cards.length, 1); assert.deepEqual(f.texts, [answer.text]);
@@ -148,12 +148,12 @@ test('latest task is scoped to its owner and topic even after many newer tasks e
 });
 
 const gate = () => { let release!:()=>void; const promise=new Promise<void>(r=>{release=r;}); return {promise,release}; };
-test('background title summaries do not delay the task or result and consume the daily budget once each',async t=>{
+test('a background task title does not delay the result or cause a late rewrite',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'namo-title-')),store=new Store(join(dir,'db')),first=gate();let finish!:(value:RunResult)=>void;
-  const calls:string[]=[],cards:any[]=[],updates:any[]=[];
+  const calls:string[]=[],cards:any[]=[];
   const runtime:Runtime={persistent:true,run(r){return new Promise((resolve,reject)=>{finish=resolve;r.signal.addEventListener('abort',()=>reject(new RuntimeError('receiver_detached')),{once:true});});},async summarizeTitle(input){calls.push(input.phase);if(input.phase==='task')await first.promise;return input.phase==='task'?'整理项目文档':'文档已更新';}};
   const parsed=parseConfig({dataDir:dir,concurrency:2,codex:{dailyTurnLimit:3},feishu:{cards:true,allowedUserIds:['alice']}},join(dir,'config.json'));
-  const engine=new Engine(store,runtime,{async send(_c,_text,id){return id;},async sendCard(_c,card,id){cards.push(card);return id;},async updateCard(_id,card){updates.push(card);}},
+  const engine=new Engine(store,runtime,{async send(_c,_text,id){return id;},async sendCard(_c,card,id){cards.push(card);return id;}},
     {dataDir:dir,concurrency:2,codex:parsed.codex,feishu:parsed.feishu});
   (engine as unknown as {modelCatalog:unknown}).modelCatalog={models:[{id:'gpt-6-luna'}],start(){},async stop(){},async refresh(){}};
   t.after(async()=>{first.release();await engine.stop();store.close();rmSync(dir,{recursive:true,force:true});});
@@ -161,9 +161,10 @@ test('background title summaries do not delay the task or result and consume the
   finish({text:'**完成**\n> [!NOTE] 已处理并验证所有项目文档',threadId:'thread',turnId:'turn'});
   await waitFor(()=>store.get('title-task')?.state==='replied');assert.equal(calls.includes('result'),false);
   first.release();const id=store.get('title-task')!.taskId!;
-  await waitFor(()=>savedTitle(store,id,'result')==='文档已更新');await waitFor(()=>updates.some(card=>card.header?.title?.content==='✅ 已完成 · 文档已更新'));
+  await waitFor(()=>savedTitle(store,id,'task')==='整理项目文档');
   const quota=store.db.prepare('SELECT value FROM settings WHERE key=?').get(`daily-turns:${new Date().toISOString().slice(0,10)}`);
-  assert.equal(Number(quota?.value),3);assert.deepEqual(calls,['task','result']);assert.ok(cards.length>0);
+  assert.equal(Number(quota?.value),2);assert.deepEqual(calls,['task']);assert.ok(cards.length>0);
+  assert.match(JSON.stringify(cards.at(-1)),/整理项目文档/);
 });
 
 test('failed title generation retains the fallback without retry',async t=>{

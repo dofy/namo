@@ -162,10 +162,11 @@ test('task delivery replaces the progress card and fits continuation cards to th
     } };
     const engine = new Engine(store, runtime, {
       async send() { assert.fail('Expected a card'); },
+      async taskCardAvatar() { return 'img_namo'; },
       async sendCard(_chat, card, uuid, route) { sends.push({ card, uuid, route }); return `om-card-${sends.length}`; },
       async updateCard(id, card) {
-        const title = (card as { header?: { title: { content: string } } }).header?.title.content;
-        if (!title?.startsWith('✅ 已完成')) return;
+        const result = (card as { body?: { elements: { element_id?: string }[] } }).body?.elements[0]?.element_id;
+        if (!result?.startsWith('r')) return;
         replacements.push({ id, card });
         if (patch === 'size') {
           if (replacements.length === 1) throw new SendError(false, 'feishu_230025');
@@ -199,7 +200,13 @@ test('task delivery replaces the progress card and fits continuation cards to th
       assert.deepEqual(route, { messageId: 'om-card-result', thread: true });
       assert.ok(Buffer.byteLength(JSON.stringify({ msg_type: 'interactive', content: JSON.stringify(card), uuid, reply_in_thread: true })) <= FEISHU_CARD_BODY_LIMIT);
     }
-    for (const { card } of replacements) assert.ok(Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= FEISHU_CARD_BODY_LIMIT);
+    for (const { card } of replacements) {
+      assert.ok(Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= FEISHU_CARD_BODY_LIMIT);
+      const { elements } = (card as { body: { elements: { tag: string; expanded?: boolean; header?: { title: { content: string } } }[] } }).body;
+      assert.match(JSON.stringify(elements[0]), /img_namo/);
+      assert.deepEqual(elements.filter(element => element.tag === 'collapsible_panel')
+        .map(element => [element.header?.title.content, element.expanded]), [['看详情', false], ['看过程', false]]);
+    }
   });
 });
 
