@@ -7,7 +7,7 @@ import { digest } from './paths.js';
 import { readEvidence } from './evidence.js';
 import { hasExecution, taskStateLabel, taskStatus } from './presentation.js';
 import { progressState, taskElapsed } from './task-progress.js';
-import { cardMarkdown, resultMarkdown, resultCardWidth, resultTable, tableColumnWidths, safeMarkdown, hasMarkdown, openFence } from './richtext.js';
+import { cardMarkdown, resultMarkdown, resultCardWidth, resultTable, resultTableSpans, lineOffsets, tableColumnWidths, safeMarkdown, hasMarkdown, openFence } from './richtext.js';
 import { Waits, WaitInputError, linkedExternalWait, type TaskWait } from './waits.js';
 import { makeRedactor } from './safety.js';
 import { savedTitle } from './title-summary.js';
@@ -144,7 +144,7 @@ export function renderTaskListCard(content:string): object | undefined {
   return {schema:'2.0',config:{update_multi:true},body:{elements:[{tag:'markdown',content:rendered.join('\n')}]}};
 }
 /** Render a bounded subset of Markdown as host-owned layout components. */
-export function structuredResult(content: string): object[] {
+export function structuredResult(content: string, tableWidths?: (offset: number) => string[] | undefined): object[] {
   const elements: object[]=[]; let prose: string[]=[]; let fence: string | undefined;
   const flush = () => {
     const block = prose.join('\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
@@ -152,6 +152,7 @@ export function structuredResult(content: string): object[] {
     prose = [];
   };
   const lines=content.split('\n');
+  const offsets = tableWidths ? lineOffsets(content) : [];
   let tables = 0;
   for(let i=0;i<lines.length;i++) {
     const line=lines[i];
@@ -170,7 +171,7 @@ export function structuredResult(content: string): object[] {
     const table = !fence && tables < 5 ? resultTable(lines, i) : undefined;
     if (table) {
       flush();
-      const widths = tableColumnWidths(table.headings, table.rows);
+      const widths = tableWidths?.(offsets[i]) ?? tableColumnWidths(table.headings, table.rows);
       const columns = table.headings.map((heading, index) => ({
         name: `c${index + 1}`, display_name: heading, data_type: 'markdown', width: widths[index],
         horizontal_align: table.alignments[index], vertical_align: 'center',
@@ -209,7 +210,7 @@ function resultContext(store: Store, task: Task): ResultContext | undefined {
   try { model = new Tasks(store).reportedModel(task.id, String(run.id)); } catch { /* Legacy invalid metadata remains unknown. */ }
   return { source: 'main', ...(model ? { model } : {}) };
 }
-export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: { action:string; token:string; label?: string }[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string): object {
+export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: { action:string; token:string; label?: string }[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string, tableWidths?: (offset: number) => string[] | undefined): object {
   // Retire the live progress surface without competing with the durable result.
   // Do not claim delivery: the independent result send may still be pending.
   if (kind==='progress' && !['queued','running','waiting'].includes(t.state)) {
@@ -225,7 +226,7 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
   if (kind==='result') return {
     schema:'2.0',config:{update_multi:true,width_mode:resultCardWidth(content)},
     header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':'orange'},
-    body:{vertical_spacing:'8px',elements:[...structuredResult(content),
+    body:{vertical_spacing:'8px',elements:[...structuredResult(content, tableWidths),
       ...(!part&&context?[resultProvenance(context)]:[]),
       ...actions.map(a=>({tag:'button',text:plain(a.label??(a.action==='cancel'?'停止任务':'查看详情')),type:'default',
         behaviors:[{type:'callback',value:{namo:a.token}}],
@@ -281,38 +282,64 @@ export class Cards {
       const token = randomBytes(24).toString('base64url');
       const chars = Array.from(source);
       const earlier = allRows.filter(row => row.part < output.part).map(row => row.content).join('');
+      const offsets = [earlier.length];
+      for (const char of chars) offsets.push(offsets[offsets.length - 1] + char.length);
+      const tables = resultTableSpans(earlier + source);
+      const tableStarts = new Map(tables.map(table => [table.start, table.widths]));
       const parts: { content: string; payload: string; uuid: string }[] = [];
       for (let offset = 0; offset < chars.length;) {
         const part = output.part + parts.length;
         const uuid = smallerLimit && !parts.length ? randomUUID() : rows[parts.length]?.uuid ?? randomUUID();
-        const fence = openFence(earlier + chars.slice(0, offset).join(''));
+        const start = offsets[offset];
+        const table = tables.find(span => start >= span.rowsStart && start < span.end);
+        const startsOnLine = offset ? chars[offset - 1] === '\n' : !earlier || earlier.endsWith('\n');
+        const continued = startsOnLine ? table : undefined;
+        const fence = table ? undefined : openFence(earlier + chars.slice(0, offset).join(''));
+        const rowEnd = chars.indexOf('\n', offset);
+        const limitEnd = table && !startsOnLine && rowEnd >= 0 ? rowEnd + 1 : chars.length;
         const render = (end: number) => {
           const content = chars.slice(offset, end).join('');
-          const card = renderTaskCard(task, (fence ? fence + '\n' : '') + content, 'result', part,
-            part ? [] : [{ action: 'details', token, label: '查看执行记录' }], undefined, context, undefined, part ? undefined : title) as { header?: object; body: object };
+          const prefix = continued?.header ?? (fence ? fence + '\n' : '');
+          const card = renderTaskCard(task, prefix + content, 'result', part,
+            part ? [] : [{ action: 'details', token, label: '查看执行记录' }], undefined, context, undefined, part ? undefined : title,
+            local => tableStarts.get(continued && local < prefix.length ? continued.start : start + local - prefix.length)) as { header?: object; body: object };
           if (hasProgress && !part) delete card.header;
           const payload = JSON.stringify(card);
           const limit = parts.length ? FEISHU_CARD_BODY_LIMIT : smallerLimit ?? FEISHU_CARD_BODY_LIMIT;
           const fits = resultCardRequestBytes({ ...output, uuid }, payload) <= limit && cardComponents(card.body) <= 200;
           return { content, payload, uuid, fits };
         };
-        let packed = render(chars.length);
+        let packed = render(limitEnd);
         if (!packed.fits) {
-          let low = offset + 1, high = chars.length - 1, end = offset;
-          while (low <= high) {
-            const middle = Math.floor((low + high) / 2);
-            if (render(middle).fits) { end = middle; low = middle + 1; }
-            else high = middle - 1;
-          }
-          if (end === offset) {
+          const wholeRow = (end: number) => {
+            const split = offsets[end];
+            const span = tables.find(value => split > value.start && split < value.end);
+            if (!span) return end;
+            const line = chars.lastIndexOf('\n', end - 1) + 1;
+            return offsets[line] > span.rowsStart ? line : Math.max(offset, offsets.indexOf(span.start));
+          };
+          const findEnd = (boundary: (end: number) => number) => {
+            let low = offset + 1, high = limitEnd - 1, end = offset;
+            while (low <= high) {
+              const middle = Math.floor((low + high) / 2);
+              const candidate = boundary(middle);
+              if (candidate <= offset || render(candidate).fits) { end = Math.max(end, candidate); low = middle + 1; }
+              else high = middle - 1;
+            }
+            return end;
+          };
+          // Only a single row larger than the budget needs a character-level cut.
+          const end = findEnd(wholeRow);
+          const boundaryEnd = end > offset ? end : findEnd(end => end);
+          if (boundaryEnd === offset) {
             if (smallerLimit) return output;
             throw Error('result_card_budget_exhausted');
           }
-          const nearEnd = offset + (end - offset) * 0.9;
-          const lastNewline = chars.lastIndexOf('\n', end - 1) + 1;
-          const boundary = lastNewline > nearEnd ? lastNewline : chars.lastIndexOf(' ', end - 1) + 1;
+          const nearEnd = offset + (boundaryEnd - offset) * 0.9;
+          const lastNewline = chars.lastIndexOf('\n', boundaryEnd - 1) + 1;
+          const boundary = lastNewline === boundaryEnd ? boundaryEnd : wholeRow(lastNewline > nearEnd ? lastNewline : chars.lastIndexOf(' ', boundaryEnd - 1) + 1);
           const atBoundary = boundary > nearEnd ? render(boundary) : undefined;
-          packed = atBoundary?.fits ? atBoundary : render(end);
+          packed = atBoundary?.fits ? atBoundary : render(boundaryEnd);
         }
         parts.push(packed);
         offset += Array.from(packed.content).length;

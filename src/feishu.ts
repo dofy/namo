@@ -244,9 +244,15 @@ export class FeishuTransport implements Sender {
     if(response.code!==0)throw new SendError(false,`feishu_${response.code}`);
     return response.data?.items?.[0]?.body?.content??'';
   }
-  readonly readTopic: TopicReader = async (source, signal) => {
+  readonly readTopic: TopicReader = async (source, signal, onPage) => {
     const output: TopicMessage[] = [];
     let partial = false;
+    let invisible = false;
+    const collect = (page: TopicMessage[]) => {
+      if (signal.aborted) return;
+      output.push(...page);
+      onPage?.({ messages: page });
+    };
     const project = (item: {
       message_id?: string; chat_id?: string; thread_id?: string; root_id?: string; create_time?: string;
       update_time?: string; msg_type?: string; body?: { content?: string }; deleted?: boolean;
@@ -262,7 +268,7 @@ export class FeishuTransport implements Sender {
       const response = await this.client.im.message.get({ path: { message_id: source.rootId }, params: options });
       if (response.code !== 0) throw Error('topic_root_unavailable');
       const item = response.data?.items?.find(message => message.message_id === source.rootId);
-      if (item) output.push(project(item));
+      if (item) collect([project(item)]);
     };
     const readReplies = async () => {
       let token: string | undefined;
@@ -271,11 +277,19 @@ export class FeishuTransport implements Sender {
         signal.throwIfAborted();
         const response = await this.client.im.message.list({ params: {
           container_id_type: 'thread', container_id: source.threadId, sort_type: 'ByCreateTimeDesc', page_size: 50, page_token: token, ...options,
-        } });
+        } }).catch((error: unknown) => {
+          if (messageRequestError(error, 'topic_replies_unavailable').code !== 'feishu_230073') throw error;
+          return { code: 230073, data: undefined };
+        });
+        if (response.code === 230073) {
+          invisible = true;
+          onPage?.({ messages: [], invisible });
+          return;
+        }
         if (response.code !== 0) throw Error('topic_replies_unavailable');
         const items = (response.data?.items ?? []).map(project);
         const preceding = items.filter(item => earlierInTopic(item, source));
-        output.push(...preceding);
+        collect(preceding);
         replies += preceding.filter(item => item.messageId !== source.rootId).length;
         if (!response.data?.has_more) return;
         token = response.data.page_token;
@@ -286,7 +300,7 @@ export class FeishuTransport implements Sender {
     signal.throwIfAborted();
     const settled = await Promise.allSettled([readRoot(), readReplies()]);
     if (settled.every(result => result.status === 'rejected')) throw Error('topic_history_unavailable');
-    return { messages: output, partial: partial || settled[1].status === 'rejected' };
+    return { messages: output, partial: partial || settled[1].status === 'rejected', ...(invisible ? { invisible } : {}) };
   };
   readonly materials: MaterialReadAdapter = {
     readMessage: async request => {

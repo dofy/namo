@@ -14,6 +14,7 @@ import { Tasks, type Task } from '../src/tasks.js';
 import { normalizeEvent } from '../src/feishu.js';
 import { FeishuTransport } from '../src/feishu.js';
 import { FEISHU_CARD_BODY_LIMIT } from '../src/feishu-message-body.js';
+import { taskTopicContext } from '../src/topic-context.js';
 
 
 
@@ -109,6 +110,37 @@ test('Engine reads only earlier messages from the topic of a real mention, inclu
   assert.equal(JSON.parse(prompts[1]).topic_context, undefined);
 });
 
+test('a slow later Feishu page preserves the root and completed page, and invisible topics are explicit', async () => {
+  const transport = new FeishuTransport({ appId: 'app', appSecret: 'fixture', allowedUserIds: [], allowedChatIds: [], requireMention: true, domain: 'feishu' }, () => {});
+  const item = (id: string, text: string, time: number) => ({ message_id: id, chat_id: 'chat', thread_id: 'topic-one',
+    root_id: 'root', create_time: String(time), msg_type: 'text', body: { content: JSON.stringify({ text }) } });
+  let invisible = false;
+  let finishPage!: (value: { code: number }) => void;
+  const pendingPage = new Promise<{ code: number }>(resolve => { finishPage = resolve; });
+  (transport as unknown as { client: unknown }).client = { im: { message: {
+    async get() { return { code: 0, data: { items: [item('root', 'root retained', 10)] } }; },
+    async list(request: { params: { page_token?: string } }) {
+      if (invisible) return { code: 230073 };
+      if (request.params.page_token) return pendingPage;
+      return { code: 0, data: { items: [item('reply', 'reply retained', 20)], has_more: true, page_token: 'later' } };
+    },
+  } } };
+  const input = message('mention', { envelope: { ...message('mention').envelope!, rootId: 'root', mentionedBot: true, sentAt: 30 } });
+  const keepAlive = setTimeout(() => finishPage({ code: 0 }), 5_500);
+  try {
+    const context = await taskTopicContext(input, transport.readTopic, x => x, 12_000, new AbortController().signal);
+    assert.deepEqual(context?.messages.map(m => m.text), ['root retained', 'reply retained']);
+    assert.ok(context?.limitations.includes('只包含部分话题前文。'));
+  } finally {
+    clearTimeout(keepAlive);
+    finishPage({ code: 0 });
+  }
+  invisible = true;
+  const context = await taskTopicContext(input, transport.readTopic, x => x, 12_000, new AbortController().signal);
+  assert.deepEqual(context?.messages.map(m => m.text), ['root retained']);
+  assert.ok(context?.limitations.includes('飞书当前未向机器人开放该话题的历史消息。'));
+});
+
 test('Engine falls back to text only for a proven format rejection', async () => {
   const run = async (failure: SendError): Promise<{ cards: number; texts: number; state?: string }> => {
     const dir = mkdtempSync(join(tmpdir(), 'namo-roadmap-fallback-'));
@@ -141,9 +173,12 @@ test('Engine falls back to text only for a proven format rejection', async () =>
 test('task delivery sends visible results independently of the progress card', async t => {
   const short = '完整结果 😀 "引用"\n'.repeat(420);
   const overLimit = '```json\n' + '{"值":"😀\\"😀"}\n'.repeat(1400) + '```\n完成';
+  const tableRows = Array.from({ length: 65 }, (_, index) => [`sample-${index}`, '通过', '核对😀字节'.repeat(28)]);
+  const longTable = ['| 样本 | 状态 | 说明 |', '| --- | --- | --- |', ...tableRows.map(row => '| ' + row.join(' | ') + ' |')].join('\n');
   const scenarios = [
     { name: 'one result after the progress card', body: short, resultParts: 1 },
     { name: 'byte-limited continuations', body: overLimit, resultParts: 2 },
+    { name: 'native table continuations preserve complete rows and identical columns', body: longTable, resultParts: 2 },
     { name: 'one result when progress is off', body: short, noProgress: true, resultParts: 1 },
     { name: 'a rejected status update leaves the result delivered', body: short, patch: 'reject', resultParts: 1 },
     { name: 'a Feishu size rejection repacks the result before sending', body: short, sendError: 'size', resultParts: 2 },
@@ -195,6 +230,16 @@ test('task delivery sends visible results independently of the progress card', a
     assert.equal(rows.length, resultParts);
     assert.equal(rows.map(row => row.content).join(''), body);
     assert.equal(rows[0].platformId, sendError === 'unknown' ? null : `om-card-${offset + 1}`);
+
+    if (body === longTable) {
+      const parts = sends.slice(offset).map(({ card }) => {
+        const body = (card as { body: { elements: { tag: string; columns: object[]; rows: Record<string, string>[] }[] } }).body;
+        return body.elements.find(element => element.tag === 'table')!;
+      });
+      assert.ok(parts.every(Boolean));
+      assert.deepEqual(parts[0].columns, parts[1].columns);
+      assert.deepEqual(parts.flatMap(part => part.rows.map(row => Object.values(row))), tableRows);
+    }
 
     for (const [index, { card, uuid, route }] of sends.entries()) {
       assert.deepEqual(route, { messageId: 'om-card-result', thread: true });

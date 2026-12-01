@@ -81,6 +81,27 @@ export function resultTable(lines: string[], index: number) {
   if (rows.length) return { ...header, rows, end };
 }
 
+export function resultTableSpans(text: string) {
+  const starts = lineOffsets(text);
+  const spans: { start: number; rowsStart: number; end: number; header: string; widths: string[] }[] = [];
+  let nextTable = 0;
+  proseLines(text, (line, index, lines) => {
+    const table = index >= nextTable ? resultTable(lines, index) : undefined;
+    if (table) {
+      const start = starts[index], rowsStart = starts[index + 2];
+      spans.push({ start, rowsStart, end: starts[table.end] ?? text.length, header: text.slice(start, rowsStart),
+        widths: tableColumnWidths(table.headings, table.rows) });
+      nextTable = table.end;
+    }
+    return line;
+  });
+  return spans;
+}
+
+export function lineOffsets(text: string): number[] {
+  return [0, ...Array.from(text.matchAll(/\n/g), match => match.index + 1)];
+}
+
 export function tableColumnWidths(headings: string[], rows: string[][]): string[] {
   const displayWidth = (cell: string) => inline(cell).reduce((width, node) => {
     for (const char of node.text) width += char.codePointAt(0)! > 0x7f ? 2 : 1;

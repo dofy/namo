@@ -7,6 +7,31 @@ import { Waits } from './waits.js';
 import { savedTitle } from './title-summary.js';
 import { digest } from './paths.js';
 import { FEISHU_CARD_BODY_LIMIT, feishuCardUpdateBody } from './feishu-message-body.js';
+
+type VersionedCardElement = { tag?: string; element_id?: string; elements?: VersionedCardElement[]; columns?: VersionedCardElement[] };
+const revisionElementId = /"element_id"\s*:\s*"(namo_rev_[a-f0-9]{11})"/g;
+
+function cardUpdateContent(card: object, version: number): string {
+  const rendered = card as { schema?: string; body?: { elements?: VersionedCardElement[] } };
+  if (rendered.schema === '2.0') {
+    const find = (elements: VersionedCardElement[]): VersionedCardElement | undefined => {
+      for (const element of elements) {
+        if (!element.element_id && ['markdown', 'div', 'column_set'].includes(element.tag ?? '')) return element;
+        const child = find(element.elements ?? element.columns ?? []);
+        if (child) return child;
+      }
+    };
+    const element = find(rendered.body?.elements ?? []);
+    if (element) element.element_id = 'namo_rev_' + digest(`${version}:${JSON.stringify(card)}`).slice(0, 11);
+  }
+  return JSON.stringify(card);
+}
+
+function matchesCardUpdate(actual: string, expected: string): boolean {
+  if (actual === expected) return true;
+  const revision = Array.from(expected.matchAll(revisionElementId), match => match[1]).at(0);
+  return !!revision && Array.from(actual.matchAll(revisionElementId), match => match[1]).includes(revision);
+}
 export { progressState, recordActivity, type ActivityPhase } from './task-progress.js';
 
 const waitCardUpdateAgeMs = 14 * 86_400_000;
@@ -67,7 +92,7 @@ export class Feedback {
         const actual=await this.sender.readCard(platformId);
         this.readRetryAt.delete(updateId);
         this.store.db.prepare('UPDATE progress_updates SET checked=1 WHERE id=?').run(updateId);
-        if (actual===last.content) {
+        if (matchesCardUpdate(actual, String(last.content))) {
           this.store.db.prepare("UPDATE progress_updates SET state='sent',error=NULL WHERE id=?").run(updateId);
           return; // Recompute the latest state on the next pass.
         }
@@ -124,7 +149,7 @@ export class Feedback {
       if(!card.header?.title){this.retire(Number(row.outputId));continue;}
       const title=(renderTaskCard(task,'','result',0,[],undefined,undefined,undefined,this.redact(summary)) as {header:{title:{content:string}}}).header.title.content;
       if(card.header.title.content===title){this.retire(Number(row.outputId));continue;}
-      card.header.title.content=title;const content=JSON.stringify(card),version=Number(last?.version??0)+1;
+      card.header.title.content=title;const version=Number(last?.version??0)+1,content=cardUpdateContent(card,version);
       if (Buffer.byteLength(JSON.stringify(feishuCardUpdateBody(content))) > FEISHU_CARD_BODY_LIMIT) { this.retire(Number(row.outputId)); continue; }
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending','title',?,?,?)").run(row.outputId,version,content,Date.now(),digest(title));
       try{await this.sender.updateCard(String(row.platformId),card);this.store.db.prepare("UPDATE progress_updates SET state='sent' WHERE outboxId=? AND version=?").run(row.outputId,version);this.retire(Number(row.outputId));}
@@ -255,7 +280,7 @@ export class Feedback {
           card = legacy;
         }
       }
-      const content=JSON.stringify(card),version=Number(last?.version??0)+1;
+      const version=Number(last?.version??0)+1,content=cardUpdateContent(card,version);
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending',?,?,?,?)").run(row.outputId,version,state.phase,content,now,revision);
       const settled = (async () => {
         try { await this.sender.updateCard!(String(row.platformId), card); }
