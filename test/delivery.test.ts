@@ -14,6 +14,7 @@ import { Tasks, type Task } from '../src/tasks.js';
 import { normalizeEvent } from '../src/feishu.js';
 import { FeishuTransport } from '../src/feishu.js';
 import { FEISHU_CARD_BODY_LIMIT } from '../src/feishu-message-body.js';
+import { taskTopicContext } from '../src/topic-context.js';
 
 
 
@@ -109,6 +110,37 @@ test('Engine reads only earlier messages from the topic of a real mention, inclu
   assert.equal(JSON.parse(prompts[1]).topic_context, undefined);
 });
 
+test('a slow later Feishu page preserves the root and completed page, and invisible topics are explicit', async () => {
+  const transport = new FeishuTransport({ appId: 'app', appSecret: 'fixture', allowedUserIds: [], allowedChatIds: [], requireMention: true, domain: 'feishu' }, () => {});
+  const item = (id: string, text: string, time: number) => ({ message_id: id, chat_id: 'chat', thread_id: 'topic-one',
+    root_id: 'root', create_time: String(time), msg_type: 'text', body: { content: JSON.stringify({ text }) } });
+  let invisible = false;
+  let finishPage!: (value: { code: number }) => void;
+  const pendingPage = new Promise<{ code: number }>(resolve => { finishPage = resolve; });
+  (transport as unknown as { client: unknown }).client = { im: { message: {
+    async get() { return { code: 0, data: { items: [item('root', 'root retained', 10)] } }; },
+    async list(request: { params: { page_token?: string } }) {
+      if (invisible) return { code: 230073 };
+      if (request.params.page_token) return pendingPage;
+      return { code: 0, data: { items: [item('reply', 'reply retained', 20)], has_more: true, page_token: 'later' } };
+    },
+  } } };
+  const input = message('mention', { envelope: { ...message('mention').envelope!, rootId: 'root', mentionedBot: true, sentAt: 30 } });
+  const keepAlive = setTimeout(() => finishPage({ code: 0 }), 5_500);
+  try {
+    const context = await taskTopicContext(input, transport.readTopic, x => x, 12_000, new AbortController().signal);
+    assert.deepEqual(context?.messages.map(m => m.text), ['root retained', 'reply retained']);
+    assert.ok(context?.limitations.includes('只包含部分话题前文。'));
+  } finally {
+    clearTimeout(keepAlive);
+    finishPage({ code: 0 });
+  }
+  invisible = true;
+  const context = await taskTopicContext(input, transport.readTopic, x => x, 12_000, new AbortController().signal);
+  assert.deepEqual(context?.messages.map(m => m.text), ['root retained']);
+  assert.ok(context?.limitations.includes('飞书当前未向机器人开放该话题的历史消息。'));
+});
+
 test('Engine falls back to text only for a proven format rejection', async () => {
   const run = async (failure: SendError): Promise<{ cards: number; texts: number; state?: string }> => {
     const dir = mkdtempSync(join(tmpdir(), 'namo-roadmap-fallback-'));
@@ -138,44 +170,49 @@ test('Engine falls back to text only for a proven format rejection', async () =>
   assert.deepEqual(await run(new SendError(true, 'timeout')), { cards: 1, texts: 0, state: 'delivery_unknown' });
 });
 
-test('task delivery replaces the progress card and fits continuation cards to the Feishu body limit', async t => {
+test('task delivery sends visible results independently of the progress card', async t => {
   const short = '完整结果 😀 "引用"\n'.repeat(420);
   const overLimit = '```json\n' + '{"值":"😀\\"😀"}\n'.repeat(1400) + '```\n完成';
+  const tableRows = Array.from({ length: 65 }, (_, index) => [`sample-${index}`, '通过', '核对😀字节'.repeat(28)]);
+  const longTable = ['| 样本 | 状态 | 说明 |', '| --- | --- | --- |', ...tableRows.map(row => '| ' + row.join(' | ') + ' |')].join('\n');
   const scenarios = [
-    { name: 'one in-place result', body: short, sent: 1, updates: 1 },
-    { name: 'byte-limited continuations', body: overLimit, sent: 2, updates: 1 },
-    { name: 'one result when progress is off', body: short, noProgress: true, sent: 1, updates: 0 },
-    { name: 'a rejected replacement sends a separate result', body: short, patch: 'reject', sent: 2, updates: 1 },
-    { name: 'a Feishu size rejection reduces the replacement and sends a continuation', body: short, patch: 'size', sent: 2, updates: 2 },
-    { name: 'a read confirms an uncertain replacement', body: short, patch: 'confirmed', sent: 1, updates: 1 },
-    { name: 'an uncertain replacement stays uncertain', body: short, patch: 'unknown', sent: 1, updates: 1 },
+    { name: 'one result after the progress card', body: short, resultParts: 1 },
+    { name: 'byte-limited continuations', body: overLimit, resultParts: 2 },
+    { name: 'native table continuations preserve complete rows and identical columns', body: longTable, resultParts: 2 },
+    { name: 'one result when progress is off', body: short, noProgress: true, resultParts: 1 },
+    { name: 'a rejected status update leaves the result delivered', body: short, patch: 'reject', resultParts: 1 },
+    { name: 'a Feishu size rejection repacks the result before sending', body: short, sendError: 'size', resultParts: 2 },
+    { name: 'an uncertain status update leaves the result delivered', body: short, patch: 'unknown', resultParts: 1 },
+    { name: 'an uncertain result is not claimed as delivered or resent', body: short, sendError: 'unknown', resultParts: 1 },
   ];
-  for (const { name, body, noProgress, patch, sent, updates } of scenarios) await t.test(name, async subtest => {
+  for (const { name, body, noProgress, patch, sendError, resultParts } of scenarios) await t.test(name, async subtest => {
     const dir = mkdtempSync(join(tmpdir(), 'namo-result-card-'));
     const store = new Store(join(dir, 'bot.sqlite'));
     const sends: { card: object; uuid: string; route?: DeliveryRoute }[] = [];
-    const replacements: { id: string; card: object }[] = [];
-    let complete: (() => void) | undefined;
+    const updates: { id: string; card: object }[] = [];
+    let complete: (() => void) | undefined, resultAttempts = 0;
     const runtime: Runtime = { async run() {
       await new Promise<void>(resolve => { complete = resolve; });
       return { text: body, threadId: 'executor-thread', turnId: 'executor-turn' };
     } };
     const engine = new Engine(store, runtime, {
       async send() { assert.fail('Expected a card'); },
-      async sendCard(_chat, card, uuid, route) { sends.push({ card, uuid, route }); return `om-card-${sends.length}`; },
+      async taskCardAvatar() { return 'img_namo'; },
+      async sendCard(_chat, card, uuid, route) {
+        const progress = (card as { body?: { elements: { element_id?: string }[] } }).body?.elements[0]?.element_id === 'task_heading';
+        if (!progress && ++resultAttempts === 1 && sendError) {
+          throw new SendError(sendError === 'unknown', sendError === 'size' ? 'feishu_230025' : 'timeout');
+        }
+        sends.push({ card, uuid, route });
+        return `om-card-${sends.length}`;
+      },
       async updateCard(id, card) {
-        const title = (card as { header?: { title: { content: string } } }).header?.title.content;
-        if (!title?.startsWith('✅ 已完成')) return;
-        replacements.push({ id, card });
-        if (patch === 'size') {
-          if (replacements.length === 1) throw new SendError(false, 'feishu_230025');
-        } else if (patch) throw new SendError(patch !== 'reject', 'test_replace');
+        const content = JSON.stringify(card);
+        if (!/回复已发出|回复投递待核对/.test(content)) return;
+        updates.push({ id, card });
+        if (patch) throw new SendError(patch === 'unknown', 'test_progress_edit');
       },
-      async readCard() {
-        if (patch !== 'confirmed') return '{}';
-        const { body: { elements } } = replacements[0].card as { body: { elements: { element_id?: string }[] } };
-        return JSON.stringify({ schema: '2.0', body: { elements: [{ element_id: elements[0].element_id, tag: 'markdown', content: 'normalized by Feishu' }] } });
-      },
+      async readCard() { return '{}'; },
     }, { dataDir: dir, concurrency: 1, feishu: { cards: true, reactions: false, progressUpdates: !noProgress, progressDelayMs: 0 } });
     subtest.after(async () => { complete?.(); await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
 
@@ -183,23 +220,48 @@ test('task delivery replaces the progress card and fits continuation cards to th
     engine.accept(message('card-result'));
     await waitFor(() => !!complete && (!!noProgress || sends.length === 1));
     complete!();
-    await waitFor(() => store.get('card-result')?.state === (patch === 'unknown' ? 'delivery_unknown' : 'replied'));
+    await waitFor(() => store.get('card-result')?.state === (sendError === 'unknown' ? 'delivery_unknown' : 'replied'));
+    if (!noProgress) await waitFor(() => updates.length === 1);
 
-    assert.equal(sends.length, sent);
-    assert.equal(replacements.length, updates);
-    assert.equal((sends[0].card as { schema?: string }).schema, '2.0');
-    if (!noProgress) assert.equal(replacements[0]?.id, 'om-card-1');
+    const offset = noProgress ? 0 : 1;
+    assert.equal(sends.length, offset + (sendError === 'unknown' ? 0 : resultParts));
+    assert.equal(resultAttempts, resultParts + (sendError === 'size' ? 1 : 0));
     const rows = store.db.prepare("SELECT content,platformId FROM outbox WHERE inboxKey='card-result' AND kind='result' ORDER BY part").all();
-    assert.equal(rows.length, body === overLimit || patch === 'size' ? 2 : 1);
-    const source = String(store.db.prepare("SELECT content FROM output_sources WHERE inboxKey='card-result' AND kind='result'").get()?.content);
-    assert.ok(source.startsWith(body));
-    assert.equal(rows.map(row => row.content).join(''), source);
-    assert.equal(rows[0].platformId, patch === 'unknown' ? null : patch === 'reject' ? 'om-card-2' : 'om-card-1');
-    for (const { card, uuid, route } of sends) {
+    assert.equal(rows.length, resultParts);
+    assert.equal(rows.map(row => row.content).join(''), body);
+    assert.equal(rows[0].platformId, sendError === 'unknown' ? null : `om-card-${offset + 1}`);
+
+    if (body === longTable) {
+      const parts = sends.slice(offset).map(({ card }) => {
+        const body = (card as { body: { elements: { tag: string; columns: object[]; rows: Record<string, string>[] }[] } }).body;
+        return body.elements.find(element => element.tag === 'table')!;
+      });
+      assert.ok(parts.every(Boolean));
+      assert.deepEqual(parts[0].columns, parts[1].columns);
+      assert.deepEqual(parts.flatMap(part => part.rows.map(row => Object.values(row))), tableRows);
+    }
+
+    for (const [index, { card, uuid, route }] of sends.entries()) {
       assert.deepEqual(route, { messageId: 'om-card-result', thread: true });
       assert.ok(Buffer.byteLength(JSON.stringify({ msg_type: 'interactive', content: JSON.stringify(card), uuid, reply_in_thread: true })) <= FEISHU_CARD_BODY_LIMIT);
+      if (index >= offset) {
+        assert.doesNotMatch(JSON.stringify(card), /collapsible_panel/);
+        assert.match(JSON.stringify(card), body === short ? /完整结果/ : /😀/);
+      }
     }
-    for (const { card } of replacements) assert.ok(Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) })) <= FEISHU_CARD_BODY_LIMIT);
+    for (const { id, card } of updates) {
+      assert.equal(id, 'om-card-1');
+      const json = JSON.stringify(card);
+      assert.match(json, /img_namo/);
+      const { config } = card as { config: { width_mode: string; summary: { content: string } } };
+      assert.equal(config.width_mode, 'compact');
+      assert.equal(config.summary.content, '已完成 · 完成这项任务');
+      assert.match(json, sendError === 'unknown' ? /回复投递待核对/ : /回复已发出/);
+      assert.doesNotMatch(json, /完整结果|回复（续）|看详情/);
+      const { elements } = (card as { body: { elements: { tag: string; expanded?: boolean; header?: { title: { content: string } } }[] } }).body;
+      assert.deepEqual(elements.filter(element => element.tag === 'collapsible_panel')
+        .map(element => [element.header?.title.content, element.expanded]), [['看过程', false]]);
+    }
   });
 });
 

@@ -48,15 +48,16 @@ test('quick conversation sends one plain answer while retaining task and run rec
   assert.equal(f.engine.accept(message('ping')), false);
 });
 
-test('long task gets one compact progress card and completion does not resend it', async t => {
+test('long task gets a compact progress card and a separate visible answer', async t => {
   const hold = held(), f = fixture(t, hold.runtime); f.engine.start(); f.engine.accept(message('slow'));
   await waitFor(hold.started); assert.equal(f.cards.length, 0);
   f.age('slow'); await f.engine.pump(); await waitFor(() => f.cards.length === 1);
   const visible = JSON.stringify(f.cards[0]);
-  assert.match(visible, /正在处理/); assert.match(visible, /停止任务/);
+  assert.match(visible, /进行中/); assert.match(visible, /停止任务/);
   assert.doesNotMatch(visible, /N-[A-F0-9]{12}|W-[A-F0-9]{12}|输入版本|接收记录|\/amend/);
   hold.finish(); await waitFor(() => f.store.get('slow')?.state === 'replied');
-  await f.engine.pump(); assert.equal(f.cards.length, 1); assert.deepEqual(f.texts, [answer.text]);
+  await f.engine.pump(); assert.equal(f.cards.length, 2); assert.deepEqual(f.texts, []);
+  assert.ok(JSON.stringify(f.cards[1]).includes(answer.text));
 });
 
 test('queued task reports waiting, and never-sent progress is suppressed on cancellation', async t => {
@@ -148,12 +149,12 @@ test('latest task is scoped to its owner and topic even after many newer tasks e
 });
 
 const gate = () => { let release!:()=>void; const promise=new Promise<void>(r=>{release=r;}); return {promise,release}; };
-test('background title summaries do not delay the task or result and consume the daily budget once each',async t=>{
+test('a background task title does not delay the result or cause a late rewrite',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'namo-title-')),store=new Store(join(dir,'db')),first=gate();let finish!:(value:RunResult)=>void;
-  const calls:string[]=[],cards:any[]=[],updates:any[]=[];
+  const calls:string[]=[],cards:any[]=[];
   const runtime:Runtime={persistent:true,run(r){return new Promise((resolve,reject)=>{finish=resolve;r.signal.addEventListener('abort',()=>reject(new RuntimeError('receiver_detached')),{once:true});});},async summarizeTitle(input){calls.push(input.phase);if(input.phase==='task')await first.promise;return input.phase==='task'?'整理项目文档':'文档已更新';}};
   const parsed=parseConfig({dataDir:dir,concurrency:2,codex:{dailyTurnLimit:3},feishu:{cards:true,allowedUserIds:['alice']}},join(dir,'config.json'));
-  const engine=new Engine(store,runtime,{async send(_c,_text,id){return id;},async sendCard(_c,card,id){cards.push(card);return id;},async updateCard(_id,card){updates.push(card);}},
+  const engine=new Engine(store,runtime,{async send(_c,_text,id){return id;},async sendCard(_c,card,id){cards.push(card);return id;}},
     {dataDir:dir,concurrency:2,codex:parsed.codex,feishu:parsed.feishu});
   (engine as unknown as {modelCatalog:unknown}).modelCatalog={models:[{id:'gpt-6-luna'}],start(){},async stop(){},async refresh(){}};
   t.after(async()=>{first.release();await engine.stop();store.close();rmSync(dir,{recursive:true,force:true});});
@@ -161,9 +162,10 @@ test('background title summaries do not delay the task or result and consume the
   finish({text:'**完成**\n> [!NOTE] 已处理并验证所有项目文档',threadId:'thread',turnId:'turn'});
   await waitFor(()=>store.get('title-task')?.state==='replied');assert.equal(calls.includes('result'),false);
   first.release();const id=store.get('title-task')!.taskId!;
-  await waitFor(()=>savedTitle(store,id,'result')==='文档已更新');await waitFor(()=>updates.some(card=>card.header?.title?.content==='✅ 已完成 · 文档已更新'));
+  await waitFor(()=>savedTitle(store,id,'task')==='整理项目文档');
   const quota=store.db.prepare('SELECT value FROM settings WHERE key=?').get(`daily-turns:${new Date().toISOString().slice(0,10)}`);
-  assert.equal(Number(quota?.value),3);assert.deepEqual(calls,['task','result']);assert.ok(cards.length>0);
+  assert.equal(Number(quota?.value),2);assert.deepEqual(calls,['task']);assert.ok(cards.length>0);
+  assert.match(JSON.stringify(cards.at(-1)),/整理项目文档/);
 });
 
 test('failed title generation retains the fallback without retry',async t=>{
@@ -228,22 +230,22 @@ test('default first feedback is 200ms; cold execution and a pending reaction do 
   const output=f.store.db.prepare("SELECT sendStartedAt,acceptedAt,createdAt FROM outbox WHERE kind='progress'").get()!;
   assert.ok(Number(output.acceptedAt)>=Number(output.sendStartedAt));
   assert.ok(Number(output.sendStartedAt)>=Number(output.createdAt));
-  reaction.release();f.finish();await waitFor(()=>f.store.get('first')?.state==='replied');assert.equal(cards,1);
+  reaction.release();f.finish();await waitFor(()=>f.store.get('first')?.state==='replied');assert.equal(cards,2);
 });
 
-test('a result replaces the progress card after the earlier write to that card settles',async t=>{
+test('a result is sent during a progress write and the original card then shows completion',async t=>{
   const patch=gate();const cards:object[]=[],updates:object[]=[],texts:string[]=[];
   t.after(async()=>{patch.release();});
-  const f=progressFeedbackFixture(t,{async send(_chat,text){texts.push(text);return 'final';},async sendCard(_chat,card){cards.push(card);return 'live-card';},
+  const f=progressFeedbackFixture(t,{async send(_chat,text){texts.push(text);return 'final';},async sendCard(_chat,card){cards.push(card);return cards.length===1?'live-card':'result-card';},
     async updateCard(id,card){assert.equal(id,'live-card');updates.push(card);if(updates.length===1)await patch.promise;}});
   f.engine.start();f.engine.accept(progressFeedbackMessage('slow-patch'));await waitFor(()=>cards.length===1);
   f.request()!.onProgress?.({id:'step',kind:'commentary',status:'completed',text:'已定位入口，正在检查相关实现。'});
   await f.engine.pump();await waitFor(()=>updates.length===1);
-  f.finish();await waitFor(()=>f.store.db.prepare("SELECT state FROM outbox WHERE kind='result'").get()?.state==='sending');
-  assert.equal(updates.length,1);assert.equal(texts.length,0);
-  patch.release();await waitFor(()=>f.store.get('slow-patch')?.state==='replied');
-  assert.equal(updates.length,2);assert.match(JSON.stringify(updates[1]),/final answer/);
-  assert.equal(cards.length,1);assert.equal(texts.length,0);
+  f.finish();await waitFor(()=>f.store.get('slow-patch')?.state==='replied');
+  assert.equal(updates.length,1);assert.equal(cards.length,2);assert.equal(texts.length,0);
+  assert.match(JSON.stringify(cards[1]),/final answer/);
+  patch.release();await waitFor(()=>updates.length===2);
+  assert.match(JSON.stringify(updates[1]),/回复已发出/);assert.doesNotMatch(JSON.stringify(updates[1]),/final answer/);
 });
 
 test('a queued task gets readable feedback before the occupied executor is available',async t=>{
@@ -289,16 +291,26 @@ function replyFormatFixture(t:any){
   return {dir,store,tasks,task,run};
 }
 
-test('normal Markdown replies use rich posts both on first send and after persisted preparation',async t=>{
+test('Markdown replies use rich posts or native tables on first send and after persisted preparation',async t=>{
   for(const prepared of [false,true])for(const answer of ['> quotation','_italic_','~~removed~~','| A | B |\n| --- | --- |\n| 1 | 2 |']){
     await t.test(`${prepared?'prepared':'fresh'} ${answer.slice(0,12)}`,async t=>{
-      const f=replyFormatFixture(t),posts:object[]=[],texts:string[]=[];f.tasks.finish(f.task,f.run,answer);
+      const f=replyFormatFixture(t),posts:object[]=[],texts:string[]=[],cards:object[]=[];f.tasks.finish(f.task,f.run,answer);
       if(prepared)new Cards(f.store).prepare(f.store.nextOutput()!);
       const engine=new Engine(f.store,{async run(){throw Error('must not rerun');}}, {
         async send(_c,text,id){texts.push(text);return id;},async sendPost(_c,post,id){posts.push(post);return id;},
-        async sendCard(){throw Error('simple reply needs no card');},
+        async sendCard(_c,card,id){cards.push(card);return id;},
       },{dataDir:f.dir,concurrency:1,feishu:{cards:true}});
-      try {engine.start();await waitFor(()=>f.store.get('m')?.state==='replied');assert.equal(posts.length,1);assert.deepEqual(texts,[]);
+      try {
+        engine.start();await waitFor(()=>f.store.get('m')?.state==='replied');
+        if (answer.startsWith('|')) {
+          assert.equal(cards.length, 1);
+          assert.match(JSON.stringify(cards[0]), /"tag":"table"/);
+          assert.equal(posts.length, 0);
+        } else {
+          assert.equal(posts.length, 1);
+          assert.equal(cards.length, 0);
+        }
+        assert.deepEqual(texts,[]);
         assert.equal(f.store.db.prepare("SELECT content FROM output_sources WHERE kind='result'").get()?.content,answer);
       }finally{await engine.stop();}
     });
@@ -354,13 +366,13 @@ test('viewing details repeatedly does not stop shared progress updates or repeat
   f.tasks.finish(f.task,f.run,'done');
   const result = f.store.db.prepare("SELECT * FROM outbox WHERE kind='result'").get() as unknown as Outbox;
   f.store.sending(result.id);
-  const prepared = cards.prepareResult(result, true);
-  const receipt = await feedback.replaceProgress(feedback.progressTarget('m')!, JSON.parse(prepared.payload!), () => {});
-  assert.equal(receipt, 'card-id');
-  f.store.sent(result.id, receipt!);
+  const prepared = cards.prepareResult(result);
+  assert.match(prepared.payload!, /done/);
+  f.store.sent(result.id, 'result-id');
   await feedback.tick({cadenceMs:0,heartbeatMs:0});
   assert.equal(patches.length,3);for(const patch of patches)assert.equal(patch.config.update_multi,true);
-  assert.match(JSON.stringify(patches[2]), /done/);
+  assert.match(JSON.stringify(patches[2]), /回复已发出/);
+  assert.doesNotMatch(JSON.stringify(patches[2]), /done/);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind LIKE 'card-status:%'").get()?.n,1);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result'").get()?.n,1);
 });

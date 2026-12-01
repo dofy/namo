@@ -8,16 +8,37 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { evidenceItem } from './evidence.js';
+import { openClaudeTool } from './claude-mcp.js';
 import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
+import { REVIEW_RESPONSE_STYLE } from './github-review.js';
+import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
+import { planProgress, type PublicPlanStep } from './public-progress.js';
 import type { AgentProfile, ClaudeGateway } from './agent-registry.js';
 import type { AutoMemoryInput } from './auto-memory.js';
 import type { Config } from './config.js';
 import { verifyImageInput } from './image-inputs.js';
 import { pathsOverlap } from './path-policy.js';
 import { MEMORY_EXTRACTION_INSTRUCTIONS, MEMORY_OUTPUT_SCHEMA } from './memory-extractor.js';
-import { RuntimeError, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
+import { RuntimeError, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
 import { codexEnvironment } from './safety.js';
 
+const TODO_TOOL = 'TodoWrite';
+const MCP_SERVER = 'namo_host';
+const CLAUDE_MCP_TOOL = `mcp__${MCP_SERVER}__${MCP_TOOL.name}`;
+const TODO_INSTRUCTIONS = '较长任务用 TodoWrite 登记本轮公开清单，完成实际工作后更新，并在答复前记录最后状态。保持步骤名称简短且稳定，不包含凭据、路径或内部推理。最终答复直接交付结果，省略步骤回顾。';
+
+function todoSteps(input: unknown): PublicPlanStep[] | undefined {
+  if (!input || typeof input !== 'object' || !('todos' in input) || !Array.isArray(input.todos)
+    || !input.todos.length || input.todos.length > 100) return;
+  const steps: PublicPlanStep[] = [];
+  for (const todo of input.todos) {
+    if (!todo || typeof todo.content !== 'string' || !todo.content.trim() || todo.content.length > 16_000) return;
+    const status = todo.status === 'in_progress' ? 'inProgress' : todo.status;
+    if (!['pending', 'inProgress', 'completed'].includes(status)) return;
+    steps.push({ label: todo.content, status });
+  }
+  return steps;
+}
 const cli = promisify(execFile);
 export const CLAUDE_MIN_VERSION = '2.1.330';
 const nativeSession = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -215,31 +236,52 @@ export class ClaudeRuntime implements Runtime {
     const sandbox = commandTools ? commandSandbox(policy, r.cwd, this.config.codex.networkAccess === true) : undefined;
     const review = commandTools && r.reviewUrl && r.onReview
       ? await openClaudeReview(this.config.dataDir, r.reviewUrl, r) : undefined;
+    const mcp = commandTools && !review && r.onMcp && this.config.mcpConnections?.length
+      ? await openClaudeTool(this.config.dataDir, r.signal, {
+        serverName: MCP_SERVER, tool: MCP_TOOL, callLimit: 30, run: r.onMcp,
+        unavailable: 'mcp_connection_failed', errorPrefix: 'mcp_',
+      })
+      : undefined;
+    const bridge = review ?? mcp;
+    const reportTodos = !!(commandTools && r.onProgress);
+    const builtIns = commandTools && !review ? ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] : [];
+    if (reportTodos) builtIns.push(TODO_TOOL);
+    const permitted = [...(commandTools && !review ? ['Bash'] : []), ...(reportTodos ? [TODO_TOOL] : [])];
     const input = JSON.stringify({ type: 'user', session_id: threadId, parent_tool_use_id: null, message: { role: 'user', content } }) + '\n';
     const settings = {
       disableAllHooks: true,
       permissions: {
         deny: policy?.deny ?? [], blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true,
-        ...(commandTools && !review ? { allow: ['Bash'] } : {}),
+        ...(permitted.length ? { allow: permitted } : {}),
       },
-      ...(review ? { disableClaudeAiConnectors: true } : {}),
+      ...(bridge ? { disableClaudeAiConnectors: true } : {}),
       ...(sandbox ? { sandbox } : {}),
     };
     const args = ['--print', '--restricted', '--no-chrome', '--strict-mcp-config',
       '--permission-mode', extracting || review ? 'dontAsk' : 'acceptEdits', '--permission-prompts', 'none',
-      '--tools', commandTools && !review ? 'Read,Glob,Grep,Edit,Write,Bash' : '', '--settings', JSON.stringify(settings),
+      '--tools', builtIns.join(','), '--settings', JSON.stringify(settings),
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       r.threadId ? '--resume' : '--session-id', threadId];
-    if (review) args.push('--disable-slash-commands', '--allowed-tools', CLAUDE_REVIEW_TOOL, '--mcp-config', review.configFile, '--append-system-prompt', review.instructions);
+    const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
+    if (bridge) {
+      args.push('--disable-slash-commands', '--system-prompt-snapshot', 'off', '--mcp-config', bridge.configFile,
+        '--allowed-tools', [...permitted, review ? CLAUDE_REVIEW_TOOL : CLAUDE_MCP_TOOL].join(','));
+      responseInstructions.unshift(review?.instructions ?? MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
+    }
     else args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
+    if (commandTools) args.push('--append-system-prompt', responseInstructions.join('\n'));
     if (checkpoint) args.push('--resume-session-at', checkpoint);
     if (model) args.push('--model', model);
     if (directories.length && !review) args.push('--add-dir', ...directories);
     if (extracting) args.push('--no-session-persistence', '--disable-slash-commands', '--system-prompt', memorySystemPrompt);
     const result = new Promise<RunResult>((resolve, reject) => {
       const env = claudeEnvironment(this.profile.home, gateway);
-      if (extracting || review) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-      if (review) {
+      if (reportTodos) {
+        env.CLAUDE_CODE_ENABLE_TASKS = '0';
+        env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
+      }
+      if (extracting || bridge) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+      if (bridge) {
         env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
         env.CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME = '1';
         env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
@@ -254,6 +296,7 @@ export class ClaudeRuntime implements Runtime {
       const child = spawn(this.bin!, args, { cwd: r.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
       const decoder = new StringDecoder('utf8');
       const commands = new Map<string, NonNullable<ReturnType<typeof evidenceItem>>>();
+      const pendingTodos = new Map<string, PublicPlanStep[]>();
       let buffered = '', result: { text: string; failed: boolean } | undefined;
       let refused = false;
       let failure: RuntimeError | undefined, killTimer: NodeJS.Timeout | undefined;
@@ -291,8 +334,13 @@ export class ClaudeRuntime implements Runtime {
         const event = JSON.parse(line);
         if (event.type === 'system' && event.subtype === 'init') {
           if (event.session_id !== threadId) throw new RuntimeError('claude_session_mismatch');
-          if (review && (!Array.isArray(event.tools) || event.tools.length !== 1 || event.tools[0] !== CLAUDE_REVIEW_TOOL))
+          if (review && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_REVIEW_TOOL)
+            || event.tools.some((tool: unknown) => tool !== CLAUDE_REVIEW_TOOL && !(reportTodos && tool === TODO_TOOL))))
             throw new RuntimeError('github_review_tool_unavailable');
+          if (mcp && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_MCP_TOOL)
+            || event.tools.some((tool: unknown) => typeof tool !== 'string'
+              || !builtIns.includes(tool) && tool !== CLAUDE_MCP_TOOL)))
+            throw new RuntimeError('claude_mcp_tool_unavailable');
           r.onActivity?.('working');
           if (isModelId(event.model)) { r.onModel?.(event.model); r.onRuntimeModel?.(event.model); }
         } else if (event.type === 'assistant') {
@@ -302,6 +350,13 @@ export class ClaudeRuntime implements Runtime {
           const tool = blocks.some((item: { type?: string } | null) => item?.type === 'tool_use' || item?.type === 'server_tool_use');
           if (extracting && tool) throw new RuntimeError('memory_extraction_tool_rejected');
           r.onActivity?.(tool ? 'tool' : 'answering');
+          if (reportTodos && !event.isReplay && event.session_id === threadId && !event.parent_tool_use_id) {
+            for (const item of blocks) {
+              if (item?.type !== 'tool_use' || item.name !== TODO_TOOL || typeof item.id !== 'string' || pendingTodos.size >= 16) continue;
+              const steps = todoSteps(item.input);
+              if (steps) pendingTodos.set(item.id, steps);
+            }
+          }
           if (commandTools && r.onEvidence && !event.isReplay) {
             for (const item of blocks) {
               if (item?.type !== 'tool_use' || item.name !== 'Bash') continue;
@@ -314,9 +369,14 @@ export class ClaudeRuntime implements Runtime {
               r.onEvidence(command);
             }
           }
-        } else if (event.type === 'user' && !event.isReplay && commands.size && Array.isArray(event.message?.content)) {
+        } else if (event.type === 'user' && !event.isReplay && Array.isArray(event.message?.content)) {
           for (const item of event.message.content) {
             if (item?.type !== 'tool_result') continue;
+            const steps = event.session_id === threadId && !event.parent_tool_use_id ? pendingTodos.get(item.tool_use_id) : undefined;
+            if (steps) {
+              pendingTodos.delete(item.tool_use_id);
+              if (item.is_error !== true) r.onProgress?.(planProgress(steps, threadId, turnId));
+            }
             const command = commands.get(item.tool_use_id);
             if (!command) continue;
             commands.delete(item.tool_use_id);
@@ -347,6 +407,6 @@ export class ClaudeRuntime implements Runtime {
       if (r.signal.aborted) cancel();
       child.stdin.end(input);
     });
-    return review ? result.finally(review.close) : result;
+    return bridge ? result.finally(bridge.close) : result;
   }
 }

@@ -1,25 +1,106 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DeliveryRoute } from './engine.js';
-import { FEISHU_CARD_BODY_LIMIT, feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
+import { FEISHU_CARD_BODY_LIMIT, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
 import type { Store, Outbox, Incoming } from './store.js';
 import { Tasks, type Task } from './tasks.js';
 import { digest } from './paths.js';
 import { readEvidence } from './evidence.js';
 import { hasExecution, taskStateLabel, taskStatus } from './presentation.js';
 import { progressState, taskElapsed } from './task-progress.js';
-import { cardMarkdown, resultMarkdown, hasMarkdown, openFence } from './richtext.js';
+import { cardMarkdown, resultMarkdown, resultCardWidth, resultTable, resultTableSpans, lineOffsets, tableColumnWidths, safeMarkdown, hasMarkdown, openFence } from './richtext.js';
 import { Waits, WaitInputError, linkedExternalWait, type TaskWait } from './waits.js';
 import { makeRedactor } from './safety.js';
 import { savedTitle } from './title-summary.js';
 
 export interface CardEvent { operator?: { open_id?: string; tenant_key?: string }; context?: { open_chat_id?: string; open_message_id?: string }; action?: { value?: { namo?: string } }; }
 const plain=(content:string)=>({tag:'plain_text',content});
+type TaskCardProgress = ReturnType<typeof progressState>;
+type TaskCardAction = { action: string; token: string; label?: string };
+
+function cardButton(action: TaskCardAction) {
+  return {tag:'button',text:plain(action.label??(action.action==='cancel'?'停止任务':'查看执行记录')),type:'default',
+    behaviors:[{type:'callback',value:{namo:action.token}}],
+    ...(action.action==='cancel'?{confirm:{title:plain('停止这项任务？'),text:plain('已发生的操作不会自动撤销。')}}:{})};
+}
+
+const muted = (content: string) => ({ tag: 'div', text: { ...plain(content), text_color: 'grey' } });
+const literalMarkdown = (text: string) => text.replace(/[\\`*_{}\[\]()#~!>|+\-]/g, '\\$&').replaceAll('<', '＜');
+
+function taskHeading(title: string, status: string, color: string, caption: string, avatar?: string) {
+  const heading = [
+    { tag: 'markdown', content: `**${literalMarkdown(title)}**`, text_size: 'heading-3' },
+    { tag: 'markdown', content: `<text_tag color='${color}'>${status}</text_tag>${caption ? `  <font color='grey'>${caption}</font>` : ''}` },
+  ];
+  return { tag: 'column_set', element_id: 'task_heading', horizontal_spacing: '12px', columns: [
+    ...(avatar ? [{ tag: 'column', width: '68px', vertical_align: 'center', elements: [
+      { tag: 'img', img_key: avatar, alt: plain('Namo'), scale_type: 'fit_horizontal', transparent: true, preview: false },
+    ] }] : []),
+    { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: heading },
+  ] };
+}
+
+function folded(title: string, elements: object[]) {
+  return { tag: 'collapsible_panel', expanded: false, header: { title: plain(title), vertical_align: 'center',
+    icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' }, icon_position: 'right', icon_expanded_angle: -180 }, elements };
+}
+
+function taskSteps(task: Task, progress: TaskCardProgress): object[] {
+  if (!progress.steps?.length) return progress.recent.map(muted);
+  const steps = progress.steps;
+  const visible = steps.length <= 16 ? steps : [...steps.filter(step => step.status !== 'pending'), ...steps.filter(step => step.status === 'pending')].slice(0, 16);
+  const elements: object[] = visible.map(step => {
+    const active = step.status === 'inProgress' && !progress.terminal && task.state !== 'waiting';
+    const complete = step.status === 'completed';
+    const symbol = complete ? '✓' : active ? '●' : '○';
+    const tint = complete ? progress.terminal ? 'green' : 'grey' : active ? 'blue' : 'grey';
+    const label = literalMarkdown(step.label);
+    const content = `<font color='${tint}'>${symbol}</font>  ${active ? `**${label}**` : `<font color='grey'>${label}</font>`}`;
+    const time = step.completedAt && task.startedAt ? `第 ${Math.floor(Math.max(0, step.completedAt - task.startedAt) / 60_000) + 1} 分钟` : undefined;
+    return { tag: 'column_set', columns: [
+      { tag: 'column', width: 'weighted', weight: 1, elements: [{ tag: 'markdown', content }] },
+      ...(time ? [{ tag: 'column', width: 'auto', elements: [muted(time)] }] : []),
+    ] };
+  });
+  if (steps.length > visible.length) elements.push(muted(`另有 ${steps.length - visible.length} 个计划步骤`));
+  return elements;
+}
+
+function progressCardConfig(status: string, title: string | undefined) {
+  return { update_multi: true, width_mode: 'compact', summary: { content: title ? `${status} · ${title}` : status } };
+}
+
+export function renderProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined, avatar: string | undefined, actions: object[]) {
+  const steps = taskSteps(task, progress);
+  const started = task.state === 'running' && !['lost', 'finishing', 'execution_failed'].includes(progress.phase);
+  const status = started ? '进行中' : progress.label;
+  const count = progress.steps?.filter(step => step.status === 'completed').length;
+  const caption = progress.steps?.length ? `做完 ${count} / ${progress.steps.length} · ${taskElapsed(task)}`
+    : started ? `${progress.label} · ${taskElapsed(task)}` : taskElapsed(task);
+  return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
+    taskHeading(title ?? 'Namo 任务', status, started || task.state === 'queued' ? 'blue' : 'orange', caption, avatar),
+    ...(steps.length ? [{ tag: 'hr' }, ...steps] : []), ...progress.notes.map(muted), ...actions,
+  ] } };
+}
+
+export function renderCompletedProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined,
+  avatar: string | undefined, delivery: string | undefined, actions: object[]) {
+  const total = progress.steps?.length ?? 0;
+  const done = progress.steps?.filter(step => step.status === 'completed').length ?? 0;
+  const summary = total ? `${done === total ? total : `${done} / ${total}`} 步 · ` : '';
+  const elapsed = task.startedAt ? `${summary}用时 ${taskElapsed(task)}` : '';
+  const process = [...taskSteps(task, progress), ...actions];
+  const status = taskStateLabel(task.state);
+  return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
+    taskHeading(title ?? 'Namo 任务', status, task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
+    ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : []),
+  ] } };
+}
 
 type ProgressElement = { tag: string; elements?: object[]; actions?: (Record<string, unknown> & { value?: unknown })[] };
 
 export function sharedProgressCard(card: object) {
   const { config: _legacyConfig, elements, ...header } = card as { config: object; elements: ProgressElement[]; header?: object };
-  return { schema: '2.0', config: { update_multi: true }, ...header, body: { elements: elements.flatMap<object>(element => {
+  return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, ...header, body: { elements: elements.flatMap<object>(element => {
     if (element.tag === 'action') return element.actions!.map(({ value, ...button }) => ({ ...button, behaviors: [{ type: 'callback', value }] }));
     if (element.tag === 'note') return element.elements!.map(text => ({ tag: 'div', text: { ...text, text_size: 'notation' } }));
     return [element];
@@ -63,10 +144,16 @@ export function renderTaskListCard(content:string): object | undefined {
   return {schema:'2.0',config:{update_multi:true},body:{elements:[{tag:'markdown',content:rendered.join('\n')}]}};
 }
 /** Render a bounded subset of Markdown as host-owned layout components. */
-export function structuredResult(content: string): object[] {
+export function structuredResult(content: string, tableWidths?: (offset: number) => string[] | undefined): object[] {
   const elements: object[]=[]; let prose: string[]=[]; let fence: string | undefined;
-  const flush=()=>{if(prose.length){elements.push({tag:'markdown',content:resultMarkdown(prose.join('\n'))});prose=[];}};
+  const flush = () => {
+    const block = prose.join('\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
+    if (block) elements.push({ tag: 'markdown', content: resultMarkdown(block) });
+    prose = [];
+  };
   const lines=content.split('\n');
+  const offsets = tableWidths ? lineOffsets(content) : [];
+  let tables = 0;
   for(let i=0;i<lines.length;i++) {
     const line=lines[i];
     const mark=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -81,11 +168,34 @@ export function structuredResult(content: string): object[] {
       elements.push({tag:'column_set',columns:[{tag:'column',width:'weighted',weight:1,background_style:'grey-100',elements:[{tag:'markdown',margin:'10px 12px 10px 12px',content:resultMarkdown(`**${label}**\n${body.join('\n')}`)}]}]});
       continue;
     }
+    const table = !fence && tables < 5 ? resultTable(lines, i) : undefined;
+    if (table) {
+      flush();
+      const widths = tableWidths?.(offsets[i]) ?? tableColumnWidths(table.headings, table.rows);
+      const columns = table.headings.map((heading, index) => ({
+        name: `c${index + 1}`, display_name: heading, data_type: 'markdown', width: widths[index],
+        horizontal_align: table.alignments[index], vertical_align: 'center',
+      }));
+      elements.push({
+        tag: 'table', columns,
+        header_style: { text_align: 'left', background_style: 'grey', bold: true },
+        row_height: 'auto', row_max_height: '320px', page_size: Math.min(table.rows.length, 10),
+        rows: table.rows.map(cells => Object.fromEntries(columns.map(({ name }, index) => [name, safeMarkdown(cells[index] ?? '')]))),
+      });
+      tables++;
+      i = table.end - 1;
+      continue;
+    }
     prose.push(line);
   }
   flush(); return elements.length?elements:[{tag:'markdown',content:''}];
 }
 interface ResultContext { source: 'main' | 'unrecorded'; model?: string; }
+function resultProvenance(context: ResultContext) {
+  const source = context.source === 'main' ? '主线程' : '来源未记录';
+  const model = context.model ? `任务模型：${context.model}` : context.source === 'main' ? '模型未记录' : '模型未确认';
+  return { tag: 'div', text: { ...plain(`${source} · ${model}`), text_size: 'notation' } };
+}
 
 /** A result comes from the bound top-level Codex turn; child-agent output is
  * not delivered independently. Old or incomplete runs must not acquire an
@@ -100,7 +210,7 @@ function resultContext(store: Store, task: Task): ResultContext | undefined {
   try { model = new Tasks(store).reportedModel(task.id, String(run.id)); } catch { /* Legacy invalid metadata remains unknown. */ }
   return { source: 'main', ...(model ? { model } : {}) };
 }
-export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: { action:string; token:string; label?: string }[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string): object {
+export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: { action:string; token:string; label?: string }[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string, tableWidths?: (offset: number) => string[] | undefined): object {
   // Retire the live progress surface without competing with the durable result.
   // Do not claim delivery: the independent result send may still be pending.
   if (kind==='progress' && !['queued','running','waiting'].includes(t.state)) {
@@ -114,10 +224,10 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
   const icon=part?'📝':kind==='external-wait'?'⏳':({queued:'⏳',running:'⏳',waiting:'💬',succeeded:'✅',failed:'⚠️',cancelled:'⏹️',interrupted:'⚠️',needs_attention:'⚠️'} as Record<string,string>)[t.state]??'ℹ️';
   const title=titleSummary?`${icon} ${state} · ${titleSummary}`:`${icon} ${state}`;
   if (kind==='result') return {
-    schema:'2.0',config:{update_multi:true},
+    schema:'2.0',config:{update_multi:true,width_mode:resultCardWidth(content)},
     header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':'orange'},
-    body:{elements:[...structuredResult(content),
-      ...(!part&&context?[{tag:'div',text:{...plain(`${context.source === 'main' ? '主线程' : '来源未记录'} · ${context.model ? `任务模型：${context.model}` : context.source === 'main' ? '模型未记录' : '模型未确认'}`),text_size:'notation'}}]:[]),
+    body:{vertical_spacing:'8px',elements:[...structuredResult(content, tableWidths),
+      ...(!part&&context?[resultProvenance(context)]:[]),
       ...actions.map(a=>({tag:'button',text:plain(a.label??(a.action==='cancel'?'停止任务':'查看详情')),type:'default',
         behaviors:[{type:'callback',value:{namo:a.token}}],
         ...(a.action==='cancel'?{confirm:{title:plain('停止这项任务？'),text:plain('已发生的操作不会自动撤销。')}}:{})}))]},
@@ -135,13 +245,13 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
 
 function hasResultCard(store: Store, task: Task, content: string): boolean {
   return task.state !== 'succeeded' || readEvidence(store,task.id).some(hasExecution)
-    || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content);
+    || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content)
+    || resultCardWidth(content) === 'fill';
 }
 
-export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string, update: boolean): number {
+export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string): number {
   const route: DeliveryRoute | undefined = output.route ? JSON.parse(output.route) : undefined;
-  const body = update ? feishuCardUpdateBody(payload)
-    : route ? feishuReplyBody('interactive', payload, output.uuid, route.thread)
+  const body = route ? feishuReplyBody('interactive', payload, output.uuid, route.thread)
     : feishuMessageBody(output.chatId, 'interactive', payload, output.uuid);
   return Buffer.byteLength(JSON.stringify(body));
 }
@@ -152,10 +262,10 @@ function cardComponents(value: unknown): number {
 }
 
 export class Cards {
-  constructor(private store: Store, private canAccess: (task:Task)=>boolean = ()=>true, private directoryDecision?:(id:string,input:Incoming,approve:boolean)=>string, private mcpDecision?:(id:string,input:Incoming,action:'approve'|'reject',always:boolean)=>{ok:boolean;text:string}, private redact:(text:string)=>string = text=>text) {}
+  constructor(private store: Store, private canAccess: (task:Task)=>boolean = ()=>true, private directoryDecision?:(id:string,input:Incoming,approve:boolean)=>string, private mcpDecision?:(id:string,input:Incoming,action:'approve'|'reject',always:boolean)=>{ok:boolean;text:string}, private redact:(text:string)=>string = text=>text, private avatar?: string) {}
 
   /** Pack the still-unsent result as cards before any part reaches the platform. */
-  prepareResult(output: Outbox, update: boolean, smallerLimit?: number): Outbox {
+  prepareResult(output: Outbox, smallerLimit?: number): Outbox {
     if (output.kind !== 'result' || (!smallerLimit && (output.part !== 0 || output.payload))) return output;
     const task = this.store.db.prepare('SELECT * FROM tasks WHERE inboxKey=?').get(output.inboxKey) as unknown as Task | undefined;
     if (!task) return output;
@@ -164,48 +274,72 @@ export class Cards {
       const rows = allRows.filter(row => row.part >= output.part);
       if (rows[0]?.state !== 'sending' || rows.slice(1).some(row => row.state !== 'pending' || (!smallerLimit && row.payload))) return output;
       const source = rows.map(row => row.content).join('');
-      if (!smallerLimit && !update && rows.length === 1 && !hasResultCard(this.store, task, source)) return output;
+      const hasProgress = !!this.store.db.prepare("SELECT 1 FROM outbox WHERE inboxKey=? AND kind='progress' AND mutableProgress=1 AND state='sent'").get(output.inboxKey);
+      if (!smallerLimit && !hasProgress && rows.length === 1 && !hasResultCard(this.store, task, source)) return output;
 
-      const title = taskTitleSummary(this.store, task, 'result', source, this.redact);
+      const title = taskTitleSummary(this.store, task, 'progress', '', this.redact);
       const context = resultContext(this.store, task);
       const token = randomBytes(24).toString('base64url');
       const chars = Array.from(source);
       const earlier = allRows.filter(row => row.part < output.part).map(row => row.content).join('');
+      const offsets = [earlier.length];
+      for (const char of chars) offsets.push(offsets[offsets.length - 1] + char.length);
+      const tables = resultTableSpans(earlier + source);
+      const tableStarts = new Map(tables.map(table => [table.start, table.widths]));
       const parts: { content: string; payload: string; uuid: string }[] = [];
       for (let offset = 0; offset < chars.length;) {
         const part = output.part + parts.length;
         const uuid = smallerLimit && !parts.length ? randomUUID() : rows[parts.length]?.uuid ?? randomUUID();
-        const fence = openFence(earlier + chars.slice(0, offset).join(''));
+        const start = offsets[offset];
+        const table = tables.find(span => start >= span.rowsStart && start < span.end);
+        const startsOnLine = offset ? chars[offset - 1] === '\n' : !earlier || earlier.endsWith('\n');
+        const continued = startsOnLine ? table : undefined;
+        const fence = table ? undefined : openFence(earlier + chars.slice(0, offset).join(''));
+        const rowEnd = chars.indexOf('\n', offset);
+        const limitEnd = table && !startsOnLine && rowEnd >= 0 ? rowEnd + 1 : chars.length;
         const render = (end: number) => {
           const content = chars.slice(offset, end).join('');
-          const card = renderTaskCard(task, (fence ? fence + '\n' : '') + content, 'result', part,
-            part ? [] : [{ action: 'details', token }], undefined, context, undefined, title) as { body: { elements: object[] } };
-          if (update && !part && card.body.elements[0]) {
-            // Feishu normalizes raw card reads. This ID identifies the exact result edit.
-            Object.assign(card.body.elements[0], { element_id: `r${uuid.replaceAll('-', '').slice(0, 19)}` });
-          }
+          const prefix = continued?.header ?? (fence ? fence + '\n' : '');
+          const card = renderTaskCard(task, prefix + content, 'result', part,
+            part ? [] : [{ action: 'details', token, label: '查看执行记录' }], undefined, context, undefined, part ? undefined : title,
+            local => tableStarts.get(continued && local < prefix.length ? continued.start : start + local - prefix.length)) as { header?: object; body: object };
+          if (hasProgress && !part) delete card.header;
           const payload = JSON.stringify(card);
           const limit = parts.length ? FEISHU_CARD_BODY_LIMIT : smallerLimit ?? FEISHU_CARD_BODY_LIMIT;
-          const fits = resultCardRequestBytes({ ...output, uuid }, payload, update && !part) <= limit && cardComponents(card.body) <= 200;
+          const fits = resultCardRequestBytes({ ...output, uuid }, payload) <= limit && cardComponents(card.body) <= 200;
           return { content, payload, uuid, fits };
         };
-        let packed = render(chars.length);
+        let packed = render(limitEnd);
         if (!packed.fits) {
-          let low = offset + 1, high = chars.length - 1, end = offset;
-          while (low <= high) {
-            const middle = Math.floor((low + high) / 2);
-            if (render(middle).fits) { end = middle; low = middle + 1; }
-            else high = middle - 1;
-          }
-          if (end === offset) {
+          const wholeRow = (end: number) => {
+            const split = offsets[end];
+            const span = tables.find(value => split > value.start && split < value.end);
+            if (!span) return end;
+            const line = chars.lastIndexOf('\n', end - 1) + 1;
+            return offsets[line] > span.rowsStart ? line : Math.max(offset, offsets.indexOf(span.start));
+          };
+          const findEnd = (boundary: (end: number) => number) => {
+            let low = offset + 1, high = limitEnd - 1, end = offset;
+            while (low <= high) {
+              const middle = Math.floor((low + high) / 2);
+              const candidate = boundary(middle);
+              if (candidate <= offset || render(candidate).fits) { end = Math.max(end, candidate); low = middle + 1; }
+              else high = middle - 1;
+            }
+            return end;
+          };
+          // Only a single row larger than the budget needs a character-level cut.
+          const end = findEnd(wholeRow);
+          const boundaryEnd = end > offset ? end : findEnd(end => end);
+          if (boundaryEnd === offset) {
             if (smallerLimit) return output;
             throw Error('result_card_budget_exhausted');
           }
-          const nearEnd = offset + (end - offset) * 0.9;
-          const lastNewline = chars.lastIndexOf('\n', end - 1) + 1;
-          const boundary = lastNewline > nearEnd ? lastNewline : chars.lastIndexOf(' ', end - 1) + 1;
+          const nearEnd = offset + (boundaryEnd - offset) * 0.9;
+          const lastNewline = chars.lastIndexOf('\n', boundaryEnd - 1) + 1;
+          const boundary = lastNewline === boundaryEnd ? boundaryEnd : wholeRow(lastNewline > nearEnd ? lastNewline : chars.lastIndexOf(' ', boundaryEnd - 1) + 1);
           const atBoundary = boundary > nearEnd ? render(boundary) : undefined;
-          packed = atBoundary?.fits ? atBoundary : render(end);
+          packed = atBoundary?.fits ? atBoundary : render(boundaryEnd);
         }
         parts.push(packed);
         offset += Array.from(packed.content).length;
@@ -278,13 +412,13 @@ export class Cards {
       const prefix=output.part?this.store.db.prepare('SELECT content FROM outbox WHERE inboxKey=? AND kind=? AND part<? ORDER BY part').all(output.inboxKey,output.kind,output.part).map(row=>String(row.content)).join(''):'';
       const fence=output.kind==='result'?openFence(prefix):undefined;
       const display=(fence?fence+'\n':'')+content;
-      let payload=renderTaskCard(task,display,wait&&linkedExternalWait(this.store,wait.id)?'external-wait':output.kind,output.part,actions,progress?.totals,output.kind==='result'?resultContext(this.store,task):undefined,output.part?undefined:questions,taskTitleSummary(this.store,task,output.kind,output.content,this.redact));
-      // Receipt text is not host formatting. Keep it literal beside the
-      // structured Markdown progress block, including on the first card.
-      if(output.kind==='progress'&&output.content&&['queued','running','waiting'].includes(task.state))(payload as {elements:unknown[]}).elements.unshift({tag:'div',text:plain(output.content)});
-      if(output.kind==='progress') payload=sharedProgressCard(payload);
-      this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(payload),output.id);
-      return payload;
+      const title = taskTitleSummary(this.store,task,output.kind,output.content,this.redact);
+      const payload = progress && !progress.terminal
+        ? renderProgressCard(task, progress, title, this.avatar, actions.map(cardButton))
+        : renderTaskCard(task,display,wait&&linkedExternalWait(this.store,wait.id)?'external-wait':output.kind,output.part,actions,progress?.totals,output.kind==='result'?resultContext(this.store,task):undefined,output.part?undefined:questions,title);
+      const card = progress?.terminal ? sharedProgressCard(payload) : payload;
+      this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(card),output.id);
+      return card;
     });
   }
   accept(event: CardEvent): { toast: { type:'info'|'error';content:string } } {

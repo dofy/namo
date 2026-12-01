@@ -33,15 +33,111 @@ export function openFence(text:string):string|undefined {
 export function fenceState(text:string):boolean {return !!openFence(text);}
 const balanceFences=(text:string):string=>{const fence=openFence(text);return text+(fence?'\n'+fence:'');};
 /** Transform prose only: code fences must keep their literal contents. */
-function proseLines(text:string, transform:(line:string,index:number,lines:string[])=>string):string {
+function proseLines(text:string, transform:(line:string,index:number,lines:string[])=>string, code = (line:string)=>line):string {
   let fence:{mark:string;length:number}|undefined;
   const lines=text.split('\n');
   return lines.map((line,index)=>{
     const match=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if(fence){if(match&&match[1][0]===fence.mark&&match[1].length>=fence.length&&!match[2].trim())fence=undefined;return line;}
+    if(fence){if(match&&match[1][0]===fence.mark&&match[1].length>=fence.length&&!match[2].trim()){fence=undefined;return line;}return code(line);}
     if(match){fence={mark:match[1][0],length:match[1].length};return line;}
     return transform(line,index,lines);
   }).join('\n');
+}
+
+function tableCells(line: string): string[] {
+  const cells = [''];
+  const trimmed = line.trim();
+  const tokens = trimmed.match(/\\[\\|]|[^\\|]+|[\\|]/g) ?? [];
+  for (const token of tokens) {
+    if (token === '|') cells.push('');
+    else cells[cells.length - 1] += token === '\\|' ? '|' : token;
+  }
+  if (tokens[0] === '|') cells.shift();
+  if (tokens.at(-1) === '|') cells.pop();
+  return cells.map(cell => cell.trim());
+}
+
+function tableHeader(line: string, separator: string | undefined) {
+  if (!separator?.includes('|') || !line.includes('|') || /^ {4}|^\t|^ {0,3}>/.test(line)) return;
+  const headings = tableCells(line);
+  const markers = tableCells(separator);
+  if (headings.length < 2 || headings.length > 50 || headings.length !== markers.length
+    || !markers.every(marker => /^:?-{3,}:?$/.test(marker))) return;
+  return { headings, alignments: markers.map(marker => marker.endsWith(':') ? marker.startsWith(':') ? 'center' : 'right' : 'left') };
+}
+
+export function resultTable(lines: string[], index: number) {
+  const header = tableHeader(lines[index], lines[index + 1]);
+  if (!header) return;
+  const rows: string[][] = [];
+  let end = index + 2;
+  for (; end < lines.length; end++) {
+    const line = lines[end];
+    if (!line.includes('|') || /^ {0,3}(?:`{3,}|~{3,}|>|#{1,6}\s)/.test(line) || tableHeader(line, lines[end + 1])) break;
+    const cells = tableCells(line);
+    if (cells.length > header.headings.length) return;
+    rows.push(cells);
+  }
+  if (rows.length) return { ...header, rows, end };
+}
+
+export function resultTableSpans(text: string) {
+  const starts = lineOffsets(text);
+  const spans: { start: number; rowsStart: number; end: number; header: string; widths: string[] }[] = [];
+  let nextTable = 0;
+  proseLines(text, (line, index, lines) => {
+    const table = index >= nextTable ? resultTable(lines, index) : undefined;
+    if (table) {
+      const start = starts[index], rowsStart = starts[index + 2];
+      spans.push({ start, rowsStart, end: starts[table.end] ?? text.length, header: text.slice(start, rowsStart),
+        widths: tableColumnWidths(table.headings, table.rows) });
+      nextTable = table.end;
+    }
+    return line;
+  });
+  return spans;
+}
+
+export function lineOffsets(text: string): number[] {
+  return [0, ...Array.from(text.matchAll(/\n/g), match => match.index + 1)];
+}
+
+export function tableColumnWidths(headings: string[], rows: string[][]): string[] {
+  const displayWidth = (cell: string) => inline(cell).reduce((width, node) => {
+    for (const char of node.text) width += char.codePointAt(0)! > 0x7f ? 2 : 1;
+    return width;
+  }, 0);
+  const weights = headings.map((heading, index) => {
+    let widest = displayWidth(heading);
+    for (const row of rows) widest = Math.max(widest, displayWidth(row[index] ?? ''));
+    // Cap outliers and dampen the difference so short headers still have breathing room.
+    return Math.sqrt(Math.max(8, Math.min(widest, 120)));
+  });
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const available = 100 - weights.length;
+  let cumulative = 0, assigned = 0;
+  return weights.map(weight => {
+    cumulative += weight;
+    const end = Math.round(cumulative / total * available);
+    const width = 1 + end - assigned;
+    assigned = end;
+    return `${width}%`;
+  });
+}
+
+export function resultCardWidth(text: string): 'compact' | 'default' | 'fill' {
+  let wide = false, hasCode = false, proseCount = 0;
+  proseLines(text, (line, index, lines) => {
+    if (line.trim()) proseCount++;
+    wide ||= !!tableHeader(line, lines[index + 1]);
+    return line;
+  }, line => {
+    hasCode = true;
+    wide ||= line.replaceAll('\t', '    ').length > 88;
+    return line;
+  });
+  if (wide) return 'fill';
+  return !hasCode && text.trim().length <= 220 && proseCount <= 4 ? 'compact' : 'default';
 }
 const safeLink=(href:string):boolean=>{try {const url=new URL(href);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password;}catch{return false;}};
 export function safeMarkdown(text:string):string {

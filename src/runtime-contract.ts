@@ -6,6 +6,8 @@ import type { ExternalWaitRequest } from './external-waits.js';
 import type { ControlClassification } from './control-classifier.js';
 import type { AutoMemoryInput } from './auto-memory.js';
 
+export const TASK_RESPONSE_STYLE = '飞书答复开头直接给结论、建议或交付结果。简单问题用短段落。复杂问题按读者需要分成少量小节，用短段落说明关键依据，给列表项加有信息量的短标签，行动建议按优先级排列。表格用于同维度比较，表头简短，每格优先用一个短语或一句话。正文只补充表中没有的信息，表格已经说明的理由无需再总结。执行步骤和原始工具输出留在执行记录里，仅在用户需要或影响结论时写明验证范围。按用户要求调整详略和格式。';
+
 export interface RunRequest {
   taskId?: string; runId?: string;
   threadId?: string; cwd: string; prompt: string; signal: AbortSignal;

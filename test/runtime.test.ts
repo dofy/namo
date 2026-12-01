@@ -14,7 +14,7 @@ import { awaitMcpApproval, mcpApprovalCommand } from '../src/mcp-write-approval.
 const FAKE = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
 const write = m => process.stdout.write(JSON.stringify(m)+'\\n');
-let directoryMode=false,waitAfterLate=false,apiRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,threadModel,modelInstructions,parallelMode='',parallelReplies=[];
+let directoryMode=false,waitAfterLate=false,apiRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,planRegistered=false,threadModel,modelInstructions,parallelMode='',parallelReplies=[];
 createInterface({input:process.stdin}).on('line', line=>{
  const m=JSON.parse(line);
  if([101,102,103].includes(m.id)&&!m.method){
@@ -27,6 +27,10 @@ createInterface({input:process.stdin}).on('line', line=>{
   const output=m.result?.success===true?'review received':JSON.stringify(m.result??m.error);
   return write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:output}]}}});
  }
+ if(m.id===98&&!m.method){
+  const output=m.result?.success===true?'plan recorded':m.error?.message;
+  return write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:output}]}}});
+ }
  if(!m.method || m.id===undefined)return;
  if(m.method==='initialize')return write({id:m.id,result:{}});
  if(m.method==='config/read')return write({id:m.id,result:{config:m.params.cwd.endsWith('/model-configured')?{model:'configured-model'}:{}}});
@@ -35,6 +39,7 @@ createInterface({input:process.stdin}).on('line', line=>{
  if(m.method==='model/list')return write({id:m.id,result:{data:[{model:'default-model',isDefault:true}],nextCursor:null}});
  if(m.method==='thread/start' && new Set((m.params.dynamicTools??[]).map(t=>Object.hasOwn(t,'type')?'canonical':'legacy')).size>1)return write({id:m.id,error:{code:-32600,message:'mixed dynamic tool formats'}});
  if(m.method==='thread/start'){apiRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='github_api');mcpRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='mcp_read');scheduleRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_schedule');controlRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_namo');}
+ if(m.method==='thread/start')planRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='report_task_plan');
  if(m.method==='thread/start'||m.method==='thread/resume'){threadModel=m.params.model;modelInstructions=m.params.developerInstructions;return write({id:m.id,result:{thread:{id:m.params.threadId||'thread-one'}}});}
  if(m.method==='turn/interrupt'&&directoryMode){write({id:m.id,result:{}});return write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'interrupted',items:[]}}});}
  if(m.method==='turn/interrupt'&&waitAfterLate){
@@ -100,6 +105,11 @@ createInterface({input:process.stdin}).on('line', line=>{
    write({id:99,method:'item/tool/call',params:{namespace:null,tool:'read_pull_request',threadId:'thread-one',turnId:prompt==='review-invalid'?'foreign-turn':'turn-one',callId:'review-call',arguments:{url:'https://github.com/org/private/pull/3'}}});
    return write({id:m.id,result:{turn:{id:'turn-one'}}});
   }
+  if(prompt==='task-plan'||prompt==='foreign-task-plan'){
+   if(!planRegistered)return write({id:m.id,error:{code:-32602,message:'plan not registered'}});
+   write({id:98,method:'item/tool/call',params:{namespace:null,tool:'report_task_plan',threadId:'thread-one',turnId:prompt==='task-plan'?'turn-one':'foreign-turn',callId:'plan-call',arguments:{steps:[{label:'检查实现',status:'completed'},{label:'运行验证',status:'inProgress'}]}}});
+   return write({id:m.id,result:{turn:{id:'turn-one'}}});
+  }
   if(prompt==='hang')return write({id:m.id,result:{turn:{id:'turn-one'}}});
   if(prompt==='disconnect')return process.exit(1);
   const threadId=m.params.threadId;
@@ -128,7 +138,7 @@ createInterface({input:process.stdin}).on('line', line=>{
   }
   if(prompt==='public-progress'){
    const item=(method,value,tid='turn-one',thread=threadId)=>write({method,params:{threadId:thread,turnId:tid,item:value}});
-   const plan=(tid,thread=threadId)=>write({method:'turn/plan/updated',params:{threadId:thread,turnId:tid,explanation:'PRIVATE_EXPLANATION',plan:[{step:'PRIVATE_STEP',status:'completed'},{step:'PRIVATE_NEXT',status:'inProgress'}]}});
+   const plan=(tid,thread=threadId)=>write({method:'turn/plan/updated',params:{threadId:thread,turnId:tid,explanation:'PRIVATE_EXPLANATION',plan:[{step:'检查实现',status:'completed'},{step:'运行验证',status:'inProgress'}]}});
    plan('old-turn'); plan('turn-one','another-thread'); plan('turn-one');
    item('item/completed',{id:'stale',type:'agentMessage',phase:'commentary',text:'PRIVATE_STALE'},'old-turn');
    item('item/completed',{id:'foreign',type:'agentMessage',phase:'commentary',text:'PRIVATE_FOREIGN'},'turn-one','another-thread');
@@ -146,7 +156,7 @@ createInterface({input:process.stdin}).on('line', line=>{
    item('item/started',{id:'tool',type:'mcpToolCall',server:'PRIVATE_SERVER',tool:'PRIVATE_TOOL',arguments:{token:'PRIVATE_ARGS'},status:'inProgress'});
    item('item/completed',{id:'tool',type:'mcpToolCall',server:'PRIVATE_SERVER',tool:'PRIVATE_TOOL',status:'completed',success:false,result:'PRIVATE_RESULT'});
    item('item/completed',{id:'files',type:'fileChange',status:'completed',changes:[{path:'/PRIVATE_FILE',kind:{type:'update'},diff:'PRIVATE_DIFF'}]});
-   write({method:'turn/plan/updated',params:{threadId,turnId:'turn-one',plan:[{step:'PRIVATE_STEP',status:'completed'},{step:'PRIVATE_NEXT',status:'completed'}]}});
+   write({method:'turn/plan/updated',params:{threadId,turnId:'turn-one',plan:[{step:'检查实现',status:'completed'},{step:'运行验证',status:'completed'}]}});
    write({method:'turn/completed',params:{threadId,turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:'answer'}]}}});
    return write({id:m.id,result:{turn:{id:'turn-one'}}});
   }
@@ -287,7 +297,7 @@ test('PR review tool handles buffered calls asynchronously and sanitizes errors 
  await run('review-invalid',async()=>{throw new Error('should not run');});
 });
 
-test('public progress before start receipt keeps only scoped commentary, plan counts and safe tool summaries', async t => {
+test('public progress before start receipt keeps scoped commentary, plan steps and safe tool summaries', async t => {
   const { dir, runtime } = fixture(t), progress: PublicProgressEvent[] = [], phases: string[] = [];
   let bound = false;
   const result = await runtime.run({ cwd: dir, prompt: 'public-progress', signal: new AbortController().signal,
@@ -299,6 +309,9 @@ test('public progress before start receipt keeps only scoped commentary, plan co
   assert.deepEqual(progress.filter(event => event.kind === 'plan').map(event => [event.status, event.text]), [
     ['running', '计划：已完成 1/2 项，正在处理 1 项'], ['completed', '计划：已完成 2/2 项'],
   ]);
+  assert.deepEqual(progress.find(event => event.kind === 'plan')?.steps, [
+    { label: '检查实现', status: 'completed' }, { label: '运行验证', status: 'inProgress' },
+  ]);
   assert.deepEqual(progress.filter(event => event.id === 'test').map(event => [event.status, event.text]), [
     ['running', 'pnpm test：执行中'], ['completed', 'pnpm test：已结束，退出码 0'],
   ]);
@@ -308,6 +321,17 @@ test('public progress before start receipt keeps only scoped commentary, plan co
   assert.equal(progress.findLast(event => event.id === 'tool')?.status, 'failed');
   assert.equal(progress.find(event => event.id === 'files')?.text, '修改文件：已结束');
   assert.equal(phases[0], 'working'); assert.doesNotMatch(JSON.stringify(progress), /PRIVATE/);
+});
+
+test('the task plan tool records steps only for the bound turn', async t => {
+  const { dir, runtime } = fixture(t), progress: PublicProgressEvent[] = [];
+  const run = (prompt: string) => runtime.run({ cwd:dir, prompt,signal:new AbortController().signal,
+    onThread(){},onTurn(){},onProgress:event=>progress.push(event) });
+  assert.equal((await run('task-plan')).text,'plan recorded');
+  assert.equal((await run('foreign-task-plan')).text,'plan_invalid_call');
+  assert.equal(progress.length,1);
+  assert.deepEqual(progress[0].plan,{total:2,completed:1,running:1});
+  assert.deepEqual(progress[0].steps,[{label:'检查实现',status:'completed'},{label:'运行验证',status:'inProgress'}]);
 });
 
 test('late starts cannot reopen a completed operation, regress activity or block a subsequent wait', async t => {

@@ -13,11 +13,10 @@ import { ApprovalService } from './approval-service.js';
 import { chatWorkspace } from './safety.js';
 import { Store, type Incoming, type Inbox, type Outbox } from './store.js';
 import { RuntimeError, type Runtime, type RunControls } from './runtime.js';
-import { Tasks, TaskInputError, policyHash, scopeOf, type Task, type WorkspaceBinding } from './tasks.js';
+import { Tasks, TaskInputError, policyHash, scopeOf, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { Recovery, RecoveryError } from './recovery.js';
 import { Cards, renderTaskListCard, resultCardRequestBytes, type CardEvent } from './cards.js';
-import { FEISHU_CARD_BODY_LIMIT } from './feishu-message-body.js';
 import { Profiles, ProfileError } from './profiles.js';
 import { formatModelReply } from './model-preferences.js';
 import { AgentModelError, readAgentModel, saveAgentModel } from './agent-models.js';
@@ -63,6 +62,7 @@ export interface Sender {
   uploadArtifact?(artifact:PreparedArtifact):Promise<string>;
   sendArtifact?(chatId:string,fileKey:string,uuid:string,route:DeliveryRoute):Promise<string>;
   uploadImage?(artifact:PreparedArtifact):Promise<string>;
+  taskCardAvatar?():Promise<string | undefined>;
   sendImage?(chatId:string,imageKey:string,uuid:string,route:DeliveryRoute):Promise<string>;
   send(chatId: string, content: string, uuid: string, route?: DeliveryRoute): Promise<string>;
   sendCard?(chatId: string, card: object, uuid: string, route?: DeliveryRoute): Promise<string>;
@@ -855,7 +855,7 @@ export class Engine {
         onSchedule: (args,callId) => new Schedules(this.store).tool(m,args,callId,()=>this.workspace(m,task)),
         onActivity: phase => recordActivity(this.store, run, phase),
         onProgress: event => recordProgress(this.store, run, event, this.redact),
-        onThread: threadId => { if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(`control-tools-v4-thread:${threadId}`,'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
+        onThread: threadId => { if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(threadId),'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
         onTurn: turnId => { const threadId = this.store.thread(this.tasks.sessionKey(task)); if (threadId) { this.store.saveRun(m.key, threadId, turnId); this.tasks.saveRun(run, threadId, turnId); } },
         onReady: controls => { const slot = this.active.get(this.slotKey(task)); if (slot?.task.id === task.id) { slot.controls = controls; void this.steer(slot).catch(() => this.fatal('revision_storage_error')); } },
         onEvidence: item => evidence!.observe(item),
@@ -873,7 +873,6 @@ export class Engine {
           this.tasks.progress();
         } else {
           this.tasks.finish(task, run, this.redact(result.text) + reviewCoverageBrief(this.store,task.id) + (report ? evidenceBrief(report) : ''));
-          if(this.runtime.summarizeTitle&&this.config.feishu?.cards&&this.tasks.get(task.id)?.state==='succeeded')enqueueTitle(this.store,task.id,'result');
         }
         this.dailyTurns.clearReservation(run);
         const finished=this.tasks.get(task.id)!;
@@ -1066,17 +1065,20 @@ export class Engine {
       }
       const finalTask = output.kind === 'result' && output.part === 0 && this.config.feishu?.progressUpdates !== false
         ? this.store.get(output.inboxKey)?.taskId : undefined;
-      const progressTarget = finalTask && this.config.feishu?.cards ? this.feedback.progressTarget(output.inboxKey) : undefined;
       this.nextSendAt = Date.now() + 300;
       let platformId: string | undefined;
-      let updatingProgress = false;
       let card: object|undefined, route: DeliveryRoute|undefined, plainOnly: unknown, post: ReturnType<typeof richPost>|undefined, plain: string;
-      const cards = this.config.feishu?.cards && this.sender.sendCard ? new Cards(this.store, undefined, undefined, undefined, this.redact) : undefined;
+      let cards: Cards | undefined;
       // Nothing has been transmitted yet, so a preparation fault is a definite
       // failure, never an unknown delivery.
       try {
+        if (this.config.feishu?.cards && this.sender.sendCard) {
+          const avatar = !output.part && output.kind === 'progress'
+            ? await this.sender.taskCardAvatar?.() : undefined;
+          cards = new Cards(this.store, undefined, undefined, undefined, this.redact, avatar);
+        }
         if (cards) {
-          output = cards.prepareResult(output, !!progressTarget);
+          output = cards.prepareResult(output);
           card = cards.prepare(output);
         }
         route = output.route ? JSON.parse(output.route) as DeliveryRoute : undefined;
@@ -1094,31 +1096,16 @@ export class Engine {
         this.log('delivery_issue', { outboxId: output.id, state: 'failed', code: 'delivery_prepare_failed' }); continue;
       }
       try {
-        const sending = output;
-        if (card && progressTarget) {
-          updatingProgress = true;
-          platformId = await this.feedback.replaceProgress(progressTarget, card, () => this.assertOutputAccess(sending));
-          updatingProgress = false;
-          if (!platformId) {
-            this.assertOutputAccess(output);
-            if (resultCardRequestBytes(output, JSON.stringify(card), false) > FEISHU_CARD_BODY_LIMIT) {
-              if (cards && cards.prepareResult(output, false, FEISHU_CARD_BODY_LIMIT) !== output) continue;
-              card = undefined;
-            }
-          }
-        }
-        if (!platformId) {
-          if (finalTask) void this.feedback.finalize(finalTask).catch(() => this.fatal('feedback_storage_error'));
-          platformId = card ? await this.sender.sendCard!(output.chatId, card, output.uuid, route)
-            : post ? await this.sender.sendPost!(output.chatId, post, output.uuid, route)
-            : await this.sender.send(output.chatId, plain, output.uuid, route);
-        }
+        this.assertOutputAccess(output);
+        platformId = card ? await this.sender.sendCard!(output.chatId, card, output.uuid, route)
+          : post ? await this.sender.sendPost!(output.chatId, post, output.uuid, route)
+          : await this.sender.send(output.chatId, plain, output.uuid, route);
       } catch (e) {
         const error = e instanceof SendError ? e : new SendError(true, 'transport_error');
         if (error.code === 'access_changed') { this.rejectOutputAccess(output); continue; }
         if (cards && card && !error.unknown && error.code === 'feishu_230025') {
-          const budget = Math.floor(resultCardRequestBytes(output, JSON.stringify(card), updatingProgress) * 0.75);
-          if (cards.prepareResult(output, updatingProgress, budget) !== output) continue;
+          const budget = Math.floor(resultCardRequestBytes(output, JSON.stringify(card)) * 0.75);
+          if (cards.prepareResult(output, budget) !== output) continue;
         }
         if((card||post)&&!error.unknown&&['feishu_230001','feishu_230099'].includes(error.code)) {
           // Only explicit card validation rejection permits a new text send.
@@ -1135,6 +1122,7 @@ export class Engine {
       // A database error after platform acceptance must stay `sending`, never
       // become a retryable send. Startup reconciliation will mark it unknown.
       this.store.sent(output.id, platformId);
+      if (finalTask) void this.feedback.finalize(finalTask).catch(() => this.fatal('feedback_storage_error'));
       this.log('reply_sent', { outboxId: output.id, platformId });
     }
   }

@@ -8,7 +8,7 @@ import { readWorkerSnapshot, runtimeSecrets } from './runtime-config.js';
 import { digest } from './paths.js';
 import { makeRedactor } from './safety.js';
 import { Store } from './store.js';
-import { Tasks } from './tasks.js';
+import { Tasks, toolSessionKey } from './tasks.js';
 import { RuntimeError, type RunControls, type RunResult } from './runtime.js';
 import { EvidenceRecorder } from './evidence.js';
 import { explicitReviewUrl } from './claude-review.js';
@@ -130,7 +130,7 @@ async function main(): Promise<void> {
         onProcess: pid => write(() => { store.db.prepare('UPDATE runner_jobs SET runtimePid=? WHERE runId=?').run(pid, runId); runnerEvent(store, runId, 'runtime_started'); }),
         onThread: thread => write(() => {
           if (selection.adapter === 'codex' && !new Waits(store).resume(task))
-            store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(`control-tools-v4-thread:${thread}`,'1');
+            store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(thread),'1');
           store.saveThread(tasks.sessionKey(task), thread); store.saveRun(task.inboxKey, thread); tasks.saveRun(runId, thread);
           runnerEvent(store, runId, 'thread_bound');
         }),

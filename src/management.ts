@@ -343,14 +343,21 @@ export class Management {
       return await listCodexModels(agentCodexConfig(config, selectAgent(config, profile)));
     } catch { throw new ManagementError('模型列表暂不可用，请检查 Codex 登录和 Agent 配置。',503); }
   }
-  async codexUpdate(input?: {action:string;configRevision:string;enabled?:boolean}) {
+  async codexUpdate(input?: {action:string;configRevision:string;enabled?:boolean}, options?: {waitForCheck?:boolean}) {
     const {revision}=this.source();
     if(input && input.configRevision!==revision)throw new ManagementError('update_config_changed');
     if(!this.codexUpdater || this.codexUpdater.revision!==revision) {
       this.codexUpdater={revision,updates:new CodexUpdates(loadConfig(this.file),{},revision)};
       this.updateOperations.add(this.codexUpdater.updates);
     }
-    try { return input ? await this.codexUpdater.updates.action(input.action,input.enabled) : await this.codexUpdater.updates.status(); }
+    const updates = this.codexUpdater.updates;
+    try {
+      if (!input) return await updates.status();
+      const status = await updates.action(input.action,input.enabled);
+      if (input.action !== 'check' || !options?.waitForCheck) return status;
+      await updates.settled();
+      return await updates.status();
+    }
     catch(error) { throw new ManagementError(error instanceof Error && /^update_[a-z_]+$/.test(error.message)?error.message:'update_failed'); }
   }
   async claudeUpdate(input?: {profileId: unknown; configRevision: unknown; enabled?: boolean}, action: 'check' | 'upgrade' | 'automatic' = 'upgrade') {

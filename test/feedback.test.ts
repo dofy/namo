@@ -179,6 +179,39 @@ test('a failed readback can be retried without resending an uncertain progress p
  assert.equal(f.store.db.prepare('SELECT state FROM progress_updates').get()?.state,'sent');assert.equal(reads,2);assert.equal(updates,1);
 });
 
+test('a normalized Feishu card confirms exactly the uncertain revision and allows the next update', async t => {
+  const f = fixture(t), run = f.tasks.start(f.task), id = sentProgress(f);
+  f.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify({ schema: '2.0', body: { elements: [] } }), id);
+  recordActivity(f.store, run, 'command');
+  let updates = 0, remote = '';
+  const feedback = new Feedback(f.store, {
+    async send() { return 'unused'; },
+    async updateCard(_id, card) {
+      updates++;
+      const elements = (card as { body: { elements: { element_id?: string }[] } }).body.elements;
+      const marker = elements.find(el => el.element_id)?.element_id;
+      assert.match(marker ?? '', /^namo_rev_[a-f0-9]{11}$/);
+      // Feishu can add defaults, reorder keys and drop fields in user_card_content.
+      remote = JSON.stringify({ body: { elements: [{ element_id: marker, tag: 'markdown' }] }, schema: '2.0' });
+      if (updates === 1) throw Error('timeout');
+    },
+    async readCard() { return remote; },
+  });
+  await feedback.tick({ cadenceMs: 0 });
+  const latest = f.store.db.prepare('SELECT version,state,content FROM progress_updates WHERE outboxId=? ORDER BY version DESC LIMIT 1');
+  assert.equal(latest.get(id)?.state, 'unknown');
+  assert.notEqual(latest.get(id)?.content, remote);
+  await feedback.tick({ cadenceMs: 0 });
+  assert.equal(latest.get(id)?.state, 'sent');
+  assert.equal(updates, 1);
+  const first = remote;
+  recordActivity(f.store, run, 'working');
+  await feedback.tick({ cadenceMs: 0 });
+  assert.equal(latest.get(id)?.version, 2);
+  assert.equal(updates, 2);
+  assert.notEqual(remote, first);
+});
+
 test('runner receipts and stale heartbeats never claim normal execution after it has ended or become uncertain',t=>{
   const f=fixture(t),run=f.tasks.start(f.task);recordActivity(f.store,run,'command');
   f.store.db.prepare(`INSERT INTO runner_jobs(runId,owner,state,createdAt,updatedAt,configRevision,prompt)

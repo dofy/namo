@@ -13,6 +13,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { loadConfig } from '../src/config.js';
 import { Store, type Incoming } from '../src/store.js';
 import { RuntimeError, type Runtime } from '../src/runtime.js';
+import { readProgress } from '../src/public-progress.js';
 import { requestDirectory, decideDirectory, applyDirectoryRequests, getDirectoryRequest } from '../src/directory-approval.js';
 import { Engine } from '../src/engine.js';
 import { RunnerRuntime } from '../src/runner.js';
@@ -137,6 +138,10 @@ appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, input, home: proce
 output({ type: 'system', subtype: 'init', session_id: id, model: 'claude-sonnet-test' });
 const text = input.message.content[0].text;
 if (text !== 'hold' && JSON.parse(text).messages?.[0]?.text === 'hello') {
+  for (const [callId, content, status, error] of [['todo-ok', '核对示例', 'completed', false], ['todo-denied', '被拒绝的计划', 'pending', true]]) {
+    output({ type: 'assistant', session_id: id, message: { content: [{ type: 'tool_use', name: 'TodoWrite', id: callId, input: { todos: [{ content, status }] } }] } });
+    output({ type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: callId, is_error: error }] } });
+  }
   output({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id: 'cmd-ok', input: { command: 'curl https://example.test/private-command-argument' } }] } });
   output({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd-ok', content: 'private-command-output' }] } });
   output({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id: 'cmd-failed', input: { command: 'git status' } }] } });
@@ -174,6 +179,10 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
     { kind: 'command', label: 'git status', status: 'failed' },
   ]);
   assert.doesNotMatch(JSON.stringify(evidence), /private-(?:command|failure)-/);
+  const progress = readProgress(f.store, evidence.runId);
+  assert.equal(progress?.steps?.length, 1);
+  assert.equal(progress?.steps?.[0].label, '核对示例');
+  assert.ok(progress?.steps?.[0].completedAt);
   const thread = f.tasks.thread(first);
   assert.match(thread ?? '', /^[0-9a-f-]{36}$/);
   await send('to-codex', '/agent codex');
@@ -188,12 +197,12 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
   assert.ok(rows[0].args.includes('--session-id'));
   assert.equal(rows[1].args[rows[1].args.indexOf('--resume') + 1], thread);
   assert.equal(rows[1].args[rows[1].args.indexOf('--model') + 1], 'sonnet');
-  assert.equal(rows[1].args[rows[1].args.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write,Bash');
+  assert.equal(rows[1].args[rows[1].args.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write,Bash,TodoWrite');
   assert.ok(rows[1].args.includes('--restricted'));
   assert.ok(rows[1].args.includes('--strict-mcp-config'));
   const policy = JSON.parse(rows[1].args[rows[1].args.indexOf('--settings') + 1]);
   assert.ok(policy.permissions.deny.includes(`Read(/${raw.codex.denyPaths[0]})`));
-  assert.deepEqual(policy.permissions.allow, ['Bash']);
+  assert.deepEqual(policy.permissions.allow, ['Bash','TodoWrite']);
   assert.equal(policy.sandbox.enabled, true);
   assert.equal(policy.sandbox.failIfUnavailable, true);
   assert.equal(policy.sandbox.allowUnsandboxedCommands, false);
@@ -258,6 +267,66 @@ test('Claude PR reads send only the selected target to the authenticated host to
     assert.deepEqual(evidence,['running','completed']);
   } finally { await client.close(); await bridge.close(); }
   assert.equal(existsSync(bridge.configFile),false);
+});
+
+test('Claude exposes Namo MCP in new and resumed task sessions with host authorization', async t => {
+  const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
+  const raw = JSON.parse(readFileSync(f.file, 'utf8'));
+  raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
+    gateway: { baseUrl: 'https://gateway.example', auth: 'bearer', secret: 'fixture-gateway-key' },
+  } } };
+  raw.mcpConnections = [{ id: 'linear', type: 'remote', url: 'https://mcp.linear.app/mcp', token: credential }];
+  writeFileSync(f.file, JSON.stringify(raw));
+  const write = { operation: 'call', connection: 'linear', tool: 'save_issue', arguments: { title: 'Fixture only' } };
+  writeFileSync(bin, `#!${process.execPath}
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { Client } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/sdk/client/index.js'))};
+import { StreamableHTTPClientTransport } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js'))};
+const args = process.argv.slice(2), arg = option => args[args.indexOf(option) + 1];
+assert.ok(args.includes('--strict-mcp-config') && args.includes('--restricted') && args.includes('--disable-slash-commands'));
+assert.equal(args.includes('--safe-mode'), false);
+assert.equal(arg('--system-prompt-snapshot'), 'off');
+assert.equal(JSON.parse(arg('--settings')).disableClaudeAiConnectors, true);
+assert.equal(process.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(config).mcpServers;
+assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
+assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
+assert.deepEqual(Object.keys(servers), ['namo_host']);
+const name = 'mcp__namo_host__mcp_read';
+assert.ok(arg('--allowed-tools').split(',').includes(name));
+assert.ok(arg('--append-system-prompt').includes(name));
+const connection = servers.namo_host;
+const client = new Client({ name: 'fixture', version: '1' });
+await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read']);
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const { session_id } = JSON.parse(input);
+assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name] }));
+for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
+  const reply = await client.callTool({ name: 'mcp_read', arguments: request });
+  assert.equal(reply.isError, undefined);
+  assert.deepEqual(JSON.parse(reply.content[0].text), { operation: request.operation });
+}
+await client.close();
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
+`, { mode: 0o700 });
+  const runtime = runtimeFor(loadConfig(f.file), 'claude');
+  const requests: unknown[] = [];
+  const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
+    onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false);
+      requests.push(args);
+      return { operation: (args as { operation: string }).operation };
+    },
+  };
+  const first = await runtime.run(request);
+  assert.equal(first.text, 'Connected');
+  assert.equal((await runtime.run({ ...request, threadId: first.threadId })).threadId, first.threadId);
+  const turnRequests = [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, write];
+  assert.deepEqual(requests, [...turnRequests, ...turnRequests]);
 });
 
 test('PR ast-grep matches syntax instead of text and bounds its output', async () => {

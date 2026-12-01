@@ -14,7 +14,7 @@ import { progressState, recordActivity } from '../src/feedback.js';
 
 const input={key:'first',messageId:'first',senderId:'alice',chatKey:'chat',chatId:'chat',text:'request'};
 function setup(t:any){const dir=mkdtempSync(join(tmpdir(),'namo-cards-')),s=new Store(join(dir,'bot.sqlite'));t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true});});s.enqueue(input);const tasks=new Tasks(s),task=tasks.create(s.get('first')!,{cwd:'/tmp',policyHash:'policy'});s.addOutput('first','progress','<script>alert(1)</script> @all');const out=s.nextOutput()!,cards=new Cards(s);cards.prepare(out);s.sending(out.id);s.sent(out.id,'platform');const tokens=s.db.prepare('SELECT action,token FROM card_actions').all();const event=(action:string)=>({operator:{open_id:'alice'},context:{open_chat_id:'chat',open_message_id:'platform'},action:{value:{namo:String(tokens.find(x=>x.action===action)!.token)}}});return {s,tasks,task,cards,out,event};}
-test('cards render untrusted text as plain text, freeze payload and validate callback identity',t=>{const f=setup(t),p=JSON.parse(String(f.s.db.prepare('SELECT payload FROM outbox').get()?.payload));assert.equal(p.body.elements[0].text.tag,'plain_text');assert.match(p.body.elements[0].text.content,/<script>/);const e=f.event('cancel');assert.equal(f.cards.accept({...e,operator:{open_id:'bob'}}).toast.type,'error');assert.equal(f.cards.accept({...e,context:{...e.context,open_message_id:'wrong'}}).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'queued');assert.equal(f.cards.accept(e).toast.type,'info');assert.equal(f.tasks.get(f.task.id)?.state,'cancelled');assert.match(f.cards.accept(e).toast.content,/已经处理/);assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result'").get()?.n,1);});
+test('progress cards omit receipt markup, freeze payload and validate callback identity',t=>{const f=setup(t),p=String(f.s.db.prepare('SELECT payload FROM outbox').get()?.payload);assert.match(p,/排队中/);assert.doesNotMatch(p,/<script>|@all/);const e=f.event('cancel');assert.equal(f.cards.accept({...e,operator:{open_id:'bob'}}).toast.type,'error');assert.equal(f.cards.accept({...e,context:{...e.context,open_message_id:'wrong'}}).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'queued');assert.equal(f.cards.accept(e).toast.type,'info');assert.equal(f.tasks.get(f.task.id)?.state,'cancelled');assert.match(f.cards.accept(e).toast.content,/已经处理/);assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result'").get()?.n,1);});
 test('expired, revised and terminal task cards cannot cancel',t=>{const f=setup(t),e=f.event('cancel');f.s.db.prepare('UPDATE card_actions SET expiresAt=0').run();assert.equal(f.cards.accept(e).toast.type,'error');f.s.db.prepare('UPDATE card_actions SET expiresAt=?').run(Date.now()+10000);f.s.db.prepare('UPDATE tasks SET inputVersion=2').run();assert.equal(f.cards.accept(e).toast.type,'error');f.s.db.prepare("UPDATE tasks SET inputVersion=1,state='succeeded'").run();assert.equal(f.cards.accept(e).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'succeeded');});
 for(const kind of ['validation','unknown','rejected'] as const)test(`card ${kind} failure only falls back when explicitly safe`,async t=>{
  const dir=mkdtempSync(join(tmpdir(),'namo-card-send-')),s=new Store(join(dir,'bot.sqlite'));let calls=0,cards=0,texts=0;const e=new Engine(s,{async run(r){calls++;r.onEvidence?.({id:'check',kind:'command',label:'pnpm test',status:'completed',exitCode:0});return {text:'answer',threadId:'t',turnId:'u'};}},{async send(_c,_text,id){texts++;return id;},async sendCard(){cards++;throw new SendError(kind==='unknown',kind==='validation'?'feishu_230099':kind==='unknown'?'timeout':'feishu_999');}},{dataDir:dir,concurrency:1,feishu:{cards:true}});
@@ -40,7 +40,7 @@ test('task and result card titles show short, sanitized task and result excerpts
   assert.match(taskSummary,/整理项目文档/);assert.doesNotMatch(taskSummary,/SECRET_VALUE|example\.com|token=abc/);assert.ok(Array.from(taskSummary).length<=29);
   f.store.addOutput('message','progress','已收到');const output=f.store.nextOutput()!;
   const card=new Cards(f.store,undefined,undefined,undefined,redact).prepare(output) as any;
-  assert.match(card.header.title.content,/⏳ 正在处理 · 整理项目文档/);
+  assert.match(card.body.elements[0].columns[0].elements[0].content,/整理项目文档/);
   f.store.db.prepare("UPDATE tasks SET state='succeeded' WHERE id=?").run(f.task.id);
   const task=f.tasks.get(f.task.id)!;const content='**已完成**\n**更新文档和测试**\n\n> [!NOTE] 额外信息';
   f.store.addOutput('message','result',content);const result=f.store.db.prepare("SELECT * FROM outbox WHERE kind='result'").get() as any;
@@ -52,12 +52,31 @@ test('task and result card titles show short, sanitized task and result excerpts
   assert.doesNotMatch(taskTitleSummary(f.store,task,'progress','')!,/\[链…/);
 });
 
-test('progress card updates preserve the task-specific title',async t=>{
+test('progress card updates preserve the title and avatar and show observed plan steps',async t=>{
   const f=fixture(t);f.store.db.prepare('UPDATE inbox SET text=? WHERE key=?').run('整理并检查文档','message');
   recordActivity(f.store,f.run,'working');f.store.addOutput('message','progress','已收到');
-  const out=f.store.nextOutput()!;new Cards(f.store).prepare(out);f.store.sending(out.id);f.store.sent(out.id,'card');
+  const out=f.store.nextOutput()!;const initial=new Cards(f.store,undefined,undefined,undefined,undefined,'img_namo').prepare(out) as any;
+  assert.equal(initial.config.summary.content,'进行中 · 整理并检查文档');
+  f.store.sending(out.id);f.store.sent(out.id,'card');
+  const done = {label:'检查文档 SECRET_VALUE <at id="all">',status:'completed'} as const;
+  const active = {label:'验证引用',status:'inProgress'} as const;
+  const redact = makeRedactor(['SECRET_VALUE']);
+  recordProgress(f.store,f.run,{id:'plan',kind:'plan',status:'running',text:'计划',plan:{total:2,completed:1,running:1},steps:[done,active]},redact);
+  const completedAt = readProgress(f.store,f.run)!.steps![0].completedAt;
+  recordProgress(f.store,f.run,{id:'plan',kind:'plan',status:'completed',text:'计划',plan:{total:2,completed:2,running:0},steps:[done,{...active,status:'completed'}]},redact);
+  assert.equal(readProgress(f.store,f.run)!.steps![0].completedAt,completedAt);
+  assert.ok(readProgress(f.store,f.run)!.steps!.every(step=>step.completedAt));
+  recordProgress(f.store,f.run,{id:'plan',kind:'plan',status:'running',text:'计划',plan:{total:2,completed:1,running:1},steps:[done,active]},redact);
   const patches:any[]=[];const feedback=new Feedback(f.store,{async send(){return 'unused';},async updateCard(_id,card){patches.push(card);}});
-  await feedback.tick({cadenceMs:0});assert.equal(patches.length,1);assert.equal(patches[0].header.title.content,'⏳ 正在处理 · 整理并检查文档');
+  await feedback.tick({cadenceMs:0});
+  assert.equal(patches.length,1);
+  assert.equal(patches[0].config.summary.content,'进行中 · 整理并检查文档');
+  const heading=patches[0].body.elements[0];
+  assert.equal(heading.columns[0].elements[0].img_key,'img_namo');
+  assert.equal(heading.columns[1].elements[0].content,'**整理并检查文档**');
+  const rendered = JSON.stringify(patches[0]);
+  assert.match(rendered,/做完 1 \/ 2/);assert.match(rendered,/\*\*验证引用\*\*/);assert.match(rendered,/第 \d+ 分钟/);
+  assert.doesNotMatch(rendered,/SECRET_VALUE|<at/);
 });
 
 test('task card titles use distinct status emoji',t=>{
@@ -209,4 +228,51 @@ test('structured result escapes untrusted alert content and respects code fences
   const box=elements.find(e=>e.tag==='column_set');
   assert.ok(box);assert.equal(box.columns[0].elements[0].margin,'10px 12px 10px 12px');assert.match(JSON.stringify(box),/注意/);assert.doesNotMatch(JSON.stringify(box),/<at/);
   assert.match(JSON.stringify(elements),/literal/);
+});
+
+test('result cards fit short answers, prose and wide Markdown content', t => {
+  const f = fixture(t);
+  const width = (text: string) => (renderTaskCard(f.task, text, 'result', 0) as { config: { width_mode: string } }).config.width_mode;
+  assert.equal(width('核对完毕，结果一致。'), 'compact');
+  assert.equal(width('这是一段需要正常阅读宽度的普通正文。'.repeat(16)), 'default');
+  assert.equal(width('项目 | 状态 | 说明\n--- | :---: | ---\n页面 | 通过 | 已核对'), 'fill');
+  assert.equal(width('```text\n项目 | 状态\n--- | ---\n```'), 'default');
+  assert.equal(width('```ts\n' + 'x'.repeat(100) + '\n```'), 'fill');
+});
+
+test('result tables use native adaptive columns, preserve cell markup and respect code fences', () => {
+  const source = [
+    '结论：两项需要跟进。',
+    '',
+    '| 项目 | 结果 | 说明 |',
+    '| :--- | ---: | --- |',
+    '| 甲 | **57** | 核对 `a\\|b` 与 [报告](https://example.com) |',
+    '| 乙 | 74 | <at id=all>所有人</at> |',
+    '',
+    '## 建议',
+    '1. 先核对甲。',
+    '',
+    '```text',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '```',
+  ].join('\n');
+  const blocks = structuredResult(source) as any[];
+  assert.deepEqual(blocks.map(block => block.tag), ['markdown', 'table', 'markdown']);
+  const table = blocks[1];
+  assert.deepEqual(table.header_style, { text_align: 'left', background_style: 'grey', bold: true });
+  assert.deepEqual(table.columns.map((column: any) => [column.display_name, column.horizontal_align]),
+    [['项目', 'left'], ['结果', 'right'], ['说明', 'left']]);
+  const widths = table.columns.map((column: any) => {
+    assert.match(column.width, /^\d+%$/);
+    return Number.parseInt(column.width, 10);
+  }) as number[];
+  assert.equal(widths.reduce((total, width) => total + width, 0), 100);
+  assert.ok(widths[2] > widths[0] && widths[2] > widths[1]);
+  assert.equal(table.row_height, 'auto');
+  assert.equal(table.page_size, 2);
+  assert.deepEqual(table.rows[0], { c1: '甲', c2: '**57**', c3: '核对 `a|b` 与 [报告](https://example.com)' });
+  assert.doesNotMatch(JSON.stringify(table), /<at/);
+  assert.match(blocks[2].content, /\*\*建议\*\*[\s\S]*\| A \| B \|/);
 });
