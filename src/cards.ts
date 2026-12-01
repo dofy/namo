@@ -7,7 +7,7 @@ import { digest } from './paths.js';
 import { readEvidence } from './evidence.js';
 import { hasExecution, taskStateLabel, taskStatus } from './presentation.js';
 import { progressState, taskElapsed } from './task-progress.js';
-import { cardMarkdown, resultMarkdown, resultCardWidth, hasMarkdown, openFence } from './richtext.js';
+import { cardMarkdown, resultMarkdown, resultCardWidth, resultTable, tableColumnWidths, safeMarkdown, hasMarkdown, openFence } from './richtext.js';
 import { Waits, WaitInputError, linkedExternalWait, type TaskWait } from './waits.js';
 import { makeRedactor } from './safety.js';
 import { savedTitle } from './title-summary.js';
@@ -141,8 +141,13 @@ export function renderTaskListCard(content:string): object | undefined {
 /** Render a bounded subset of Markdown as host-owned layout components. */
 export function structuredResult(content: string): object[] {
   const elements: object[]=[]; let prose: string[]=[]; let fence: string | undefined;
-  const flush=()=>{if(prose.length){elements.push({tag:'markdown',content:resultMarkdown(prose.join('\n'))});prose=[];}};
+  const flush = () => {
+    const block = prose.join('\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
+    if (block) elements.push({ tag: 'markdown', content: resultMarkdown(block) });
+    prose = [];
+  };
   const lines=content.split('\n');
+  let tables = 0;
   for(let i=0;i<lines.length;i++) {
     const line=lines[i];
     const mark=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -155,6 +160,24 @@ export function structuredResult(content: string): object[] {
       const labels:Record<string,string>={NOTE:'说明',TIP:'提示',IMPORTANT:'重点',WARNING:'注意',CAUTION:'注意'};
       const label=labels[alert[1].toUpperCase()];
       elements.push({tag:'column_set',columns:[{tag:'column',width:'weighted',weight:1,background_style:'grey-100',elements:[{tag:'markdown',margin:'10px 12px 10px 12px',content:resultMarkdown(`**${label}**\n${body.join('\n')}`)}]}]});
+      continue;
+    }
+    const table = !fence && tables < 5 ? resultTable(lines, i) : undefined;
+    if (table) {
+      flush();
+      const widths = tableColumnWidths(table.headings, table.rows);
+      const columns = table.headings.map((heading, index) => ({
+        name: `c${index + 1}`, display_name: heading, data_type: 'markdown', width: widths[index],
+        horizontal_align: table.alignments[index], vertical_align: 'center',
+      }));
+      elements.push({
+        tag: 'table', columns,
+        header_style: { text_align: 'left', background_style: 'grey', bold: true },
+        row_height: 'auto', row_max_height: '320px', page_size: Math.min(table.rows.length, 10),
+        rows: table.rows.map(cells => Object.fromEntries(columns.map(({ name }, index) => [name, safeMarkdown(cells[index] ?? '')]))),
+      });
+      tables++;
+      i = table.end - 1;
       continue;
     }
     prose.push(line);
@@ -197,7 +220,7 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
   if (kind==='result') return {
     schema:'2.0',config:{update_multi:true,width_mode:resultCardWidth(content)},
     header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':'orange'},
-    body:{elements:[...structuredResult(content),
+    body:{vertical_spacing:'8px',elements:[...structuredResult(content),
       ...(!part&&context?[resultProvenance(context)]:[]),
       ...actions.map(a=>({tag:'button',text:plain(a.label??(a.action==='cancel'?'停止任务':'查看详情')),type:'default',
         behaviors:[{type:'callback',value:{namo:a.token}}],
@@ -216,7 +239,8 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
 
 function hasResultCard(store: Store, task: Task, content: string): boolean {
   return task.state !== 'succeeded' || readEvidence(store,task.id).some(hasExecution)
-    || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content);
+    || /(?:^|\n)\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(content)
+    || resultCardWidth(content) === 'fill';
 }
 
 export function resultCardRequestBytes(output: Pick<Outbox, 'chatId' | 'uuid' | 'route'>, payload: string): number {

@@ -291,16 +291,26 @@ function replyFormatFixture(t:any){
   return {dir,store,tasks,task,run};
 }
 
-test('normal Markdown replies use rich posts both on first send and after persisted preparation',async t=>{
+test('Markdown replies use rich posts or native tables on first send and after persisted preparation',async t=>{
   for(const prepared of [false,true])for(const answer of ['> quotation','_italic_','~~removed~~','| A | B |\n| --- | --- |\n| 1 | 2 |']){
     await t.test(`${prepared?'prepared':'fresh'} ${answer.slice(0,12)}`,async t=>{
-      const f=replyFormatFixture(t),posts:object[]=[],texts:string[]=[];f.tasks.finish(f.task,f.run,answer);
+      const f=replyFormatFixture(t),posts:object[]=[],texts:string[]=[],cards:object[]=[];f.tasks.finish(f.task,f.run,answer);
       if(prepared)new Cards(f.store).prepare(f.store.nextOutput()!);
       const engine=new Engine(f.store,{async run(){throw Error('must not rerun');}}, {
         async send(_c,text,id){texts.push(text);return id;},async sendPost(_c,post,id){posts.push(post);return id;},
-        async sendCard(){throw Error('simple reply needs no card');},
+        async sendCard(_c,card,id){cards.push(card);return id;},
       },{dataDir:f.dir,concurrency:1,feishu:{cards:true}});
-      try {engine.start();await waitFor(()=>f.store.get('m')?.state==='replied');assert.equal(posts.length,1);assert.deepEqual(texts,[]);
+      try {
+        engine.start();await waitFor(()=>f.store.get('m')?.state==='replied');
+        if (answer.startsWith('|')) {
+          assert.equal(cards.length, 1);
+          assert.match(JSON.stringify(cards[0]), /"tag":"table"/);
+          assert.equal(posts.length, 0);
+        } else {
+          assert.equal(posts.length, 1);
+          assert.equal(cards.length, 0);
+        }
+        assert.deepEqual(texts,[]);
         assert.equal(f.store.db.prepare("SELECT content FROM output_sources WHERE kind='result'").get()?.content,answer);
       }finally{await engine.stop();}
     });

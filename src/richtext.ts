@@ -44,13 +44,71 @@ function proseLines(text:string, transform:(line:string,index:number,lines:strin
   }).join('\n');
 }
 
+function tableCells(line: string): string[] {
+  const cells = [''];
+  const trimmed = line.trim();
+  const tokens = trimmed.match(/\\[\\|]|[^\\|]+|[\\|]/g) ?? [];
+  for (const token of tokens) {
+    if (token === '|') cells.push('');
+    else cells[cells.length - 1] += token === '\\|' ? '|' : token;
+  }
+  if (tokens[0] === '|') cells.shift();
+  if (tokens.at(-1) === '|') cells.pop();
+  return cells.map(cell => cell.trim());
+}
+
+function tableHeader(line: string, separator: string | undefined) {
+  if (!separator?.includes('|') || !line.includes('|') || /^ {4}|^\t|^ {0,3}>/.test(line)) return;
+  const headings = tableCells(line);
+  const markers = tableCells(separator);
+  if (headings.length < 2 || headings.length > 50 || headings.length !== markers.length
+    || !markers.every(marker => /^:?-{3,}:?$/.test(marker))) return;
+  return { headings, alignments: markers.map(marker => marker.endsWith(':') ? marker.startsWith(':') ? 'center' : 'right' : 'left') };
+}
+
+export function resultTable(lines: string[], index: number) {
+  const header = tableHeader(lines[index], lines[index + 1]);
+  if (!header) return;
+  const rows: string[][] = [];
+  let end = index + 2;
+  for (; end < lines.length; end++) {
+    const line = lines[end];
+    if (!line.includes('|') || /^ {0,3}(?:`{3,}|~{3,}|>|#{1,6}\s)/.test(line) || tableHeader(line, lines[end + 1])) break;
+    const cells = tableCells(line);
+    if (cells.length > header.headings.length) return;
+    rows.push(cells);
+  }
+  if (rows.length) return { ...header, rows, end };
+}
+
+export function tableColumnWidths(headings: string[], rows: string[][]): string[] {
+  const displayWidth = (cell: string) => inline(cell).reduce((width, node) => {
+    for (const char of node.text) width += char.codePointAt(0)! > 0x7f ? 2 : 1;
+    return width;
+  }, 0);
+  const weights = headings.map((heading, index) => {
+    let widest = displayWidth(heading);
+    for (const row of rows) widest = Math.max(widest, displayWidth(row[index] ?? ''));
+    // Cap outliers and dampen the difference so short headers still have breathing room.
+    return Math.sqrt(Math.max(8, Math.min(widest, 120)));
+  });
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const available = 100 - weights.length;
+  let cumulative = 0, assigned = 0;
+  return weights.map(weight => {
+    cumulative += weight;
+    const end = Math.round(cumulative / total * available);
+    const width = 1 + end - assigned;
+    assigned = end;
+    return `${width}%`;
+  });
+}
+
 export function resultCardWidth(text: string): 'compact' | 'default' | 'fill' {
   let wide = false, hasCode = false, proseCount = 0;
   proseLines(text, (line, index, lines) => {
     if (line.trim()) proseCount++;
-    const separator = lines[index + 1]?.trim().replace(/^\||\|$/g, '');
-    wide ||= line.trim().replace(/^\||\|$/g, '').includes('|')
-      && /^\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+$/.test(separator ?? '');
+    wide ||= !!tableHeader(line, lines[index + 1]);
     return line;
   }, line => {
     hasCode = true;

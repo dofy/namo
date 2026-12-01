@@ -236,3 +236,40 @@ test('result cards fit short answers, prose and wide Markdown content', t => {
   assert.equal(width('```text\n项目 | 状态\n--- | ---\n```'), 'default');
   assert.equal(width('```ts\n' + 'x'.repeat(100) + '\n```'), 'fill');
 });
+
+test('result tables use native adaptive columns, preserve cell markup and respect code fences', () => {
+  const source = [
+    '结论：两项需要跟进。',
+    '',
+    '| 项目 | 结果 | 说明 |',
+    '| :--- | ---: | --- |',
+    '| 甲 | **57** | 核对 `a\\|b` 与 [报告](https://example.com) |',
+    '| 乙 | 74 | <at id=all>所有人</at> |',
+    '',
+    '## 建议',
+    '1. 先核对甲。',
+    '',
+    '```text',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '```',
+  ].join('\n');
+  const blocks = structuredResult(source) as any[];
+  assert.deepEqual(blocks.map(block => block.tag), ['markdown', 'table', 'markdown']);
+  const table = blocks[1];
+  assert.deepEqual(table.header_style, { text_align: 'left', background_style: 'grey', bold: true });
+  assert.deepEqual(table.columns.map((column: any) => [column.display_name, column.horizontal_align]),
+    [['项目', 'left'], ['结果', 'right'], ['说明', 'left']]);
+  const widths = table.columns.map((column: any) => {
+    assert.match(column.width, /^\d+%$/);
+    return Number.parseInt(column.width, 10);
+  }) as number[];
+  assert.equal(widths.reduce((total, width) => total + width, 0), 100);
+  assert.ok(widths[2] > widths[0] && widths[2] > widths[1]);
+  assert.equal(table.row_height, 'auto');
+  assert.equal(table.page_size, 2);
+  assert.deepEqual(table.rows[0], { c1: '甲', c2: '**57**', c3: '核对 `a|b` 与 [报告](https://example.com)' });
+  assert.doesNotMatch(JSON.stringify(table), /<at/);
+  assert.match(blocks[2].content, /\*\*建议\*\*[\s\S]*\| A \| B \|/);
+});

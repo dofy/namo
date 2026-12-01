@@ -17,7 +17,7 @@ import type { Config } from './config.js';
 import { verifyImageInput } from './image-inputs.js';
 import { pathsOverlap } from './path-policy.js';
 import { MEMORY_EXTRACTION_INSTRUCTIONS, MEMORY_OUTPUT_SCHEMA } from './memory-extractor.js';
-import { RuntimeError, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
+import { RuntimeError, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
 import { codexEnvironment } from './safety.js';
 
 const TODO_TOOL = 'TodoWrite';
@@ -251,10 +251,11 @@ export class ClaudeRuntime implements Runtime {
       '--tools', builtIns.join(','), '--settings', JSON.stringify(settings),
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       r.threadId ? '--resume' : '--session-id', threadId];
+    const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
     if (review) args.push('--disable-slash-commands', '--allowed-tools', [CLAUDE_REVIEW_TOOL, ...(reportTodos ? [TODO_TOOL] : [])].join(','),
-      '--mcp-config', review.configFile, '--append-system-prompt', [review.instructions, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])].join('\n'));
+      '--mcp-config', review.configFile, '--append-system-prompt', [review.instructions, ...responseInstructions].join('\n'));
     else args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
-    if (commandTools && !review) args.push('--append-system-prompt', [REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])].join('\n'));
+    if (commandTools && !review) args.push('--append-system-prompt', responseInstructions.join('\n'));
     if (checkpoint) args.push('--resume-session-at', checkpoint);
     if (model) args.push('--model', model);
     if (directories.length && !review) args.push('--add-dir', ...directories);
