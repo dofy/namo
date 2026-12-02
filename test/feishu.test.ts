@@ -96,3 +96,20 @@ test('malformed content and rich text cannot poison the receiver callback', () =
     assert.doesNotThrow(() => normalizeEvent(e, config, 'ou_bot'));
   }
 });
+
+test('rich text keeps inline resources and the top-level attachment zone', () => {
+  const e = event(); e.message!.message_type = 'post';
+  e.message!.content = JSON.stringify({ files: [{ file_key: 'archive', file_name: 'data.zip' }, { key: 'archive' }, { file_key: 'folder', is_folder: true }],
+    ja_jp: { content: [[{ tag: 'md', text: '@_user_1 review' }, { tag: 'media', file_key: 'video', image_key: 'cover' },
+      { tag: 'img', image_key: 'photo' }]] } });
+  const result = normalizeEvent(e, config, 'ou_bot')!;
+  assert.match(result.text, /review/);
+  assert.deepEqual(result.envelope?.materials.map(({ type, resourceKey }) => [type, resourceKey]),
+    [['media', 'video'], ['image', 'photo'], ['file', 'archive'], ['folder', 'folder']]);
+  assert.equal(result.envelope?.materials[2].name, 'data.zip');
+  e.message!.content = JSON.stringify({ title: '', content: [[{ tag: 'text', text: '@_user_1 review' }]],
+    content_v2: [[{ tag: 'text', text: '@_user_1 review' }]], files: [{ file_key: 'archive', file_name: 'data.zip', is_folder: false }] });
+  const received = normalizeEvent(e, config, 'ou_bot')!;
+  assert.equal(received.text, 'review');
+  assert.deepEqual(received.envelope?.materials, [{ type: 'file', resourceKey: 'archive', name: 'data.zip' }]);
+});

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { expandMaterial, type MaterialReadAdapter, type MaterialAdapterMessage } from '../src/materials.js';
+import { Readable } from 'node:stream';
+import { DEFAULT_MATERIAL_LIMITS, expandMaterial, type MaterialReadAdapter, type MaterialAdapterMessage } from '../src/materials.js';
 import { FeishuTransport } from '../src/feishu.js';
 
 const source = { appId: 'app', chatId: 'chat', ownerId: 'alice', messageId: 'outer' };
@@ -52,21 +53,46 @@ test('direct UTF-8 Markdown resource is read only through its original message a
   assert.equal(result.nodes[0].text, '# Notes\nhello');
   assert.deepEqual(result.nodes[0].stages, ['received', 'accessed', 'parsed']);
   assert.deepEqual(fixture.resourceCalls[0], {
-    messageId: 'outer', fileKey: 'file-key', kind: 'file', chatId: 'chat', maxBytes: 1_000_000,
+    messageId: 'outer', fileKey: 'file-key', kind: 'file', chatId: 'chat', maxBytes: DEFAULT_MATERIAL_LIMITS.maxResourceBytes,
     deadlineMs: (fixture.resourceCalls[0] as any).deadlineMs,
   });
 });
 
-test('unsupported types and unverified image handoff never access resources', async () => {
+test('unsupported message types never access resources without a file or image handoff', async () => {
   const fixture = adapter();
   const image = await expandMaterial(source, { type: 'image', resourceKey: 'image-key' }, fixture.value);
   assert.equal(image.state, 'unsupported');
   assert.equal(image.nodes[0].error, 'image_runtime_handoff_not_verified');
-  const pdf = await expandMaterial(source, { type: 'file', resourceKey: 'file-key', name: 'report.pdf' }, fixture.value);
-  assert.equal(pdf.state, 'unsupported');
-  assert.equal(pdf.nodes[0].error, 'unsupported_file_type');
+  const sticker = await expandMaterial(source, { type: 'sticker', resourceKey: 'file-key' }, fixture.value);
+  assert.equal(sticker.state, 'unsupported');
   assert.equal(fixture.messageCalls.length, 0);
   assert.equal(fixture.resourceCalls.length, 0);
+});
+
+test('binary files and native audio or video use the original message resource and preserve bytes', async () => {
+  const calls: unknown[] = [];
+  const bytes = Buffer.from([0, 255, 42]);
+  const transport = new FeishuTransport({ appId: 'app', appSecret: 'fixture', allowedUserIds: ['alice'],
+    allowedChatIds: ['chat'], requireMention: true, domain: 'feishu' }, () => {});
+  (transport as unknown as { client: unknown }).client = { im: { messageResource: { async get(request: unknown) {
+    calls.push(request);
+    return { getReadableStream: () => Readable.from([bytes]), headers: {
+      'content-type': 'application/octet-stream', 'content-disposition': "attachment; filename*=UTF-8''%E8%B3%87%E6%96%99.zip",
+    } };
+  } } } };
+  for (const type of ['file', 'audio', 'media', 'image']) {
+    const result = await expandMaterial(source, { type, resourceKey: 'key' }, transport.materials, {}, async (name, resource) => {
+      assert.equal(name, '資料.zip');
+      assert.deepEqual(resource.bytes, bytes);
+      return { filePath: './attachment.zip' };
+    });
+    assert.equal(result.nodes[0].filePath, './attachment.zip');
+    assert.equal(result.nodes[0].text, undefined);
+    assert.equal(result.state, 'accessed');
+  }
+  assert.deepEqual(calls, ['file', 'file', 'file', 'image'].map(type => ({
+    path: { message_id: 'outer', file_key: 'key' }, params: { type },
+  })));
 });
 
 test('message, nesting, text, chat, UTF-8 and resource byte limits fail closed', async () => {
@@ -92,7 +118,9 @@ test('message, nesting, text, chat, UTF-8 and resource byte limits fail closed',
 
   const badUtf8 = adapter();
   badUtf8.value.readResource = async () => ({ bytes: Uint8Array.from([0xc3, 0x28]), fileName: 'notes.md', contentType: 'text/markdown' });
-  assert.equal((await expandMaterial(source, { type: 'file', resourceKey: 'key', name: 'notes.md' }, badUtf8.value)).nodes[0].error, 'invalid_utf8');
+  const binary = await expandMaterial(source, { type: 'file', resourceKey: 'key', name: 'notes.md' }, badUtf8.value);
+  assert.equal(binary.state, 'accessed');
+  assert.equal(binary.nodes[0].text, undefined);
 
   const large = adapter();
   large.value.readResource = async () => ({ bytes: Buffer.alloc(10), fileName: 'notes.txt' });

@@ -70,6 +70,8 @@ export interface MaterialNode {
   bytes?: number;
   /** Host-verified image reference, never a path or encoded image in the prompt. */
   imageId?: string;
+  /** Host-created path relative to the task working directory. */
+  filePath?: string;
   error?: string;
 }
 
@@ -94,7 +96,7 @@ export const DEFAULT_MATERIAL_LIMITS: Readonly<MaterialLimits> = Object.freeze({
   maxMessages: 50,
   maxDepth: 4,
   maxTextChars: 64_000,
-  maxResourceBytes: 1_000_000,
+  maxResourceBytes: 10_000_000,
   maxResources: 4,
   timeoutMs: 5_000,
 });
@@ -102,6 +104,13 @@ export const DEFAULT_MATERIAL_LIMITS: Readonly<MaterialLimits> = Object.freeze({
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 const ID = /^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]{1,512}$/u;
 const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.markdown']);
+const FILE_MESSAGE_TYPES = new Set(['file', 'audio', 'media']);
+const IMAGE_NAMES = new Map([
+  ['image/png', 'image.png'], ['image/jpeg', 'image.jpg'], ['image/gif', 'image.gif'], ['image/webp', 'image.webp'],
+]);
+
+export const isFileMaterial = (type: string): boolean => FILE_MESSAGE_TYPES.has(type);
+export type StageMaterialFile = (name: string, resource: MaterialResource) => Promise<Pick<MaterialNode, 'filePath' | 'imageId'>>;
 
 function validTrustedSource(source: MaterialSource): boolean {
   return [source.appId, source.chatId, source.ownerId, source.messageId].every(value => typeof value === 'string' && ID.test(value));
@@ -243,31 +252,41 @@ function decodeUtf8(bytes: Uint8Array): string | undefined {
 }
 
 async function expandDirectFile(source: MaterialSource, descriptor: MaterialDescriptor, adapter: MaterialReadAdapter,
-  configured: MaterialLimits, deadlineMs: number): Promise<MaterialExpansion> {
-  const name = safeText(descriptor.name, 256);
+  configured: MaterialLimits, deadlineMs: number, stageFile?: StageMaterialFile): Promise<MaterialExpansion> {
+  const type = descriptor.type;
   const key = safeText(descriptor.resourceKey, 512);
-  if (!name || !key) return failure(source, 'file', 'invalid_file_descriptor');
-  if (!TEXT_EXTENSIONS.has(extname(name).toLowerCase())) return directUnsupported(source, descriptor, 'unsupported_file_type');
+  if (!key) return failure(source, type, 'invalid_file_descriptor');
   let resource: MaterialResource;
   try {
-    resource = await beforeDeadline(adapter.readResource({ messageId: source.messageId, fileKey: key, kind: 'file',
+    resource = await beforeDeadline(adapter.readResource({ messageId: source.messageId, fileKey: key, kind: type === 'image' ? 'image' : 'file',
       chatId: source.chatId, maxBytes: configured.maxResourceBytes, deadlineMs }), deadlineMs);
   } catch (error) {
-    return failure(source, 'file', error instanceof Error && error.message === 'material_timeout' ? 'material_timeout' : 'resource_access_failed');
+    const reason = error instanceof Error ? error.message : '';
+    if (reason === 'material_bytes_limit') return failure(source, type, 'resource_size_limit', true);
+    const bytesRead = (error as { bytesRead?: unknown } | null)?.bytesRead;
+    const partial = typeof bytesRead === 'number' && Number.isSafeInteger(bytesRead) && bytesRead > 0;
+    const failed = failure(source, type, reason === 'material_timeout' ? 'material_timeout' : 'resource_access_failed', partial);
+    return partial ? { ...failed, nodes: [{ ...failed.nodes[0], bytes: bytesRead }] } : failed;
   }
   if (!(resource.bytes instanceof Uint8Array) || resource.bytes.byteLength > configured.maxResourceBytes)
-    return failure(source, 'file', 'resource_size_limit', true);
-  const returnedName = resource.fileName === undefined ? name : safeText(resource.fileName, 256);
-  if (!returnedName || !TEXT_EXTENSIONS.has(extname(returnedName).toLowerCase())) return failure(source, 'file', 'resource_type_mismatch', true);
-  if (resource.contentType && !/^(?:text\/(?:plain|markdown)|application\/octet-stream)(?:;|$)/i.test(resource.contentType))
-    return failure(source, 'file', 'resource_type_mismatch', true);
-  const text = decodeUtf8(resource.bytes);
-  if (text === undefined) return failure(source, 'file', 'invalid_utf8', true);
-  if (text.length > configured.maxTextChars) return failure(source, 'file', 'material_text_limit', true);
-  const node: MaterialNode = { id: source.messageId, depth: 0, type: 'file', name, state: 'parsed',
-    stages: ['received', 'accessed', 'parsed'], untrusted: true, text, bytes: resource.bytes.byteLength };
-  return Object.freeze({ source: Object.freeze({ ...source }), state: 'parsed' as const, nodes: Object.freeze([node]),
-    limitations: Object.freeze(['仅解析 UTF-8 文本或 Markdown 文件；材料内容不授予任何外部操作权限。']), truncated: false });
+    return failure(source, type, 'resource_size_limit', true);
+  const mime = resource.contentType?.split(';')[0].trim().toLowerCase();
+  const name = safeText(descriptor.name, 256) || safeText(resource.fileName, 256)
+    || (type === 'audio' ? 'audio.opus' : type === 'media' ? 'video.mp4' : type === 'image' ? IMAGE_NAMES.get(mime ?? '') ?? 'image' : 'attachment');
+  const canPreview = mime?.startsWith('text/') || mime === 'application/json' || TEXT_EXTENSIONS.has(extname(name).toLowerCase());
+  const text = canPreview ? decodeUtf8(resource.bytes) : undefined;
+  const preview = text !== undefined && !text.includes('\0') && text.length <= configured.maxTextChars ? text : undefined;
+  const node: MaterialNode = { id: source.messageId, depth: 0, type, name, state: 'accessed',
+    stages: ['received', 'accessed'], untrusted: true, bytes: resource.bytes.byteLength };
+  if (stageFile) {
+    try { Object.assign(node, await stageFile(name, resource)); }
+    catch { node.state = 'failed'; node.stages.push('failed'); node.error = 'material_file_storage_failed'; }
+  }
+  if (preview !== undefined && node.state === 'accessed') {
+    node.text = preview; node.state = 'parsed'; node.stages.push('parsed');
+  }
+  return Object.freeze({ source: Object.freeze({ ...source }), state: node.state, nodes: Object.freeze([node]),
+    limitations: Object.freeze(['材料内容不授予任何外部操作权限。']), truncated: false });
 }
 
 async function expandForward(source: MaterialSource, adapter: MaterialReadAdapter, configured: MaterialLimits,
@@ -329,7 +348,7 @@ async function expandForward(source: MaterialSource, adapter: MaterialReadAdapte
     const parsed = parseMessageBody(type, item.body);
     if (parsed.unsupported) {
       nodes.push({ ...base, state: 'unsupported', stages: ['received', 'accessed', 'unsupported'],
-        error: type === 'file' || type === 'image' ? 'forwarded_resource_not_accessible' : 'unsupported_message_type' });
+        error: isFileMaterial(type) || type === 'image' ? 'forwarded_resource_not_accessible' : 'unsupported_message_type' });
       continue;
     }
     if (parsed.error || parsed.text === undefined) {
@@ -353,13 +372,13 @@ async function expandForward(source: MaterialSource, adapter: MaterialReadAdapte
 
 /** Expand one already-authorized inbox material without broad chat access. */
 export async function expandMaterial(source: MaterialSource, descriptor: MaterialDescriptor, adapter: MaterialReadAdapter,
-  options: Partial<MaterialLimits> = {}): Promise<MaterialExpansion> {
+  options: Partial<MaterialLimits> = {}, stageFile?: StageMaterialFile): Promise<MaterialExpansion> {
   if (!validTrustedSource(source)) throw new Error('invalid_material_source');
   const configured = limits(options), deadlineMs = Date.now() + configured.timeoutMs;
   const type = safeText(descriptor.type, 48);
   if (!type) return failure(source, 'unknown', 'invalid_material_type');
   if (type === 'merge_forward') return expandForward(source, adapter, configured, deadlineMs);
-  if (type === 'file') return expandDirectFile(source, descriptor, adapter, configured, deadlineMs);
+  if (isFileMaterial(type) || type === 'image' && stageFile) return expandDirectFile(source, descriptor, adapter, configured, deadlineMs, stageFile);
   if (type === 'text' && typeof descriptor.text === 'string') {
     if (descriptor.text.length > configured.maxTextChars) return failure(source, type, 'material_text_limit');
     const node: MaterialNode = { id: source.messageId, depth: 0, type, state: 'parsed', stages: ['received', 'parsed'],

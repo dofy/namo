@@ -156,7 +156,7 @@ The prototype excludes arbitrary scripts, CDP, uploads, downloads and selecting 
 
 ## Forwarded messages, models and usage
 
-In a group that requires an @mention, a merged forward sent alone is staged as the sender’s material. It does not start a task. The same sender can then mention the bot and use `/run`. Delivery of unmentioned group messages depends on the Feishu app’s permissions. Images and files inside a merged forward may be unreadable.
+In a group that requires an @mention, standalone attachments and merged forwards are staged for the sender. The same sender can then mention the bot and use `/run`. Delivery of unmentioned group messages depends on the Feishu app’s permissions. Feishu’s resource API excludes attachments inside merged forwards. Send those files separately. When a task uses an attachment, Namo stores a private copy in the task workspace so the selected executor can read it.
 
 Under **Settings → Work and execution**, select the default agent and edit each agent’s model, command path and timeout. Each agent has one model setting. Namo writes the Codex selection to `config.toml` in that agent’s isolated directory and the Claude Code selection to `settings.json` in its isolated configuration directory. The terminal menu edits the same settings.
 

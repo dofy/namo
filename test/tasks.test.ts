@@ -1,7 +1,7 @@
 import { storeFixture, waitFor } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +10,7 @@ import { Engine, pathsOverlap } from '../src/engine.js';
 import { Tasks } from '../src/tasks.js';
 import { RuntimeError, type RunRequest, type Runtime } from '../src/runtime.js';
 import { type MaterialDescriptor, type MaterialExpansion, type MaterialNode, type MaterialReadAdapter } from '../src/materials.js';
-import { taskMaterials, type TaskMaterialLimits } from '../src/task-materials.js';
+import { stageTaskFiles, taskMaterials, type TaskMaterialLimits } from '../src/task-materials.js';
 
 const wait = (condition: () => boolean, timeoutMs = 6000) => waitFor(condition, timeoutMs);
 function msg(key: string, text = '开发任务', scope = 'chat', owner = 'alice'): Incoming {
@@ -304,16 +304,17 @@ test('empty and failed file reads still consume the shared resource budget', asy
   assert.equal(failedReads, 4);
   assert.equal(failedResult.at(-1)?.nodes[0].error, 'material_resource_count_limit');
 
-  const unsupported = fixture(t, Array.from({ length: 8 }, (_, index) => ({
-    type: 'file', resourceKey: `unsupported-${index}`, name: `${index}.zip`,
+
+  const binaries = fixture(t, Array.from({ length: 8 }, (_, index) => ({
+    type: 'file', resourceKey: `binary-${index}`, name: `${index}.zip`,
   })));
-  let unsupportedReads = 0;
-  const unsupportedResult = await taskMaterials(unsupported.store, unsupported.task, 'app', {
-    async readMessage() { return []; }, async readResource() { unsupportedReads++; throw new Error('must_not_read'); },
+  let binaryReads = 0;
+  const binaryResult = await taskMaterials(binaries.store, binaries.task, 'app', {
+    async readMessage() { return []; }, async readResource() { binaryReads++; return { bytes: Buffer.from([0, 255]) }; },
   }, value => value, limits());
-  assert.equal(unsupportedReads, 0);
-  assert.equal(unsupportedResult.filter(item => item.nodes[0]?.error === 'unsupported_file_type').length, 4);
-  assert.equal(unsupportedResult.at(-1)?.nodes[0].error, 'material_resource_count_limit');
+  assert.equal(binaryReads, 4);
+  assert.equal(binaryResult.filter(item => item.nodes[0]?.state === 'accessed').length, 4);
+  assert.equal(binaryResult.at(-1)?.nodes[0].error, 'material_resource_count_limit');
 });
 
 test('aggregate byte budget is passed to the adapter and stops later reads', async t => {
@@ -400,4 +401,18 @@ test('serialized prompt allowance rejects a whole material with an explicit mark
   assert.equal(result[0].truncated, true);
   assert.doesNotMatch(JSON.stringify(result), /x{20}/);
   assert.ok(JSON.stringify(result).length <= 600);
+});
+
+test('a text preview that exceeds the prompt allowance leaves the original file available', async t => {
+  const f = fixture(t, [{ type: 'file', resourceKey: 'file', name: 'CLAUDE.md' }]);
+  const bytes = Buffer.from('x'.repeat(1_000));
+  const adapter: MaterialReadAdapter = { async readMessage() { throw new Error('not_used'); },
+    async readResource() { return { bytes }; } };
+  const [material] = await taskMaterials(f.store, f.task, 'app', adapter, value => value,
+    limits({ maxSerializedChars: 600 }), undefined, stageTaskFiles(f.task.cwd));
+  const [node] = material.nodes;
+  assert.equal(node.name, 'CLAUDE.md');
+  assert.equal(node.text, undefined);
+  assert.match(node.filePath!, /\/attachment-1\.md$/);
+  assert.deepEqual(readFileSync(join(f.task.cwd, node.filePath!)), bytes);
 });
