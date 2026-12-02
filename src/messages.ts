@@ -17,6 +17,7 @@ export interface Envelope {
   scopeKey: string;
   threadId?: string;
   parentId?: string;
+  readQuotedMessage?: true;
   rootId?: string;
   sentAt?: number;
   materials: Material[];

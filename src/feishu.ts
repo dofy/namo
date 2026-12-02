@@ -309,7 +309,7 @@ export class FeishuTransport implements Sender {
       const items=result.data?.items??[];
       if(items.some(item=>item.chat_id && item.chat_id!==request.chatId))throw new Error('material_chat_mismatch');
       return items.map(item=>({messageId:item.message_id,parentMessageId:item.upper_message_id,chatId:item.chat_id,type:item.msg_type,body:item.body?.content,
-        sentAt:item.create_time?Number(item.create_time):undefined,author:{id:item.sender?.id}}));
+        deleted:item.deleted,sentAt:item.create_time?Number(item.create_time):undefined,author:{id:item.sender?.id}}));
     },
     readResource: async request => {
       const result=await this.client.im.messageResource.get({path:{message_id:request.messageId,file_key:request.fileKey},params:{type:request.kind}});
