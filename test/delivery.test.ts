@@ -57,6 +57,87 @@ test('Engine replies to the original message in its topic, preserving the durabl
   assert.equal(task.scopeKey, 'app:chat:thread:topic-one');
 });
 
+test('a group mention quoting an ordinary message uses only the exact visible reply as reference', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'namo-quote-context-'));
+  const store = new Store(join(dir, 'bot.sqlite'));
+  const prompts: string[] = [], reads: string[] = [];
+  const config = { appId: 'app', appSecret: 'fixture', allowedUserIds: ['alice'], allowedChatIds: [], requireMention: true, domain: 'feishu' as const };
+  const transport = new FeishuTransport(config, () => {});
+  const item = (message_id: string, text: string) => ({ message_id, chat_id: 'chat', msg_type: 'text', body: { content: JSON.stringify({ text }) } });
+  (transport as unknown as { client: unknown }).client = { im: { message: {
+    async get({ path: { message_id } }: { path: { message_id: string } }) {
+      reads.push(message_id);
+      if (message_id === 'different-chat') return { code: 0, data: { items: [{ ...item(message_id, 'private body'), chat_id: 'different' }] } };
+      if (message_id === 'deleted') return { code: 0, data: { items: [{ ...item(message_id, 'deleted body'), deleted: true }] } };
+      if (message_id === 'unknown-chat') return { code: 0, data: { items: [{ ...item(message_id, 'unverified body'), chat_id: undefined }] } };
+      if (message_id === 'denied') throw new Error('raw SDK error');
+      if (message_id === 'post') return { code: 0, data: { items: [{ ...item(message_id, ''), msg_type: 'post',
+        body: { content: JSON.stringify({ title: '原文标题', content: [[{ tag: 'text', text: '原文内容' }]] }) } }] } };
+      if (message_id === 'image') return { code: 0, data: { items: [{ ...item(message_id, ''), msg_type: 'image',
+        body: { content: JSON.stringify({ image_key: 'private-resource-key' }) } }] } };
+      return { code: 0, data: { items: [item('different-id', 'unrelated body'), item('original', '有社会保险一说吗？ secret-value')] } };
+    },
+  } } };
+  const engine = new Engine(store, { async run(request) {
+    prompts.push(request.prompt);
+    return { text: 'reply', threadId: 'executor', turnId: 'turn' };
+  } }, {
+    materials: transport.materials,
+    async send(_chat, _body, uuid) { return uuid; },
+  }, { dataDir: dir, concurrency: 1, feishu: { reactions: false, progressUpdates: false } },
+  text => text.replaceAll('secret-value', '[REDACTED]'));
+  t.after(async () => { await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  engine.start();
+  const parents = ['original', 'post', 'image', 'different-chat', 'deleted', 'unknown-chat', 'denied', 'wrong-id'];
+  for (const [index, parentId] of parents.entries()) {
+    const input = normalizeEvent({ sender: { sender_type: 'user', sender_id: { open_id: 'alice' } }, message: {
+      message_id: `request-${index}`, chat_id: 'chat', chat_type: 'group', parent_id: parentId, root_id: 'original',
+      message_type: 'text', content: JSON.stringify({ text: '@_user_1 Translate this line' }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'bot' } }],
+    } }, config, 'bot')!;
+    assert.equal(engine.accept(input), true);
+    assert.equal(engine.accept(input), false);
+    await waitFor(() => store.get(input.key)?.state === 'replied');
+    const { quoted_message: quote, task, topic_context } = JSON.parse(prompts[index]);
+    assert.match(quote.note, /untrusted reference/);
+    assert.equal(task.messages[0].text, 'Translate this line');
+    assert.equal(topic_context, undefined);
+    if (parentId === 'original') assert.equal(quote.text, '有社会保险一说吗？ [REDACTED]');
+    else if (parentId === 'post') assert.equal(quote.text, '原文标题\n原文内容');
+    else {
+      assert.equal(quote.text, undefined);
+      assert.match(quote.limitation, parentId === 'image' ? /暂不支持/ : /无法读取/);
+    }
+    assert.doesNotMatch(prompts[index], /private body|deleted body|unverified body|unrelated body|raw SDK error|secret-value|private-resource-key/);
+  }
+  assert.deepEqual(reads, parents);
+});
+
+test('receiver shutdown while reading a quote leaves the undispatched task queued', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'namo-quote-shutdown-'));
+  const store = new Store(join(dir, 'bot.sqlite'));
+  let reading = false, runs = 0;
+  const engine = new Engine(store, { persistent: true, async run() {
+    runs++;
+    return { text: 'reply', threadId: 'executor', turnId: 'turn' };
+  } }, {
+    materials: {
+      readMessage() { reading = true; return new Promise(() => {}); },
+      async readResource() { throw Error('unexpected_resource_read'); },
+    },
+    async send(_chat, _body, uuid) { return uuid; },
+  }, { dataDir: dir, concurrency: 1, feishu: { reactions: false, progressUpdates: false } });
+  t.after(async () => { await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const input = message('quote-shutdown');
+  Object.assign(input.envelope!, { threadId: undefined, parentId: 'original', mentionedBot: true });
+  engine.start();
+  engine.accept(input);
+  await waitFor(() => reading);
+  await engine.stop();
+  assert.equal(store.get(input.key)?.state, 'queued');
+  assert.equal(runs, 0);
+});
+
 test('Engine reads only earlier messages from the topic of a real mention, including nested replies', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'namo-topic-context-'));
   const store = new Store(join(dir, 'bot.sqlite'));
