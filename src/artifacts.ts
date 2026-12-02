@@ -39,6 +39,7 @@ export class ArtifactError extends Error {
 }
 
 type TypeInfo = Readonly<{ kind: ArtifactKind; mime: string; platformFileType: 'stream' | 'pdf' }>;
+const GENERIC_FILE: TypeInfo = Object.freeze({ kind: 'file', mime: 'application/octet-stream', platformFileType: 'stream' });
 
 const TYPES: Readonly<Record<string, TypeInfo>> = Object.freeze({
   '.txt': Object.freeze({ kind: 'file', mime: 'text/plain; charset=utf-8', platformFileType: 'stream' }),
@@ -165,8 +166,8 @@ export function prepareArtifact(request: ArtifactRequest, authorization: Artifac
   const parts = raw.split('/');
   if (parts.length > limits.maxDepth || parts.some(part => !part || part === '.' || part === '..')) throw new ArtifactError('invalid_artifact_path');
   if (parts.some(part => DENIED_COMPONENT.test(part) || DENIED_NAME.test(part))) throw new ArtifactError('artifact_path_denied');
-  const type = TYPES[extension(parts.at(-1)!)];
-  if (!type) throw new ArtifactError('artifact_type_unsupported');
+  const ext = extension(parts.at(-1)!);
+  const type = TYPES[ext] ?? GENERIC_FILE;
 
   let physicalRoot: string;
   try {
@@ -224,7 +225,6 @@ export function prepareArtifact(request: ArtifactRequest, authorization: Artifac
     if (error instanceof ArtifactError) throw error;
     throw new ArtifactError('artifact_changed_during_read');
   }
-  if (!signatureMatches(type, extension(parts.at(-1)!), payload!)) throw new ArtifactError('artifact_type_mismatch');
   const relativePath = parts.join('/');
-  return new PreparedArtifactValue(request, relativePath, type, payload!);
+  return new PreparedArtifactValue(request, relativePath, signatureMatches(type, ext, payload!) ? type : GENERIC_FILE, payload!);
 }

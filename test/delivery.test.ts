@@ -2,9 +2,10 @@ import { waitFor } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { ArtifactDelivery, asksForPreviousImage } from '../src/artifact-delivery.js';
 import { ArtifactError, type PreparedArtifact } from '../src/artifacts.js';
 import { Engine, SendError, type DeliveryRoute, type Sender } from '../src/engine.js';
@@ -696,6 +697,60 @@ test('expanded material reaches the runtime prompt and remains explicitly untrus
   assert.equal(parsed.material_context[0].nodes[0].text, 'ROADMAP_MATERIAL_SENTINEL');
   assert.equal(parsed.material_context[0].nodes[0].untrusted, true);
   assert.doesNotMatch(prompt, /material[^\n]{0,80}(?:grants?|authori[sz]ed)/i);
+});
+
+test('a group file can be staged, read by the executor and sent back through Feishu as a generic file', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'namo-binary-material-'));
+  const store = new Store(join(dir, 'bot.sqlite'));
+  const feishu = { appId: 'app', appSecret: 'fixture', allowedUserIds: ['alice'], allowedChatIds: [], requireMention: true,
+    domain: 'feishu' as const, reactions: false, progressUpdates: false };
+  const transport = new FeishuTransport(feishu, () => {});
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]);
+  let reads = 0, uploads = 0, deliveries = 0, runs = 0;
+  (transport as unknown as { client: unknown }).client = { im: {
+    messageResource: { async get(request: unknown) {
+      reads++;
+      assert.deepEqual(request, { path: { message_id: 'original', file_key: 'resource-key' }, params: { type: 'file' } });
+      return { getReadableStream: () => Readable.from([bytes]), headers: { 'content-type': 'application/octet-stream' } };
+    } },
+    file: { async create(request: unknown) {
+      uploads++;
+      assert.deepEqual(request, { data: { file_type: 'stream', file_name: 'result.zip', file: bytes } });
+      return { file_key: 'uploaded' };
+    } },
+    message: { async reply(request: { path: { message_id: string }; data: { msg_type: string; content: string } }) {
+      if (request.data.msg_type === 'file') {
+        assert.equal(request.path.message_id, 'instruction');
+        assert.deepEqual(JSON.parse(request.data.content), { file_key: 'uploaded' });
+        deliveries++;
+      }
+      return { code: 0, data: { message_id: 'reply' } };
+    } },
+  } };
+  const engine = new Engine(store, { async run(request) {
+    runs++;
+    const node = JSON.parse(request.prompt).material_context[0].nodes[0];
+    assert.equal(node.name, '../../资料.zip');
+    assert.equal(node.untrusted, true);
+    assert.match(node.filePath, /^\.namo-attachments-[a-z0-9]+\/attachment-1\.zip$/iu);
+    const materialBytes = readFileSync(join(request.cwd, node.filePath));
+    assert.deepEqual(materialBytes, bytes);
+    writeFileSync(join(request.cwd, 'result.zip'), materialBytes);
+    return { text: 'done', threadId: 'thread', turnId: 'turn' };
+  } }, transport, { dataDir: dir, concurrency: 1, feishu });
+  t.after(async () => { await engine.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  engine.start();
+  const sender = { sender_type: 'user', sender_id: { open_id: 'alice' } };
+  const group = { chat_id: 'chat', chat_type: 'group' };
+  engine.accept(normalizeEvent({ sender, message: { ...group, message_id: 'original', message_type: 'file',
+    content: JSON.stringify({ file_key: 'resource-key', file_name: '../../资料.zip' }) } }, feishu, 'bot')!);
+  assert.equal(store.get('app:original')?.state, 'material');
+  assert.equal(reads, 0);
+  engine.accept(normalizeEvent({ sender, message: { ...group, message_id: 'instruction', message_type: 'text',
+    content: JSON.stringify({ text: '@bot /run --deliver result.zip -- copy the attachment' }),
+    mentions: [{ key: '@bot', id: { open_id: 'bot' } }] } }, feishu, 'bot')!);
+  await waitFor(() => store.db.prepare('SELECT state FROM artifact_deliveries').get()?.state === 'sent');
+  assert.deepEqual([runs, reads, uploads, deliveries], [1, 1, 1, 1]);
 });
 
 test('a group merged-forward without mention can be staged by its sender and used in a later request',async t=>{

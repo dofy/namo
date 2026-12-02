@@ -82,18 +82,28 @@ test('absolute, traversal, denied, external and symlink paths are rejected', t =
   assert.equal(code(() => prepareArtifact(deepRequest, { ...deepRequest, source: 'task_instruction' }, { maxDepth: 1 })), 'invalid_artifact_path');
 });
 
-test('unsupported, empty, oversized and signature-mismatched files fail before delivery', t => {
+test('empty and oversized files fail before delivery', t => {
   const f = fixture(t);
   const attempt = (path: string, bytes: string | Buffer, options: any = {}) => {
     writeFileSync(join(f.project, 'output', path), bytes);
     const request = { ...f.request, relativePath: `output/${path}` };
     return code(() => prepareArtifact(request, { ...request, source: 'task_instruction' }, options));
   };
-  assert.equal(attempt('run.sh', '#!/bin/sh'), 'artifact_type_unsupported');
   assert.equal(attempt('empty.txt', ''), 'artifact_empty');
   assert.equal(attempt('large.txt', '123456', { maxBytes: 5 }), 'artifact_size_limit');
-  assert.equal(attempt('fake.png', 'not png'), 'artifact_type_mismatch');
-  assert.equal(attempt('binary.md', Buffer.from([0xc3, 0x28])), 'artifact_type_mismatch');
+});
+
+test('arbitrary file names and bytes are frozen for the generic upload', t => {
+  const f = fixture(t), bytes = Buffer.from([0, 255, 42]);
+  for (const name of ['worksheet.xlsx', 'archive.zip', 'recording.mp4', 'README', 'non-utf8.md', 'mislabeled.png']) {
+    const request = { ...f.request, relativePath: `output/${name}` };
+    writeFileSync(join(f.project, request.relativePath), bytes);
+    const artifact = prepareArtifact(request, { ...request, source: 'task_instruction' });
+    assert.equal(artifact.name, name);
+    assert.equal(artifact.platformFileType, 'stream');
+    assert.equal(artifact.kind, 'file');
+    assert.deepEqual(artifact.readPayload(), bytes);
+  }
 });
 
 test('supported image and PDF signatures are classified without reading them again at send time', t => {

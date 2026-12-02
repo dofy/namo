@@ -6,7 +6,7 @@ import { SendError, type Sender, type DeliveryRoute } from './engine.js';
 import type { Material } from './messages.js';
 import type { CardEvent } from './cards.js';
 import { plainMessage } from './richtext.js';
-import type { MaterialReadAdapter } from './materials.js';
+import { isFileMaterial, type MaterialReadAdapter } from './materials.js';
 import type { PreparedArtifact } from './artifacts.js';
 import { admitted } from './access.js';
 import { feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feishu-message-body.js';
@@ -64,6 +64,16 @@ function messageRequestError(error: unknown, fallback: string): SendError {
   return new SendError(true, fallback);
 }
 
+function resourceFileName(header: unknown): string | undefined {
+  if (typeof header !== 'string') return;
+  const encoded = /(?:^|;)\s*filename\*=UTF-8'[^']*'([^;]+)/i.exec(header)?.[1];
+  if (encoded) {
+    try { return decodeURIComponent(encoded.trim()); } catch { /* Try the plain filename. */ }
+  }
+  const plain = /(?:^|;)\s*filename=(?:"([^"\r\n]*)"|([^;\r\n]+))/i.exec(header);
+  return (plain?.[1] ?? plain?.[2])?.trim();
+}
+
 export interface FeishuEvent {
   sender?: { sender_type?: string; sender_id?: { open_id?: string }; tenant_key?: string };
   message?: {
@@ -81,9 +91,10 @@ export function normalizeEvent(event: FeishuEvent, config: Config['feishu'], bot
   const chatType = m.chat_type === 'p2p' ? 'p2p' : ['group','topic_group'].includes(m.chat_type??'') ? 'group' : undefined;
   if (config.access && !chatType) return;
   const mentioned = m.mentions?.filter(x => x.id?.open_id === botId) ?? [];
-  // A standalone merged-forward cannot carry an @ mention. Keep it as
-  // sender-scoped material; it never starts a model turn on its own.
-  if (m.chat_type !== 'p2p' && config.requireMention && !mentioned.length && m.message_type!=='merge_forward') return;
+  // Standalone resource messages cannot carry an @ mention. Stage them in the
+  // sender's scope for a subsequent instruction.
+  const standaloneMaterial = m.message_type === 'merge_forward' || m.message_type === 'image' || isFileMaterial(m.message_type ?? '');
+  if (m.chat_type !== 'p2p' && config.requireMention && !mentioned.length && !standaloneMaterial) return;
   let text = '';
   const materials: Material[] = [];
   const limitations: string[] = [];
@@ -92,17 +103,33 @@ export function normalizeEvent(event: FeishuEvent, config: Config['feishu'], bot
   if (!content || typeof content !== 'object' || Array.isArray(content)) content = {};
   if (m.message_type === 'text') text = typeof content.text === 'string' ? content.text : '';
   else if (m.message_type === 'post') {
-    const post = content.content ? content : content.zh_cn ?? content.en_us ?? Object.values(content)[0];
+    const post = content.content ? content : content.zh_cn ?? content.en_us
+      ?? Object.values(content).find(value => value && typeof value === 'object' && !Array.isArray(value));
     if (post && typeof post === 'object') {
       text = [post.title, ...(Array.isArray(post.content) ? post.content : []).filter(Array.isArray).map((row: any[]) => row.map(item => {
         if (!item || typeof item !== 'object') return '';
-        if (item.tag === 'text') return item.text ?? '';
+        if (item.tag === 'text' || item.tag === 'md') return typeof item.text === 'string' ? item.text : '';
         if (item.tag === 'a') return `${item.text ?? ''} (${item.href ?? ''})`;
         if (item.tag === 'at') return `[提及 ${item.user_name ?? item.user_id ?? ''}]`;
-        materials.push({ type: item.tag==='img'?'image':String(item.tag ?? 'unknown').slice(0, 48), resourceKey: typeof item.image_key === 'string' ? item.image_key.slice(0, 512) : undefined,
+        const type = item.tag === 'img' ? 'image' : String(item.tag ?? 'unknown').slice(0, 48);
+        const resourceKey = type === 'image' ? item.image_key : isFileMaterial(type) ? item.file_key : undefined;
+        materials.push({ type, resourceKey: typeof resourceKey === 'string' ? resourceKey.slice(0, 512) : undefined,
+          name: typeof item.file_name === 'string' ? item.file_name.slice(0, 256) : undefined,
           limitation: '仅保存资源描述，尚未读取内容' });
-        return item.tag==='img'?'[图片附件]':'[此富文本元素暂不支持读取]';
+        return type === 'image' ? '[图片附件]' : isFileMaterial(type) ? '[文件附件]' : '[此富文本元素暂不支持读取]';
       }).join(''))].filter(Boolean).join('\n');
+    }
+    if (Array.isArray(content.files)) {
+      const seen = new Set(materials.filter(item => item.type === 'file').map(item => item.resourceKey));
+      for (const item of content.files) {
+        if (materials.length >= 30) break;
+        const key = item?.file_key ?? item?.key;
+        if (typeof key !== 'string' || !key || key.length > 512 || seen.has(key)) continue;
+        const name = item.file_name ?? item.name;
+        seen.add(key);
+        materials.push({ type: item.is_folder ? 'folder' : 'file', resourceKey: key,
+          name: typeof name === 'string' ? name.slice(0, 256) : undefined });
+      }
     }
   } else {
     materials.push({ type: m.message_type ?? 'unknown', resourceKey: typeof content.file_key === 'string' ? content.file_key.slice(0, 512)
@@ -315,7 +342,12 @@ export class FeishuTransport implements Sender {
       const result=await this.client.im.messageResource.get({path:{message_id:request.messageId,file_key:request.fileKey},params:{type:request.kind}});
       const stream=result.getReadableStream(); const chunks:Buffer[]=[];let size=0;
       const timer=setTimeout(()=>stream.destroy(new Error('material_timeout')),Math.max(1,request.deadlineMs-Date.now()));
-      try {for await(const chunk of stream){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>request.maxBytes)throw new Error('material_bytes_limit');chunks.push(bytes);}return {bytes:Buffer.concat(chunks)};}
+      try {
+        for await(const chunk of stream){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>request.maxBytes)throw new Error('material_bytes_limit');chunks.push(bytes);}
+        const contentType:unknown=result.headers?.['content-type'];
+        return {bytes:Buffer.concat(chunks),contentType:typeof contentType==='string'?contentType:undefined,
+          fileName:resourceFileName(result.headers?.['content-disposition'])};
+      }
       catch(error){const code=error instanceof Error&&['material_timeout','material_bytes_limit'].includes(error.message)?error.message:'material_access_failed';throw Object.assign(new Error(code),{bytesRead:size});}
       finally {clearTimeout(timer);stream.destroy();}
     },
