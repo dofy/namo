@@ -16,6 +16,8 @@ export interface Task extends Workstream {
 }
 export interface Revision { inboxKey: string; text: string; version: number; dispatch: string; }
 export const scopeOf = (m: Incoming) => m.envelope?.scopeKey ?? m.chatKey;
+export const silentGroupMaterial = (m: Incoming) => m.envelope?.kind === 'material'
+  && m.envelope.chatType === 'group' && !m.envelope.mentionedBot;
 export const sessionKey = (w: string) => `workstream:${w}`;
 export const toolSessionKey = (threadId: string) => `control-tools-v5-thread:${threadId}`;
 export const PROGRESS_DELAY_MS = 200;
@@ -222,17 +224,25 @@ export class Tasks {
   }
   material(m: Incoming, workspace: WorkspaceBinding): void {
     const pending = this.store.db.prepare("SELECT * FROM inbox WHERE chatKey=? AND senderId=? AND state='material'").all(m.chatKey, m.senderId);
-    if (pending.filter(row => scopeOf(this.store.decode(row)!) === scopeOf(m)).length >= 30) throw new TaskInputError('同一话题最多暂存 30 条材料，请先处理或等待过期；本条尚未加入材料。');
+    const silent = silentGroupMaterial(m);
+    if (pending.filter(row => scopeOf(this.store.decode(row)!) === scopeOf(m)).length >= 30) {
+      if (!silent) throw new TaskInputError('同一话题最多暂存 30 条材料，请先处理或等待过期；本条尚未加入材料。');
+      this.store.db.prepare("UPDATE inbox SET state='material_expired' WHERE key=?").run(m.key);
+      return;
+    }
     this.store.db.prepare("UPDATE inbox SET state='material',materialUntil=? WHERE key=?").run(Date.now() + 600_000, m.key);
     this.store.db.prepare('INSERT INTO settings VALUES(?,?)').run(`material-binding:${m.key}`, JSON.stringify(workspace));
-    this.store.addOutput(m.key, 'progress', '材料已保存，尚未开工。请在同一话题发送处理说明；10 分钟后未收到说明只提醒，不自动执行。附件内容可能尚未解析。');
+    if (!silent) this.store.addOutput(m.key, 'progress', '材料已保存，尚未开工。请在同一话题发送处理说明；10 分钟后未收到说明只提醒，不自动执行。附件内容可能尚未解析。');
   }
   expireMaterials(): void {
     this.store.transaction(() => {
-      const rows = this.store.db.prepare("SELECT key FROM inbox WHERE state='material' AND materialUntil<?").all(Date.now()) as { key: string }[];
+      const rows = this.store.db.prepare("SELECT * FROM inbox WHERE state='material' AND materialUntil<?").all(Date.now());
       for (const row of rows) {
-        this.store.db.prepare("UPDATE inbox SET state='material_expired' WHERE key=? AND state='material'").run(row.key);
-        this.store.addOutput(row.key, 'notice', '这份材料尚无处理说明，未执行任务。需要使用时请重新提交材料和要求；历史记录仍保留。');
+        const material = this.store.decode(row)!;
+        this.store.db.prepare("UPDATE inbox SET state='material_expired' WHERE key=? AND state='material'").run(material.key);
+        if (!silentGroupMaterial(material)) {
+          this.store.addOutput(material.key, 'notice', '这份材料尚无处理说明，未执行任务。需要使用时请重新提交材料和要求；历史记录仍保留。');
+        }
       }
     });
   }

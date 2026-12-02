@@ -13,7 +13,7 @@ import { ApprovalService } from './approval-service.js';
 import { chatWorkspace } from './safety.js';
 import { Store, type Incoming, type Inbox, type Outbox } from './store.js';
 import { RuntimeError, type Runtime, type RunControls } from './runtime.js';
-import { Tasks, TaskInputError, policyHash, scopeOf, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
+import { Tasks, TaskInputError, policyHash, scopeOf, silentGroupMaterial, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { Recovery, RecoveryError } from './recovery.js';
 import { Cards, renderTaskListCard, resultCardRequestBytes, type CardEvent } from './cards.js';
@@ -926,10 +926,17 @@ export class Engine {
     }
   }
   private route(m: Inbox, acceptedBeforeDrain=false): void {
+    const silent = silentGroupMaterial(m);
     try {
-      const waits = new Waits(this.store);
       // Topic replies point at the root even without an explicit quotation.
       const topicRoot = !!m.envelope?.threadId && !!m.envelope.rootId && m.envelope.parentId === m.envelope.rootId;
+      if (silent) {
+        if (!this.configurationDraining || acceptedBeforeDrain) {
+          this.tasks.material(m, this.workspace(m, topicRoot ? undefined : this.tasks.referenced(m)));
+        }
+        return;
+      }
+      const waits = new Waits(this.store);
       const topicMention = m.envelope?.chatType === 'group' && m.envelope.mentionedBot && m.envelope.threadId;
       const resume = /^\/resume\s+(WAIT-[A-Fa-f0-9]{12})\s+([\s\S]+)$/.exec(m.text.trim());
       const quotedWait = topicRoot ? undefined : waits.referenced(m);
@@ -987,6 +994,10 @@ export class Engine {
         this.store.db.prepare("UPDATE outbox SET state='deferred' WHERE inboxKey=? AND kind='progress' AND state='pending'").run(m.key);
       }
     } catch (e) {
+      if (silent && e instanceof RuntimeError) {
+        this.store.db.prepare("UPDATE inbox SET state='material_expired',error=? WHERE key=? AND state='queued'").run(e.code, m.key);
+        return;
+      }
       if(e instanceof ArtifactError){this.reply(m,`文件交付指令无效：${e.code}`);return;}
       if (e instanceof TaskInputError || e instanceof WaitInputError || e instanceof AgentModelError) { this.reply(m, e.message); return; }
       if (e instanceof AgentRegistryError || e instanceof RuntimeError && e.code.startsWith('agent_')) {

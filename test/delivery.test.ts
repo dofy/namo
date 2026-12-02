@@ -746,11 +746,13 @@ test('a group file can be staged, read by the executor and sent back through Fei
     content: JSON.stringify({ file_key: 'resource-key', file_name: '../../资料.zip' }) } }, feishu, 'bot')!);
   assert.equal(store.get('app:original')?.state, 'material');
   assert.equal(reads, 0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE inboxKey=?').get('app:original')?.n, 0);
   engine.accept(normalizeEvent({ sender, message: { ...group, message_id: 'instruction', message_type: 'text',
     content: JSON.stringify({ text: '@bot /run --deliver result.zip -- copy the attachment' }),
     mentions: [{ key: '@bot', id: { open_id: 'bot' } }] } }, feishu, 'bot')!);
   await waitFor(() => store.db.prepare('SELECT state FROM artifact_deliveries').get()?.state === 'sent');
   assert.deepEqual([runs, reads, uploads, deliveries], [1, 1, 1, 1]);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE inboxKey=?').get('app:original')?.n, 0);
 });
 
 test('a group merged-forward without mention can be staged by its sender and used in a later request',async t=>{

@@ -71,6 +71,33 @@ test('expired materials are retained and produce one notice without opening a ta
   assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE inboxKey='m' AND kind='notice'").get()?.n, 1);
 });
 
+test('unmentioned group attachments stage and expire without responding even when quoting another message', t => {
+  const { store, tasks, engine, prompts } = setup(t);
+  for (const type of ['image', 'file', 'audio', 'media', 'merge_forward']) {
+    const input = msg(type, '');
+    Object.assign(input.envelope!, { type, chatType: 'group', kind: 'material', parentId: 'another-message', materials: [{ type }] });
+    assert.equal(engine.accept(input), true);
+    assert.equal(store.get(input.key)?.state, 'material');
+  }
+  store.db.exec("UPDATE inbox SET materialUntil=0 WHERE state='material'");
+  tasks.expireMaterials();
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM inbox WHERE state='material_expired'").get()?.n, 5);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
+  assert.equal(prompts.length, 0);
+});
+
+test('excess unmentioned group materials do not send a capacity notice', t => {
+  const { store, engine } = setup(t);
+  for (let index = 0; index <= 30; index++) {
+    const input = msg(`image-${index}`, '');
+    Object.assign(input.envelope!, { type: 'image', chatType: 'group', kind: 'material', materials: [{ type: 'image' }] });
+    assert.equal(engine.accept(input), true);
+  }
+  assert.equal(store.get('image-30')?.state, 'material_expired');
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM inbox WHERE state='material'").get()?.n, 30);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
+});
+
 test('replying to a pending material opens a task with that material rather than rejecting the quote', async t => {
   const f = setup(t); f.engine.accept(msg('material', '/material 需求原文'));
   const instruction = msg('instruction', '照此实现'); instruction.envelope!.parentId = 'material';
