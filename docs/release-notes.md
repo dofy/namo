@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.9.0 — 2026-12-04
+
+- Claude and Codex tasks can send generated images as Feishu image messages
+  and other files as attachments automatically.
+- Namo reads quoted messages as context. When someone sends material on its
+  own in a direct chat or mentions Namo with it in a group, Namo waits briefly
+  for instructions before responding. Unmentioned group uploads stay silent.
+- Task results arrive as separate replies. Expand the original card to see
+  recorded steps and their completion times. Send “停止” to stop a running task.
+- When Claude rejects a session because its context is too long, the next task
+  starts a fresh session with bounded historical excerpts.
+- Existing background services require a receiver restart for this upgrade.
+  Follow the [offline upgrade procedure](operations.md#installation-upgrades-and-rollback).
+
 ## 0.8.1 — 2026-12-01
 
 - When a Feishu task completes, Namo updates the original progress card with
