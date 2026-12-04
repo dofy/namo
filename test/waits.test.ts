@@ -305,7 +305,8 @@ test('wait choices render as answers above task controls, persist across restart
   const f=waitChoicesFixture(t,['中文','英文']);
   const groups=f.payload.elements.filter((e:any)=>e.tag==='action');
   assert.deepEqual(groups[0].actions.map((a:any)=>a.text.content),['中文','英文']);
-  assert.deepEqual(groups[1].actions.map((a:any)=>a.text.content),['查看详情','停止任务']);
+  assert.deepEqual(groups[1].actions.map((a:any)=>a.text.content),['查看执行记录']);
+  assert.equal(groups[1].actions[0].type,'primary_text');
   assert.doesNotMatch(f.payload.elements[0].text.content,/WAIT-|N-|\/resume/);
   const resumed=new Store(f.file);try {
     const cards=new Cards(resumed);assert.deepEqual(cards.accept(f.event('answer:0')).toast,{type:'info',content:'已选择：中文'});
@@ -328,7 +329,7 @@ test('choice callbacks require the owner and exact delivered card, and expired o
   f.s.db.prepare('UPDATE card_actions SET expiresAt=0 WHERE action LIKE ?').run('answer:%');
   assert.equal(f.cards.accept(event).toast.type,'error');
   f.s.db.prepare('UPDATE card_actions SET expiresAt=?').run(Date.now()+60000);
-  assert.equal(f.cards.accept(f.event('cancel')).toast.type,'info');
+  assert.equal(f.tasks.cancel(f.tasks.get(f.task.id)!),true);
   assert.equal(f.cards.accept(event).toast.type,'error');assert.equal(f.waits.get(f.id)?.state,'cancelled');
   assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM inbox WHERE envelope LIKE '%card_action%'").get()?.n,0);
 });
@@ -377,7 +378,7 @@ test('a real card callback reaches the scheduler and resumes the same task and t
   };
   assert.equal(waitCard.header.title.content,'已回答');
   assert.match(JSON.stringify(waitCard),/已选择：中文/);
-  assert.deepEqual(waitCard.elements.flatMap(element=>element.actions?.map(button=>button.text.content)??[]),['查看详情']);
+  assert.deepEqual(waitCard.elements.flatMap(element=>element.actions?.map(button=>button.text.content)??[]),['查看执行记录']);
   assert.doesNotMatch(JSON.stringify(waitCard),/点击下面的答案/);
   assert.equal(calls,2);assert.equal(s.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result' AND state='sent'").get()?.n,1);
 });
@@ -390,7 +391,7 @@ test('a closed single-choice card removes its buttons after a text reply or canc
       assert.ok(f.s.enqueue(input));
       f.waits.answer(f.waits.get(f.id)!,input,input.text);
     } else {
-      assert.equal(f.cards.accept(f.event('cancel')).toast.type,'info');
+      assert.equal(f.tasks.cancel(f.tasks.get(f.task.id)!),true);
     }
     const patches:object[]=[];
     const feedback=new Feedback(f.s,{

@@ -17,10 +17,16 @@ const plain=(content:string)=>({tag:'plain_text',content});
 type TaskCardProgress = ReturnType<typeof progressState>;
 type TaskCardAction = { action: string; token: string; label?: string };
 
-function cardButton(action: TaskCardAction) {
-  return {tag:'button',text:plain(action.label??(action.action==='cancel'?'停止任务':'查看执行记录')),type:'default',
-    behaviors:[{type:'callback',value:{namo:action.token}}],
-    ...(action.action==='cancel'?{confirm:{title:plain('停止这项任务？'),text:plain('已发生的操作不会自动撤销。')}}:{})};
+const detailsButton = { tag: 'button', text: plain('查看执行记录'), type: 'primary_text', size: 'tiny' };
+
+export function legacyDetailsButton(token: string) {
+  return { ...detailsButton, value: { namo: token } };
+}
+
+function detailsLink(token?: string): object[] {
+  if (!token) return [];
+  const button = { ...detailsButton, behaviors: [{ type: 'callback', value: { namo: token } }] };
+  return [{ tag: 'column_set', columns: [{ tag: 'column', width: 'auto', elements: [button] }] }];
 }
 
 const muted = (content: string) => ({ tag: 'div', text: { ...plain(content), text_color: 'grey' } });
@@ -69,7 +75,7 @@ function progressCardConfig(status: string, title: string | undefined) {
   return { update_multi: true, width_mode: 'compact', summary: { content: title ? `${status} · ${title}` : status } };
 }
 
-export function renderProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined, avatar: string | undefined, actions: object[]) {
+export function renderProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined, avatar: string | undefined, detailsToken?: string) {
   const steps = taskSteps(task, progress);
   const started = task.state === 'running' && !['lost', 'finishing', 'execution_failed'].includes(progress.phase);
   const status = started ? '进行中' : progress.label;
@@ -78,30 +84,31 @@ export function renderProgressCard(task: Task, progress: TaskCardProgress, title
     : started ? `${progress.label} · ${taskElapsed(task)}` : taskElapsed(task);
   return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
     taskHeading(title ?? 'Namo 任务', status, started || task.state === 'queued' ? 'blue' : 'orange', caption, avatar),
-    ...(steps.length ? [{ tag: 'hr' }, ...steps] : []), ...progress.notes.map(muted), ...actions,
+    ...(steps.length ? [{ tag: 'hr' }, ...steps] : []), ...progress.notes.map(muted), ...detailsLink(detailsToken),
   ] } };
 }
 
 export function renderCompletedProgressCard(task: Task, progress: TaskCardProgress, title: string | undefined,
-  avatar: string | undefined, delivery: string | undefined, actions: object[]) {
+  avatar: string | undefined, delivery: string | undefined, detailsToken?: string) {
   const total = progress.steps?.length ?? 0;
   const done = progress.steps?.filter(step => step.status === 'completed').length ?? 0;
   const summary = total ? `${done === total ? total : `${done} / ${total}`} 步 · ` : '';
   const elapsed = task.startedAt ? `${summary}用时 ${taskElapsed(task)}` : '';
-  const process = [...taskSteps(task, progress), ...actions];
+  const process = taskSteps(task, progress);
   const status = taskStateLabel(task.state);
   return { schema: '2.0', config: progressCardConfig(status, title), body: { elements: [
     taskHeading(title ?? 'Namo 任务', status, task.state === 'succeeded' ? 'green' : task.state === 'cancelled' ? 'neutral' : 'orange', elapsed, avatar),
-    ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : []),
+    ...(delivery ? [muted(delivery)] : []), ...(process.length ? [folded('看过程', process)] : detailsLink(detailsToken)),
   ] } };
 }
 
-type ProgressElement = { tag: string; elements?: object[]; actions?: (Record<string, unknown> & { value?: unknown })[] };
+type ProgressElement = { tag: string; elements?: object[]; actions?: (Record<string, unknown> & { value?: { namo?: string } })[] };
 
 export function sharedProgressCard(card: object) {
   const { config: _legacyConfig, elements, ...header } = card as { config: object; elements: ProgressElement[]; header?: object };
   return { schema: '2.0', config: { update_multi: true, width_mode: 'compact' }, ...header, body: { elements: elements.flatMap<object>(element => {
-    if (element.tag === 'action') return element.actions!.map(({ value, ...button }) => ({ ...button, behaviors: [{ type: 'callback', value }] }));
+    if (element.tag === 'action') return element.actions!.flatMap(({ value, ...button }) => button.type === 'primary_text' && value?.namo
+      ? detailsLink(value.namo) : [{ ...button, behaviors: [{ type: 'callback', value }] }]);
     if (element.tag === 'note') return element.elements!.map(text => ({ tag: 'div', text: { ...text, text_size: 'notation' } }));
     return [element];
   }) } };
@@ -210,7 +217,7 @@ function resultContext(store: Store, task: Task): ResultContext | undefined {
   try { model = new Tasks(store).reportedModel(task.id, String(run.id)); } catch { /* Legacy invalid metadata remains unknown. */ }
   return { source: 'main', ...(model ? { model } : {}) };
 }
-export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: { action:string; token:string; label?: string }[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string, tableWidths?: (offset: number) => string[] | undefined): object {
+export function renderTaskCard(t: Task, content: string, kind: string, part: number, actions: TaskCardAction[] = [], totals?: ReturnType<typeof progressState>['totals'], context?: ResultContext, questions?: TaskWait['questions'], titleSummary?:string, tableWidths?: (offset: number) => string[] | undefined): object {
   // Retire the live progress surface without competing with the durable result.
   // Do not claim delivery: the independent result send may still be pending.
   if (kind==='progress' && !['queued','running','waiting'].includes(t.state)) {
@@ -223,24 +230,22 @@ export function renderTaskCard(t: Task, content: string, kind: string, part: num
   const state=part?'回复（续）':kind==='external-wait'?'等待外部检查':taskStateLabel(t.state);
   const icon=part?'📝':kind==='external-wait'?'⏳':({queued:'⏳',running:'⏳',waiting:'💬',succeeded:'✅',failed:'⚠️',cancelled:'⏹️',interrupted:'⚠️',needs_attention:'⚠️'} as Record<string,string>)[t.state]??'ℹ️';
   const title=titleSummary?`${icon} ${state} · ${titleSummary}`:`${icon} ${state}`;
+  const details = actions.find(a => a.action === 'details');
   if (kind==='result') return {
     schema:'2.0',config:{update_multi:true,width_mode:resultCardWidth(content)},
     header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':'orange'},
     body:{vertical_spacing:'8px',elements:[...structuredResult(content, tableWidths),
       ...(!part&&context?[resultProvenance(context)]:[]),
-      ...actions.map(a=>({tag:'button',text:plain(a.label??(a.action==='cancel'?'停止任务':'查看详情')),type:'default',
-        behaviors:[{type:'callback',value:{namo:a.token}}],
-        ...(a.action==='cancel'?{confirm:{title:plain('停止这项任务？'),text:plain('已发生的操作不会自动撤销。')}}:{})}))]},
+      ...detailsLink(details?.token)]},
   };
   const body=(kind==='result'||kind==='progress'||questions)&&hasMarkdown(content)?{tag:'markdown',content:cardMarkdown(content)}:{tag:'div',text:plain(content)};
-  const answers=actions.filter(a=>a.action.startsWith('answer:')),controls=actions.filter(a=>!a.action.startsWith('answer:'));
-  const buttons=(group:typeof actions)=>({tag:'action',actions:group.map(a=>({tag:'button',text:plain(a.label??(a.action==='cancel'?'停止任务':'查看详情')),type:a.action.startsWith('answer:')?'primary':'default',value:{namo:a.token},
-    ...(a.action==='cancel'?{confirm:{title:plain('停止这项任务？'),text:plain('已发生的操作不会自动撤销。')}}:{})}))});
+  const answers=actions.filter(a=>a.action.startsWith('answer:'));
+  const buttons=(group:typeof actions)=>({tag:'action',actions:group.map(a=>({tag:'button',text:plain(a.label!),type:'primary',value:{namo:a.token}}))});
   const grouped=questions?.flatMap((q,i)=>[{tag:'hr'},{tag:'div',text:plain(`${i+1}. ${q.question}`)}, buttons(answers.filter(a=>a.action.startsWith(`answer:${i}:`)))]) ?? [];
   return {config:{wide_screen_mode:true,update_multi:true},header:{title:plain(title),template:t.state==='succeeded'?'green':t.state==='cancelled'?'grey':kind==='progress'&&['queued','running','waiting'].includes(t.state)?'blue':'orange'},
     elements:[body,
       ...(questions ? [...grouped,{tag:'hr'}] : answers.length?[buttons(answers),{tag:'hr'}]:[]),
-      ...(controls.length?[buttons(controls)]:[])]};
+      ...(details ? [{ tag:'action', actions:[legacyDetailsButton(details.token)] }] : [])]};
 }
 
 function hasResultCard(store: Store, task: Task, content: string): boolean {
@@ -301,7 +306,7 @@ export class Cards {
           const content = chars.slice(offset, end).join('');
           const prefix = continued?.header ?? (fence ? fence + '\n' : '');
           const card = renderTaskCard(task, prefix + content, 'result', part,
-            part ? [] : [{ action: 'details', token, label: '查看执行记录' }], undefined, context, undefined, part ? undefined : title,
+            part ? [] : [{ action: 'details', token }], undefined, context, undefined, part ? undefined : title,
             local => tableStarts.get(continued && local < prefix.length ? continued.start : start + local - prefix.length)) as { header?: object; body: object };
           if (hasProgress && !part) delete card.header;
           const payload = JSON.stringify(card);
@@ -403,8 +408,8 @@ export class Cards {
       const wait=output.kind.startsWith('wait:')?new Waits(this.store).get(output.kind.slice(5)):undefined;
       const choices=wait?.state==='open'&&wait.taskId===task.id&&wait.inputVersion===task.inputVersion?wait.choices:undefined;
       const questions=wait?.state==='open'&&wait.taskId===task.id&&wait.inputVersion===task.inputVersion?wait.questions:undefined;
-      const actions=output.part?[]:[...(questions ? questions.flatMap((q,i)=>q.choices.map((label,j)=>({action:`answer:${i}:${j}`,label}))) : (choices??[]).map((label,index)=>({action:`answer:${index}`,label}))),{action:'details'},
-        ...(['queued','running','waiting'].includes(task.state)?[{action:'cancel'}]:[])].map(a=>({...a,token:randomBytes(24).toString('base64url')}));
+      const actions=output.part?[]:[...(questions ? questions.flatMap((q,i)=>q.choices.map((label,j)=>({action:`answer:${i}:${j}`,label}))) : (choices??[]).map((label,index)=>({action:`answer:${index}`,label}))),{action:'details'}]
+        .map(a=>({...a,token:randomBytes(24).toString('base64url')}));
       for(const a of actions) this.store.db.prepare('INSERT INTO card_actions(token,outboxId,taskId,action,inputVersion,expiresAt) VALUES(?,?,?,?,?,?)')
         .run(a.token,output.id,task.id,a.action,task.inputVersion,Date.now()+900_000);
       const progress=output.kind==='progress'?progressState(this.store,task):undefined;
@@ -414,7 +419,7 @@ export class Cards {
       const display=(fence?fence+'\n':'')+content;
       const title = taskTitleSummary(this.store,task,output.kind,output.content,this.redact);
       const payload = progress && !progress.terminal
-        ? renderProgressCard(task, progress, title, this.avatar, actions.map(cardButton))
+        ? renderProgressCard(task, progress, title, this.avatar, actions.find(a => a.action === 'details')?.token)
         : renderTaskCard(task,display,wait&&linkedExternalWait(this.store,wait.id)?'external-wait':output.kind,output.part,actions,progress?.totals,output.kind==='result'?resultContext(this.store,task):undefined,output.part?undefined:questions,title);
       const card = progress?.terminal ? sharedProgressCard(payload) : payload;
       this.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(card),output.id);

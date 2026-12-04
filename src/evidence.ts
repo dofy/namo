@@ -153,6 +153,19 @@ export function readEvidence(store: Store, taskId: string): RunEvidence[] {
 }
 
 const stateLabel = { running: '执行中', completed: '已结束', failed: '失败', declined: '被拒绝', unknown: '结果未知' };
+
+/** Only project public operation labels and outcomes onto the shared card. */
+export function recentEvidenceLines(store: Store, taskId: string): string[] {
+  const items = readEvidence(store, taskId).flatMap(report => report.items);
+  return items.slice(-5).map(item => {
+    const label = item.kind === 'command' ? commandLabel(item.label.replace(/（参数未保存）$/u, ''))
+      : { files: '修改文件', artifact: '生成图片', tool: '调用工具' }[item.kind];
+    const status = item.exitCode !== undefined && item.exitCode !== 0 ? '失败'
+      : item.status === 'running' ? '结果未知' : stateLabel[item.status];
+    return `${label} · ${status}`;
+  });
+}
+
 export function evidenceSummary(e: RunEvidence): string {
   if (!e.items.length && e.git.status !== 'changed') return '';
   const lines = ['执行记录（有限采集）'];

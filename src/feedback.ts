@@ -1,7 +1,7 @@
 import type { Store } from './store.js';
 import type { Sender } from './engine.js';
 import type { Task } from './tasks.js';
-import { renderCompletedProgressCard, renderProgressCard, renderTaskCard, sharedProgressCard, taskTitleSummary } from './cards.js';
+import { legacyDetailsButton, renderCompletedProgressCard, renderProgressCard, renderTaskCard, sharedProgressCard, taskTitleSummary } from './cards.js';
 import { progressState } from './task-progress.js';
 import { Waits } from './waits.js';
 import { savedTitle } from './title-summary.js';
@@ -206,8 +206,11 @@ export class Feedback {
           if(selected!==null)return [statusLine(`✓ 已选择：${wait.questions[i].choices[selected]}`)];
           return wait.state==='open'?[element]:[statusLine(answered?'已通过文字回复':'未选择')];
         }
-        if(wait.state==='open')return [element];
-        const controls=element.actions.filter((_button:unknown,index:number)=>buttonActions[index]!=='cancel');
+        const controls=element.actions.flatMap((button:{value?:{namo?:string}}, index:number)=>{
+          if(buttonActions[index]==='cancel')return [];
+          const token=button.value?.namo;
+          return [buttonActions[index]==='details' && token ? legacyDetailsButton(token) : button];
+        });
         return controls.length?[{...element,actions:controls}]:[];
       });
       const content=JSON.stringify(card),version=Number(last?.version??0)+1;
@@ -260,25 +263,18 @@ export class Feedback {
       const important=state.terminal||task.state==='waiting';
       if(!important&&now-Number(last?.createdAt??row.acceptedAt??0)<(changed?cadence:heartbeat))continue;
       const first = original.body?.elements?.[0];
-      const buttons = original.body?.elements?.filter((x: { tag: string }) => x.tag === 'button') ?? [];
+      const details = this.store.db.prepare("SELECT token FROM card_actions WHERE outboxId=? AND action='details'").get(row.outputId);
+      const token = details ? String(details.token) : undefined;
       let card: object;
       if (first?.element_id === 'task_heading') {
         const avatar = first.columns?.[0]?.elements?.[0]?.img_key;
         card = state.terminal
-          ? renderCompletedProgressCard(task, state, summary, avatar, delivery,
-            buttons.filter((button: { text?: { content?: string } }) => button.text?.content === '查看执行记录'))
-          : renderProgressCard(task, state, summary, avatar, buttons);
+          ? renderCompletedProgressCard(task, state, summary, avatar, delivery, token)
+          : renderProgressCard(task, state, summary, avatar, token);
       } else {
-        // Older cards and a card retired after a separate result keep their layout.
-        const legacy = renderTaskCard(task,state.content,'progress',0,[],state.totals,undefined,undefined,summary) as { elements: object[] };
-        if (original.schema === '2.0') {
-          const shared = sharedProgressCard(legacy);
-          if (!state.terminal) shared.body.elements.push(...buttons);
-          card = shared;
-        } else {
-          if (!state.terminal) legacy.elements.push(...(original.elements?.filter((x: { tag: string }) => x.tag === 'action') ?? []));
-          card = legacy;
-        }
+        const legacy = renderTaskCard(task, state.content, 'progress', 0, token ? [{action:'details',token}] : [],
+          state.totals, undefined, undefined, summary);
+        card = original.schema === '2.0' ? sharedProgressCard(legacy) : legacy;
       }
       const version=Number(last?.version??0)+1,content=cardUpdateContent(card,version);
       this.store.db.prepare("INSERT INTO progress_updates(outboxId,version,state,phase,content,createdAt,revision) VALUES(?,?,'sending',?,?,?,?)").run(row.outputId,version,state.phase,content,now,revision);

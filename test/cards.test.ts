@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
 import { Tasks } from '../src/tasks.js';
-import { Cards, renderTaskCard, structuredResult, taskTitleSummary } from '../src/cards.js';
+import { Cards, renderCompletedProgressCard, renderTaskCard, structuredResult, taskTitleSummary } from '../src/cards.js';
 import { Feedback } from '../src/feedback.js';
 import { makeRedactor } from '../src/safety.js';
 import { Engine, SendError } from '../src/engine.js';
@@ -14,8 +14,33 @@ import { progressState, recordActivity } from '../src/feedback.js';
 
 const input={key:'first',messageId:'first',senderId:'alice',chatKey:'chat',chatId:'chat',text:'request'};
 function setup(t:any){const dir=mkdtempSync(join(tmpdir(),'namo-cards-')),s=new Store(join(dir,'bot.sqlite'));t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true});});s.enqueue(input);const tasks=new Tasks(s),task=tasks.create(s.get('first')!,{cwd:'/tmp',policyHash:'policy'});s.addOutput('first','progress','<script>alert(1)</script> @all');const out=s.nextOutput()!,cards=new Cards(s);cards.prepare(out);s.sending(out.id);s.sent(out.id,'platform');const tokens=s.db.prepare('SELECT action,token FROM card_actions').all();const event=(action:string)=>({operator:{open_id:'alice'},context:{open_chat_id:'chat',open_message_id:'platform'},action:{value:{namo:String(tokens.find(x=>x.action===action)!.token)}}});return {s,tasks,task,cards,out,event};}
-test('progress cards omit receipt markup, freeze payload and validate callback identity',t=>{const f=setup(t),p=String(f.s.db.prepare('SELECT payload FROM outbox').get()?.payload);assert.match(p,/排队中/);assert.doesNotMatch(p,/<script>|@all/);const e=f.event('cancel');assert.equal(f.cards.accept({...e,operator:{open_id:'bob'}}).toast.type,'error');assert.equal(f.cards.accept({...e,context:{...e.context,open_message_id:'wrong'}}).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'queued');assert.equal(f.cards.accept(e).toast.type,'info');assert.equal(f.tasks.get(f.task.id)?.state,'cancelled');assert.match(f.cards.accept(e).toast.content,/已经处理/);assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='result'").get()?.n,1);});
-test('expired, revised and terminal task cards cannot cancel',t=>{const f=setup(t),e=f.event('cancel');f.s.db.prepare('UPDATE card_actions SET expiresAt=0').run();assert.equal(f.cards.accept(e).toast.type,'error');f.s.db.prepare('UPDATE card_actions SET expiresAt=?').run(Date.now()+10000);f.s.db.prepare('UPDATE tasks SET inputVersion=2').run();assert.equal(f.cards.accept(e).toast.type,'error');f.s.db.prepare("UPDATE tasks SET inputVersion=1,state='succeeded'").run();assert.equal(f.cards.accept(e).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'succeeded');});
+test('progress cards expose one text action bound to the owner and delivered message',t=>{
+  const f=setup(t), payload=String(f.s.db.prepare('SELECT payload FROM outbox').get()?.payload);
+  assert.match(payload,/排队中/);assert.doesNotMatch(payload,/<script>|@all|停止任务/);
+  assert.deepEqual(f.s.db.prepare('SELECT action FROM card_actions').all().map(row=>row.action),['details']);
+  const column=JSON.parse(payload).body.elements.at(-1).columns[0];
+  const [button]=column.elements;
+  assert.equal(column.width,'auto');assert.equal(button.type,'primary_text');assert.equal(button.size,'tiny');
+  const event={...f.event('details'),action:{value:button.behaviors[0].value}};
+  assert.equal(f.cards.accept({...event,operator:{open_id:'bob'}}).toast.type,'error');
+  assert.equal(f.cards.accept({...event,context:{...event.context,open_message_id:'wrong'}}).toast.type,'error');
+  assert.equal(f.cards.accept(event).toast.type,'info');
+  assert.equal(f.tasks.get(f.task.id)?.state,'queued');
+  assert.equal(f.s.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind LIKE 'card-status:%'").get()?.n,1);
+});
+test('legacy cancel callbacks retain their expiry, version and terminal guards',t=>{
+  const f=setup(t),event=f.event('details');
+  f.s.db.prepare("UPDATE card_actions SET action='cancel', expiresAt=0").run();
+  assert.equal(f.cards.accept(event).toast.type,'error');
+  f.s.db.prepare('UPDATE card_actions SET expiresAt=?').run(Date.now()+10000);
+  f.s.db.prepare('UPDATE tasks SET inputVersion=2').run();
+  assert.equal(f.cards.accept(event).toast.type,'error');
+  f.s.db.prepare("UPDATE tasks SET inputVersion=1,state='succeeded'").run();
+  assert.equal(f.cards.accept(event).toast.type,'error');assert.equal(f.tasks.get(f.task.id)?.state,'succeeded');
+  f.s.db.prepare("UPDATE tasks SET state='queued'").run();
+  assert.equal(f.cards.accept(event).toast.type,'info');assert.equal(f.tasks.get(f.task.id)?.state,'cancelled');
+  assert.match(f.cards.accept(event).toast.content,/已经处理/);
+});
 for(const kind of ['validation','unknown','rejected'] as const)test(`card ${kind} failure only falls back when explicitly safe`,async t=>{
  const dir=mkdtempSync(join(tmpdir(),'namo-card-send-')),s=new Store(join(dir,'bot.sqlite'));let calls=0,cards=0,texts=0;const e=new Engine(s,{async run(r){calls++;r.onEvidence?.({id:'check',kind:'command',label:'pnpm test',status:'completed',exitCode:0});return {text:'answer',threadId:'t',turnId:'u'};}},{async send(_c,_text,id){texts++;return id;},async sendCard(){cards++;throw new SendError(kind==='unknown',kind==='validation'?'feishu_230099':kind==='unknown'?'timeout':'feishu_999');}},{dataDir:dir,concurrency:1,feishu:{cards:true}});
  t.after(async()=>{await e.stop();s.close();rmSync(dir,{recursive:true,force:true});});e.start();e.accept(input);const end=Date.now()+5000;while(!['replied','delivery_unknown','delivery_failed'].includes(s.get('first')?.state??'')){if(Date.now()>end)throw Error('timeout');await new Promise(r=>setTimeout(r,10));}assert.equal(calls,1);assert.equal(cards,1);assert.equal(texts,kind==='validation'?1:0);assert.equal(s.get('first')?.state,kind==='validation'?'replied':kind==='unknown'?'delivery_unknown':'delivery_failed');
@@ -77,6 +102,36 @@ test('progress card updates preserve the title and avatar and show observed plan
   const rendered = JSON.stringify(patches[0]);
   assert.match(rendered,/做完 1 \/ 2/);assert.match(rendered,/\*\*验证引用\*\*/);assert.match(rendered,/第 \d+ 分钟/);
   assert.doesNotMatch(rendered,/SECRET_VALUE|<at/);
+  f.tasks.finish(f.task,f.run,'完成');
+  const result=f.store.db.prepare("SELECT id FROM outbox WHERE kind='result'").get()!;
+  f.store.sending(Number(result.id));f.store.sent(Number(result.id),'result');
+  await feedback.finalize(f.task.id);
+  const panel=patches.at(-1).body.elements.find((element:{tag:string})=>element.tag==='collapsible_panel');
+  assert.equal(panel.expanded,false);
+  assert.equal(panel.header.title.content,'看过程');
+  assert.equal(panel.elements.length,2);
+  assert.match(JSON.stringify(panel.elements[0]),/检查文档.*第 \d+ 分钟/);
+  assert.match(JSON.stringify(panel.elements[1]),/验证引用/);
+  assert.doesNotMatch(JSON.stringify(panel),/查看执行记录|"tag":"button"|SECRET_VALUE/);
+});
+
+test('finished cards without a plan show recorded operations inline without exposing arguments',t=>{
+  const f=fixture(t);
+  f.store.db.prepare('INSERT INTO run_evidence(runId,report) VALUES(?,?)').run(f.run,JSON.stringify({
+    runId:f.run,state:'collecting',git:{status:'unavailable'},items:[
+      {id:'check',kind:'command',label:'git status --repo /private/project',status:'completed',exitCode:0},
+      {id:'file',kind:'files',label:'file',status:'running',files:[{path:'PRIVATE_FILE'}]},
+      {id:'test',kind:'command',label:'pnpm test',status:'completed',exitCode:1},
+    ],
+  }));
+  f.tasks.finish(f.task,f.run,'完成');
+  const task=f.tasks.get(f.task.id)!;
+  const card=renderCompletedProgressCard(task,progressState(f.store,task),undefined,undefined,undefined,'token');
+  const panel=card.body.elements.at(-1) as {tag:string; elements:{text:{content:string}}[]};
+  assert.equal(panel.tag,'collapsible_panel');
+  assert.deepEqual(panel.elements.map(e=>e.text.content),
+    ['git status · 已结束','修改文件 · 结果未知','pnpm test · 失败']);
+  assert.doesNotMatch(JSON.stringify(panel),/PRIVATE_FILE|private\/project|查看执行记录|"tag":"button"/);
 });
 
 test('task card titles use distinct status emoji',t=>{

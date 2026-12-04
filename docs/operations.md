@@ -39,7 +39,7 @@ Namo searches for configuration in order, starting with `--config`, followed by 
 - Enter writable directories explicitly during setup. All admitted members share write access to them and can write to the system temporary directory. Ordinary tasks can read other host files outside denied paths, potentially including other applications’ configurations and credentials. Admit only trusted members. Namo protects its own configuration, data, isolated login and explicitly denied paths. New data and conversation workspaces live under the user’s Namo directory.
 - Codex uses an isolated login directory. Run `namo login` to reauthenticate using the official provider. Keep personal authentication files and third-party gateways out of this configuration.
 - Organization mode verifies tenant identity and app availability. Members use their own conversation directories and share allowlisted directories and authorized MCP connections. Ownership still governs private history and memory.
-- After the old queue drains, new tasks use the new configuration. Send `/refresh` to rebuild the native session with bounded history excerpts, or `/new` to start with an empty context. Past tasks and their bindings are retained.
+- After the old queue drains, new tasks use the new configuration. Send `/refresh` to rebuild the native session with bounded history excerpts, or `/new` to start with an empty context. Past tasks and their bindings are retained. When Claude rejects a conversation that exceeds its context window, Namo starts the next request in a fresh native session with bounded recent excerpts from the same workstream. The rejected task remains in the task history.
 
 <a name="github-连接"></a>
 

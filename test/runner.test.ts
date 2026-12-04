@@ -15,7 +15,7 @@ import { Store, type Incoming } from '../src/store.js';
 import { RuntimeError, type Runtime } from '../src/runtime.js';
 import { readProgress } from '../src/public-progress.js';
 import { requestDirectory, decideDirectory, applyDirectoryRequests, getDirectoryRequest } from '../src/directory-approval.js';
-import { Engine } from '../src/engine.js';
+import { Engine, type Sender } from '../src/engine.js';
 import { RunnerRuntime } from '../src/runner.js';
 import { Tasks } from '../src/tasks.js';
 import { reconcileRunner, processState, runnerJob } from '../src/runner-store.js';
@@ -89,8 +89,8 @@ function fixture(t: { after(fn: () => Promise<void>): void }) {
     concurrency: 2, codex: { bin, home: join(data, 'home'), timeoutMs: 12000, sandbox: 'workspace-write', directories: [source] } }));
   const config = loadConfig(file), store = new Store(join(data, 'bot.sqlite')), tasks = new Tasks(store);
   const engines: Engine[] = [], deliveries: string[] = [];
-  const receiver = (selectedConfig = config) => {
-    const engine = new Engine(store, new RunnerRuntime(store, selectedConfig), { async send(_chat, text, uuid) { deliveries.push(text); return uuid; } }, selectedConfig);
+  const receiver = (selectedConfig = config, attachments: Partial<Sender> = {}) => {
+    const engine = new Engine(store, new RunnerRuntime(store, selectedConfig), { async send(_chat, text, uuid) { deliveries.push(text); return uuid; }, ...attachments }, selectedConfig);
     engines.push(engine); return engine;
   };
   const job = () => store.db.prepare('SELECT * FROM runner_jobs ORDER BY createdAt DESC LIMIT 1').get() as any;
@@ -238,6 +238,67 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
   assert.equal(f.tasks.selection(scheduledTask.id)?.adapter, 'claude');
   assert.notEqual(scheduledTask.workstreamId, first.workstreamId);
   assert.equal(f.tasks.binding(message('current'))?.id, f.tasks.get(codexAgain.taskId!)?.workstreamId);
+});
+
+test('Claude task files reach the original Feishu conversation as images and attachments', async t => {
+  const f = fixture(t), bin = join(f.dir, 'claude-output.mjs');
+  const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 42]);
+  writeFileSync(bin, `#!${process.execPath}
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+let stdin = '';
+for await (const chunk of process.stdin) stdin += chunk;
+const input = JSON.parse(stdin), id = input.session_id;
+const { directory } = JSON.parse(input.message.content[0].text).output_delivery;
+mkdirSync(directory);
+writeFileSync(join(directory, 'avatar.png'), Buffer.from(${JSON.stringify([...image])}));
+writeFileSync(join(directory, 'report.md'), '# Claude report\\n');
+writeFileSync('scratch.txt', 'Unrelated scratch text');
+writeFileSync(join(directory, '.env'), 'Fixture value');
+symlinkSync(join(process.cwd(), 'scratch.txt'), join(directory, 'shortcut.txt'));
+linkSync('scratch.txt', join(directory, 'hardlink.txt'));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: id }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'Created the image and report' }));
+`, { mode: 0o700 });
+  const raw = JSON.parse(readFileSync(f.file, 'utf8'));
+  raw.agents = { defaultProfile: 'claude', profiles: { claude: { adapter: 'claude', enabled: true, bin,
+    gateway: { baseUrl: 'https://gateway.example', auth: 'bearer', secret: 'fixture-output-key' } } } };
+  writeFileSync(f.file, JSON.stringify(raw));
+
+  const sent: string[] = [];
+  const engine = f.receiver(loadConfig(f.file), {
+    async uploadImage(artifact) {
+      assert.equal(artifact.name, 'avatar.png');
+      assert.deepEqual(artifact.readPayload(), image);
+      return 'image-key';
+    },
+    async uploadArtifact(artifact) {
+      assert.equal(artifact.name, 'report.md');
+      assert.equal(artifact.readPayload().toString(), '# Claude report\n');
+      return 'file-key';
+    },
+    async sendImage(chatId, key, _uuid, route) {
+      assert.equal(chatId, 'chat');
+      assert.equal(key, 'image-key');
+      assert.deepEqual(route, { messageId: 'claude-output', thread: false });
+      sent.push(key);
+      return 'image-receipt';
+    },
+    async sendArtifact(chatId, key, _uuid, route) {
+      assert.equal(chatId, 'chat');
+      assert.equal(key, 'file-key');
+      assert.deepEqual(route, { messageId: 'claude-output', thread: false });
+      sent.push(key);
+      return 'file-receipt';
+    },
+  });
+  engine.start();
+  engine.accept(message('claude-output', '生成一张头像和一份 Markdown 报告'));
+  await wait(() => f.store.db.prepare("SELECT COUNT(*) count FROM artifact_deliveries WHERE state='sent'").get()?.count === 2);
+  assert.deepEqual(sent.sort(), ['file-key', 'image-key']);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) count FROM artifact_deliveries').get()?.count, 2);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) count FROM artifact_intents').get()?.count, 0);
+  assert.ok(f.store.db.prepare("SELECT 1 FROM outbox WHERE kind LIKE 'workspace-output-error:%'").get());
 });
 
 test('Claude PR reads send only the selected target to the authenticated host tool', async t => {
@@ -424,6 +485,67 @@ if (text === 'gateway refusal') {
   engine.accept(message('gateway-after-tools', 'gateway after tools'));
   await wait(() => f.store.get('gateway-after-tools')?.state === 'replied');
   assert.ok(f.deliveries.every(text => !text.includes('Private provider diagnostic') && !text.includes(token)));
+});
+
+test('Claude context overflow refreshes only the affected session and never replays the failed task', async t => {
+  const f = fixture(t), bin = join(f.dir, 'context-claude.mjs'), trace = join(f.dir, 'calls.jsonl');
+  writeFileSync(bin, `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const message = JSON.parse(input), session_id = message.session_id, args = process.argv.slice(2);
+const prompt = JSON.parse(message.message.content[0].text);
+const request = (prompt.task ?? prompt).messages[0].text;
+appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ request, session_id, resume:args.includes('--resume'), history:prompt.prior_context })+'\\n');
+if (request === 'over limit') {
+  console.log(JSON.stringify({type:'assistant',session_id,error:'invalid_request',message:{stop_reason:'stop_sequence',
+    content:[{type:'text',text:'Prompt is too long · private upstream diagnostic'}]}}));
+  console.log(JSON.stringify({type:'result',session_id,subtype:'success',is_error:true,result:'private upstream diagnostic'}));
+  process.exitCode = 1;
+} else {
+  console.log(JSON.stringify({type:'result',session_id,subtype:'success',is_error:false,result:'Visible answer'}));
+}
+`, {mode:0o700});
+  const raw = JSON.parse(readFileSync(f.file,'utf8'));
+  raw.agents = {defaultProfile:'claude',profiles:{claude:{adapter:'claude',enabled:true,bin,
+    gateway:{baseUrl:'https://gateway.example',auth:'bearer',secret:'fixture-token'}}}};
+  writeFileSync(f.file, JSON.stringify(raw));
+  const engine = f.receiver(loadConfig(f.file));
+  engine.start();
+  const send = async (key:string, text:string, state='replied') => {
+    engine.accept(message(key,text));
+    await wait(() => f.store.get(key)?.state === state);
+    return f.tasks.get(f.store.get(key)!.taskId!)!;
+  };
+  const first = await send('first','old topic');
+  const old = f.tasks.thread(first)!;
+  const project = join(f.data,'agents','claude','.claude','projects',realpathSync(first.cwd).replace(/[^a-zA-Z0-9-]/g,'-'));
+  mkdirSync(project, {recursive:true});
+  const path = join(project,old+'.jsonl');
+  const entry = {sessionId:old,type:'assistant',isApiErrorMessage:true,error:'invalid_request',
+    message:{content:[{type:'text',text:'Prompt is too long'}]}};
+  const transcript = (items:object[]) => items.map(item=>JSON.stringify(item)).join('\n')+'\n';
+  writeFileSync(path,transcript([entry,{sessionId:old,type:'assistant',message:entry.message}]));
+  await send('ordinary','normal follow-up');
+  assert.equal(f.tasks.thread(first),old,'a newer successful reply supersedes the old diagnostic');
+  const archived = transcript([entry,{sessionId:old,type:'queue-operation'}]);
+  writeFileSync(path,archived);
+  const afterUpgrade = await send('after-upgrade','next user request');
+  const renewed = f.tasks.thread(afterUpgrade);
+  assert.ok(renewed && renewed !== old);
+  assert.equal(afterUpgrade.workstreamId,first.workstreamId);
+  assert.equal(readFileSync(path,'utf8'),archived);
+  const failed = await send('rejected','over limit','failed');
+  assert.equal(failed.error,'claude_context_limit');
+  assert.equal(f.tasks.thread(failed),undefined);
+  assert.ok(f.deliveries.some(text=>text.includes('模型上下文上限')));
+  assert.ok(f.deliveries.every(text=>!text.includes('private upstream')));
+  const last = await send('after-error','continue here');
+  assert.notEqual(f.tasks.thread(last),renewed);
+  const calls = readFileSync(trace,'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(calls.map(row=>row.resume),[false,true,false,true,false]);
+  assert.ok(calls[2].history.some((row:{request:string;result:string})=>row.request==='old topic' && row.result==='Visible answer'));
+  assert.equal(last.workstreamId,first.workstreamId);
 });
 
 test('Claude-only memory extraction writes context used by both executors', async t => {
@@ -794,7 +916,8 @@ test('stale card cannot cancel a terminal worker before task archival', async t 
   const out=f.store.db.prepare("SELECT * FROM outbox WHERE inboxKey='a' AND kind='progress'").get() as any;
   const cards=new Cards(f.store);cards.prepare(out);
   f.store.db.prepare('UPDATE outbox SET platformId=? WHERE id=?').run('platform',out.id);
-  const token=f.store.db.prepare("SELECT token FROM card_actions WHERE outboxId=? AND action='cancel'").get(out.id)!.token;
+  // A still-visible card issued by an older receiver may carry a cancel token.
+  const token=f.store.db.prepare("UPDATE card_actions SET action='cancel' WHERE outboxId=? AND action='details' RETURNING token").get(out.id)!.token;
   const event={operator:{open_id:'alice'},context:{open_chat_id:'chat',open_message_id:'platform'},action:{value:{namo:String(token)}}};
   writeFileSync(join(f.project,'release'),'release');await wait(()=>f.job().state==='completed');
   for(const state of ['completed','failed','lost','reviewed']) {

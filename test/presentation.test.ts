@@ -53,7 +53,7 @@ test('long task gets a compact progress card and a separate visible answer', asy
   await waitFor(hold.started); assert.equal(f.cards.length, 0);
   f.age('slow'); await f.engine.pump(); await waitFor(() => f.cards.length === 1);
   const visible = JSON.stringify(f.cards[0]);
-  assert.match(visible, /进行中/); assert.match(visible, /停止任务/);
+  assert.match(visible, /进行中/); assert.match(visible, /查看执行记录/); assert.doesNotMatch(visible, /停止任务/);
   assert.doesNotMatch(visible, /N-[A-F0-9]{12}|W-[A-F0-9]{12}|输入版本|接收记录|\/amend/);
   hold.finish(); await waitFor(() => f.store.get('slow')?.state === 'replied');
   await f.engine.pump(); assert.equal(f.cards.length, 2); assert.deepEqual(f.texts, []);
@@ -359,6 +359,11 @@ test('viewing details repeatedly does not stop shared progress updates or repeat
   const initial=cards.prepare(output) as any;assert.equal(initial.config.update_multi,true);f.store.sending(output.id);f.store.sent(output.id,'card-id');
   const token=f.store.db.prepare("SELECT token FROM card_actions WHERE action='details'").get()!.token;
   const event={operator:{open_id:'alice'},context:{open_chat_id:'chat',open_message_id:'card-id'},action:{value:{namo:String(token)}}};
+  // Simulate a progress card sent before the text-link layout shipped.
+  initial.body.elements = [initial.body.elements[0], ...['查看执行记录','停止任务'].map(label=>({
+    tag:'button',text:{tag:'plain_text',content:label},type:'default',
+  }))];
+  f.store.db.prepare('UPDATE outbox SET payload=? WHERE id=?').run(JSON.stringify(initial),output.id);
   const patches:any[]=[];const feedback=new Feedback(f.store,{async send(){throw Error('no new card');},async updateCard(id,card){assert.equal(id,'card-id');patches.push(card);}});
   await feedback.tick({cadenceMs:0,heartbeatMs:0});cards.accept(event);cards.accept(event);
   f.store.db.prepare('UPDATE tasks SET startedAt=startedAt-5000 WHERE id=?').run(f.task.id);
@@ -371,6 +376,14 @@ test('viewing details repeatedly does not stop shared progress updates or repeat
   f.store.sent(result.id, 'result-id');
   await feedback.tick({cadenceMs:0,heartbeatMs:0});
   assert.equal(patches.length,3);for(const patch of patches)assert.equal(patch.config.update_multi,true);
+  for(const patch of patches){
+    const last=patch.body.elements.at(-1);
+    assert.equal(last.tag,'column_set');
+    const [column]=last.columns, [button]=column.elements;
+    assert.equal(column.width,'auto');assert.equal(button.type,'primary_text');
+    assert.deepEqual(button.behaviors,[{type:'callback',value:{namo:token}}]);
+    assert.doesNotMatch(JSON.stringify(patch),/停止任务/);
+  }
   assert.match(JSON.stringify(patches[2]), /回复已发出/);
   assert.doesNotMatch(JSON.stringify(patches[2]), /done/);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind LIKE 'card-status:%'").get()?.n,1);
@@ -429,7 +442,8 @@ test('v2 result controls preserve the authorized callback token',t=>{
   const f=replyFormatFixture(t);
   const card=renderTaskCard(f.task,'**Result**: `code`','result',0,[{action:'details',token:'opaque-test-token'}]) as any;
   assert.equal(card.schema,'2.0');assert.equal(card.elements,undefined);
-  const button=card.body.elements.find((e:any)=>e.tag==='button');
+  const column=card.body.elements.at(-1).columns[0], [button]=column.elements;
+  assert.equal(column.width,'auto');assert.equal(button.type,'primary_text');assert.equal(button.size,'tiny');
   assert.deepEqual(button.behaviors,[{type:'callback',value:{namo:'opaque-test-token'}}]);
   assert.equal(button.value,undefined);assert.ok(!card.body.elements.some((e:any)=>e.tag==='action'));
 });

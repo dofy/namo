@@ -56,7 +56,8 @@ async function main(): Promise<void> {
     if (!claimed) return;
     const run = store.db.prepare('SELECT taskId FROM task_runs WHERE id=?').get(runId)!;
     const task = tasks.get(String(run.taskId))!;
-    let result: RunResult | undefined, error: string | undefined;
+    const materialReply = task.inboxKey.startsWith('material-reply:');
+    let result: RunResult | undefined, error: string | undefined, resumedThread: string | undefined;
     try {
       const snapshot = mode === '--snapshot' ? await readWorkerSnapshot() : undefined;
       const config: Config = snapshot === undefined ? loadConfig(file) : JSON.parse(snapshot);
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
         || task.policyHash !== selectedPolicyHash(effectiveConfig, selection) || realpathSync(task.cwd) !== task.cwd) throw new RuntimeError('task_configuration_changed');
       const redact = makeRedactor(runtimeSecrets(config));
       const egoBin=join(homedir(),'.local','bin','ego-browser');
-      const browserEligible=process.platform==='darwin' && existsSync(egoBin) && message.envelope?.chatType==='p2p'
+      const browserEligible=!materialReply && process.platform==='darwin' && existsSync(egoBin) && message.envelope?.chatType==='p2p'
         && message.envelope.kind==='instruction' && config.feishu.allowedUserIds.includes(message.senderId)
         && !message.key.startsWith('schedule:') && config.codex.networkAccess===true;
       const browser=browserEligible ? new EgoBrowserPrototype(egoExecute(egoBin)) : undefined;
@@ -121,12 +122,13 @@ async function main(): Promise<void> {
         } catch { storageFailed = true; abort.abort('storage_failed'); }
       }, 200);
       assertMcpDelivery(store,current,task);
-      const raw = await runtimeFor(effectiveConfig, selection).run({ taskId: task.id, runId,
+      resumedThread = materialReply ? undefined : tasks.thread(task);
+      const raw = await runtimeFor(effectiveConfig, selection).run({ taskId: task.id, runId, materialReply,
         model: tasks.model(task.id),
         onModel: model => write(() => tasks.freezeDefaultModel(task.id, model)),
         onRuntimeModel: model => write(() => tasks.recordRuntimeModel(runId, model)),
         cwd: task.cwd, prompt: runnerJob(store, runId)!.prompt, images:loadRunImages(store,config.dataDir,runId),
-        threadId: tasks.thread(task), signal: abort.signal,
+        threadId: resumedThread, signal: abort.signal,
         onProcess: pid => write(() => { store.db.prepare('UPDATE runner_jobs SET runtimePid=? WHERE runId=?').run(pid, runId); runnerEvent(store, runId, 'runtime_started'); }),
         onThread: thread => write(() => {
           if (selection.adapter === 'codex' && !new Waits(store).resume(task))
@@ -221,8 +223,10 @@ async function main(): Promise<void> {
     if (storageFailed) error = 'runner_storage_error';
     write(() => {
       if (store.get(task.inboxKey)?.cancelRequested) error = 'cancelled';
+      if (error === 'claude_context_limit' && resumedThread)
+        tasks.refreshNativeSession(tasks.sessionKey(task), resumedThread);
       if (error) new Waits(store).close(task.id, error === 'cancelled');
-      if (!error) tasks.finishRefresh(task);
+      if (!error && !materialReply) tasks.finishRefresh(task);
       evidence?.finish(!error);
       store.db.prepare('UPDATE runner_jobs SET state=?,result=?,error=?,updatedAt=? WHERE runId=?')
         .run(error ? 'failed' : 'completed', error ? null : JSON.stringify(result), error ?? null, Date.now(), runId);

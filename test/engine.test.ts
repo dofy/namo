@@ -185,14 +185,14 @@ test('natural control operations use real ownership, durable delivery and scoped
 });
 
 
-test('an unambiguous natural stop interrupts a running task without waiting in its queue',async t=>{
+for (const stopMessage of ['停止','请停止当前任务']) test(`"${stopMessage}" interrupts a running task without waiting in its queue`,async t=>{
  const dir=mkdtempSync(join(tmpdir(),'namo-stop-natural-')),store=new Store(join(dir,'db'));let started=0;
  const engine=new Engine(store,{run(r){started++;return new Promise((_resolve,reject)=>r.signal.addEventListener('abort',()=>reject(new RuntimeError('cancelled')),{once:true}));}},
   {async send(_c,_text,id){return id;}},{dataDir:dir,concurrency:1});
  t.after(async()=>{await engine.stop();store.close();rmSync(dir,{recursive:true,force:true});});
  engine.start();engine.accept(msg('work'));await wait(()=>started===1);
- engine.accept(msg('stop','chat','请停止当前任务'));await wait(()=>new Tasks(store).get(store.get('work')!.taskId!)?.state==='cancelled');
- assert.equal(started,1);assert.equal(store.get('stop')?.text,'请停止当前任务');
+ engine.accept(msg('stop','chat',stopMessage));await wait(()=>new Tasks(store).get(store.get('work')!.taskId!)?.state==='cancelled');
+ assert.equal(started,1);assert.equal(store.get('stop')?.text,stopMessage);
  assert.equal(new Tasks(store).get(store.get('work')!.taskId!)?.state,'cancelled');
 });
 
