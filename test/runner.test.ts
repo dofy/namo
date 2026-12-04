@@ -916,7 +916,8 @@ test('stale card cannot cancel a terminal worker before task archival', async t 
   const out=f.store.db.prepare("SELECT * FROM outbox WHERE inboxKey='a' AND kind='progress'").get() as any;
   const cards=new Cards(f.store);cards.prepare(out);
   f.store.db.prepare('UPDATE outbox SET platformId=? WHERE id=?').run('platform',out.id);
-  const token=f.store.db.prepare("SELECT token FROM card_actions WHERE outboxId=? AND action='cancel'").get(out.id)!.token;
+  // A still-visible card issued by an older receiver may carry a cancel token.
+  const token=f.store.db.prepare("UPDATE card_actions SET action='cancel' WHERE outboxId=? AND action='details' RETURNING token").get(out.id)!.token;
   const event={operator:{open_id:'alice'},context:{open_chat_id:'chat',open_message_id:'platform'},action:{value:{namo:String(token)}}};
   writeFileSync(join(f.project,'release'),'release');await wait(()=>f.job().state==='completed');
   for(const state of ['completed','failed','lost','reviewed']) {

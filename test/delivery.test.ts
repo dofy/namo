@@ -340,9 +340,8 @@ test('task delivery sends visible results independently of the progress card', a
       assert.equal(config.summary.content, '已完成 · 完成这项任务');
       assert.match(json, sendError === 'unknown' ? /回复投递待核对/ : /回复已发出/);
       assert.doesNotMatch(json, /完整结果|回复（续）|看详情/);
-      const { elements } = (card as { body: { elements: { tag: string; expanded?: boolean; header?: { title: { content: string } } }[] } }).body;
-      assert.deepEqual(elements.filter(element => element.tag === 'collapsible_panel')
-        .map(element => [element.header?.title.content, element.expanded]), [['看过程', false]]);
+      assert.doesNotMatch(json, /collapsible_panel/);
+      assert.match(json, /查看执行记录/);
     }
   });
 });

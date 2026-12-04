@@ -1207,7 +1207,7 @@ export const english = {
   "settings.messageMentionsTitle": "Respond to mentions only",
   "settings.messageMentionsDescription": "Require an @mention in group chats; direct messages are unaffected.",
   "settings.messageCardsTitle": "Task cards",
-  "settings.messageCardsDescription": "Show tasks in cards with actions to view details or stop a task.",
+  "settings.messageCardsDescription": "Show task progress and execution records in cards.",
   "settings.messageReactionsTitle": "Message reactions",
   "settings.messageReactionsDescription": "React when a task arrives so you know it has been received.",
   "settings.messageProgressTitle": "Progress updates",

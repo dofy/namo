@@ -1208,7 +1208,7 @@ export const chinese = {
   "settings.messageMentionsTitle": "仅在 @ 时响应",
   "settings.messageMentionsDescription": "群聊中需要 @ 机器人才能触发，私聊不受影响。",
   "settings.messageCardsTitle": "任务卡片",
-  "settings.messageCardsDescription": "使用卡片展示任务，并提供查看详情、停止等操作。",
+  "settings.messageCardsDescription": "用卡片展示任务进度和执行记录。",
   "settings.messageReactionsTitle": "表情回应",
   "settings.messageReactionsDescription": "收到任务后添加表情回应，让你知道消息已被接收。",
   "settings.messageProgressTitle": "进度更新",

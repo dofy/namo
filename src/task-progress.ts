@@ -1,7 +1,7 @@
 import type { Store } from './store.js';
 import type { Task } from './tasks.js';
 import { readProgress, progressTotals, type PublicProgress } from './public-progress.js';
-import { readEvidence } from './evidence.js';
+import { readEvidence, recentEvidenceLines } from './evidence.js';
 
 export type ActivityPhase = 'connecting' | 'working' | 'command' | 'file' | 'tool' | 'answering';
 const labels: Record<string, string> = { queued:'排队中', connecting:'正在连接执行器', working:'正在处理', command:'正在运行命令', file:'正在修改文件', tool:'正在调用工具', answering:'正在整理回复', waiting:'等待你补充', succeeded:'已完成', failed:'执行失败', cancelled:'已停止', interrupted:'运行中断', needs_attention:'需要核对', lost:'执行器失联', finishing:'执行已结束，正在整理回复', execution_failed:'执行未完成，正在整理结果' };
@@ -33,7 +33,9 @@ export function progressState(store: Store, task: Task, now = Date.now(), timeZo
     ...(terminal&&task.finishedAt?[`**结束时间**：${stamp(task.finishedAt)}`]:[]),`本地时间 · ${timeZone}`];
   if(terminal){
     const totals=progressTotals(store,task.id),plan=totals.plan;
-    return {phase,label,terminal,revision,totals,steps:totals.steps,recent:activityLines(progress),notes:[],content:[`**${label} · 总用时：${elapsed}**`,times.join('\n'),
+    const activity = activityLines(progress);
+    const recent = totals.steps?.length || activity.length ? activity : recentEvidenceLines(store, task.id);
+    return {phase,label,terminal,revision,totals,steps:totals.steps,recent,notes:[],content:[`**${label} · 总用时：${elapsed}**`,times.join('\n'),
       '**执行统计**',
       plan?`📋 计划步骤：${plan.completed} / ${plan.total} 已完成（模型计划）`:'📋 计划步骤：未提供结构化计划',
       `🔧 已记录工具步骤：${totals.total} 次${totals.limited?'（记录有限）':''}`,

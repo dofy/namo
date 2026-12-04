@@ -239,7 +239,7 @@ export class Engine {
       } else if(pushAction) {
         const action=['查看','查询'].includes(pushAction[1])?'status':pushAction[1]==='拒绝'?'reject':'approve';
         m={...m,text:`/push-${action} ${pushAction[2]}${action==='approve'?' --confirm':''}`};
-      } else if(stop || all) {
+      } else if(text==='停止' || stop || all) {
         const pending=this.tasks.pending(m).filter(t=>t.scopeKey===scopeOf(m));
         if(!all && !stop?.[1] && pending.length>1) {if(this.store.claim(m.key))this.store.finish(m.key,'有多个未完成任务，请说明要停止哪一个。');return true;}
         m={...m,text:`/cancel${stop?.[1]?` ${stop[1]}`:''}`};
@@ -612,7 +612,7 @@ export class Engine {
       const category=error instanceof RuntimeError && ['schema','rate_limit','quota','authentication','other'].includes(error.detail??'')?error.detail:undefined;this.log('control_classification_failed',{code,...(category?{category}:{})});
       this.store.transaction(()=>{const m=this.store.get(message.key);if(m?.state==='queued'&&!m.taskId){
         this.store.db.prepare('DELETE FROM settings WHERE key=?').run(`control-classify:${message.key}`);
-        this.store.addOutput(m.key,'control-classification-notice','暂时无法安全识别这条消息是否为控制请求，已保留并按普通任务排队；如需停止当前任务，也可以点击任务卡片上的停止按钮。');
+        this.store.addOutput(m.key,'control-classification-notice','这条消息已按普通任务排队。如需停止当前任务，请单独发送“停止”。');
         this.route(m,true);
       }});
     }).catch(()=>{if(!this.stopped)this.fatal('control_storage_error');}).finally(()=>{this.controlRunning=undefined;this.controlAbort=undefined;void this.pump();});
