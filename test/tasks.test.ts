@@ -64,6 +64,62 @@ test('materials wait without inference, keep ownership and scope, and join one e
   assert.equal(store.get('material')?.state, 'linked'); assert.equal(store.get('other')?.state, 'material');
 });
 
+function upload(key: string, type = 'sticker', scope = 'chat'): Incoming {
+  const m = msg(key, '', scope);
+  Object.assign(m.envelope!, { kind: 'material', type, chatType: 'p2p', materials: [{ type }] });
+  return m;
+}
+
+test('idle direct uploads produce one contextual reply and remain available for explicit follow-up', async t => {
+  const requests: RunRequest[] = [];
+  const f = setup(t, { async run(r) {
+    requests.push(r);
+    r.onThread(r.materialReply ? 'ephemeral' : 'ordinary-thread');
+    return result;
+  } });
+  f.engine.start();
+  f.engine.accept(msg('prior', '聊聊周末的野餐'));
+  await wait(() => f.store.get('prior')?.state === 'replied');
+  f.engine.accept(upload('first'));
+  f.engine.accept(upload('second'));
+  f.engine.accept(upload('other-topic', 'file', 'another-topic'));
+  f.store.db.prepare('UPDATE inbox SET createdAt=createdAt-21000 WHERE key=?').run('first');
+  await f.engine.pump();
+  assert.equal(requests.length, 1);
+  f.store.db.prepare('UPDATE inbox SET createdAt=createdAt-21000 WHERE key=?').run('second');
+  await wait(() => f.store.get('material-reply:second')?.state === 'replied');
+  const preview = requests[1], prompt = JSON.parse(preview.prompt);
+  assert.equal(preview.materialReply, true);
+  assert.equal(preview.threadId, undefined);
+  assert.equal(prompt.output_delivery, undefined);
+  assert.deepEqual(prompt.material_context.map((m:MaterialExpansion) => m.source.messageId), ['first','second']);
+  assert.deepEqual(prompt.task.recent_conversation, [{request:'聊聊周末的野餐',reply:'answer'}]);
+  assert.equal(f.tasks.thread(f.tasks.get(f.store.get('prior')!.taskId!)!), 'ordinary-thread');
+  const outputs = f.store.db.prepare("SELECT kind,route FROM outbox WHERE inboxKey IN ('first','second','material-reply:second')").all();
+  assert.deepEqual(outputs.map(row => [row.kind,JSON.parse(String(row.route)).messageId]), [['result','second']]);
+  assert.equal(f.store.get('other-topic')?.state, 'material');
+  const follow = msg('follow', '数一下刚才发了几个表情');
+  follow.envelope!.parentId = 'second';
+  f.engine.accept(follow);
+  await wait(() => f.store.get('follow')?.state === 'replied');
+  assert.equal(requests[2].materialReply, false);
+  assert.equal(f.store.get('first')?.taskId, f.store.get('follow')?.taskId);
+  assert.equal(f.store.get('second')?.state, 'linked');
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE inboxKey LIKE 'material-reply:%'").get()?.n, 1);
+});
+
+test('an explicit instruction during the grace period consumes the upload without an automatic reply', async t => {
+  const f = setup(t);
+  f.engine.accept(upload('image', 'image'));
+  f.engine.accept(msg('instruction', '看看这张图片'));
+  f.store.db.prepare('UPDATE inbox SET createdAt=createdAt-21000 WHERE key=?').run('image');
+  f.engine.start();
+  await wait(() => f.store.get('instruction')?.state === 'replied');
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.store.get('image')?.state, 'linked');
+  assert.equal(f.store.get('material-reply:image'), undefined);
+});
+
 test('expired materials are retained and produce one notice without opening a task', t => {
   const { store, tasks, engine } = setup(t); engine.accept(msg('m', '/material /cancel'));
   store.db.prepare('UPDATE inbox SET materialUntil=0 WHERE key=?').run('m'); tasks.expireMaterials(); tasks.expireMaterials();

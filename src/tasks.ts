@@ -18,6 +18,9 @@ export interface Revision { inboxKey: string; text: string; version: number; dis
 export const scopeOf = (m: Incoming) => m.envelope?.scopeKey ?? m.chatKey;
 export const silentGroupMaterial = (m: Incoming) => m.envelope?.kind === 'material'
   && m.envelope.chatType === 'group' && !m.envelope.mentionedBot;
+export const conversationalMaterial = (m: Incoming) => m.envelope?.kind === 'material'
+  && !silentGroupMaterial(m) && !m.text.trim() && !!m.envelope.materials.length
+  && (m.envelope.chatType === 'p2p' || m.envelope.mentionedBot);
 export const sessionKey = (w: string) => `workstream:${w}`;
 export const toolSessionKey = (threadId: string) => `control-tools-v5-thread:${threadId}`;
 export const PROGRESS_DELAY_MS = 200;
@@ -39,17 +42,22 @@ export class Tasks {
     const w=this.binding(m); if(!w)return false;
     const key=agentSessionKey(w.id,this.selection(w.id)), thread=this.store.thread(key);
     if(!thread)return false;
-    this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-      .run(`session-refresh:${key}`,JSON.stringify({before:Date.now(),previousThread:thread}));
-    this.store.clearThread(key); return true;
+    return this.refreshNativeSession(key, thread);
+  }
+  refreshNativeSession(key: string, expectedThread: string): boolean {
+    return this.store.transaction(() => {
+      if (this.store.thread(key) !== expectedThread) return false;
+      this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run(`session-refresh:${key}`, JSON.stringify({before:Date.now(), previousThread:expectedThread}));
+      this.store.clearThread(key);
+      return true;
+    });
   }
   upgradeToolSession(t:Task):void {
     if (this.selection(t.id)?.adapter === 'claude') return;
     const key=this.sessionKey(t), thread=this.store.thread(key);
     if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread))) return;
-    this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-      .run(`session-refresh:${key}`,JSON.stringify({before:Date.now(),previousThread:thread}));
-    this.store.clearThread(key);
+    this.refreshNativeSession(key, thread);
   }
   refreshContext(t: Task): unknown[] {
     const marker=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(this.refreshKey(t));
@@ -83,7 +91,7 @@ export class Tasks {
   }
   referenceMaterial(m: Incoming): Inbox | undefined {
     if (!m.envelope?.parentId) return;
-    const material = this.store.decode(this.store.db.prepare("SELECT * FROM inbox WHERE messageId=? AND chatKey=? AND senderId=? AND state='material' AND materialUntil>=?")
+    const material = this.store.decode(this.store.db.prepare("SELECT * FROM inbox WHERE messageId=? AND chatKey=? AND senderId=? AND state IN ('material','material_previewed') AND materialUntil>=?")
       .get(m.envelope.parentId, m.chatKey, m.senderId, Date.now()));
     return material && scopeOf(material) === scopeOf(m) ? material : undefined;
   }
@@ -208,7 +216,7 @@ export class Tasks {
       if (model !== undefined) this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run(`task-model:${tid}`, JSON.stringify(model));
       this.store.db.prepare("INSERT INTO task_messages(taskId,inboxKey,role,version) VALUES(?,?,'instruction',1)").run(tid, m.key);
       this.store.db.prepare('UPDATE inbox SET taskId=? WHERE key=?').run(tid, m.key);
-      const materials = scheduleKey ? [] : this.store.db.prepare(`SELECT key FROM inbox WHERE state='material' AND chatKey=? AND senderId=? AND materialUntil>=? ORDER BY seq`)
+      const materials = scheduleKey || m.envelope?.materialReplySources ? [] : this.store.db.prepare(`SELECT key FROM inbox WHERE state IN ('material','material_previewed') AND chatKey=? AND senderId=? AND materialUntil>=? ORDER BY seq`)
         .all(m.chatKey, m.senderId, Date.now()) as { key: string }[];
       for (const material of materials) {
         const item = this.store.get(material.key)!;
@@ -223,7 +231,7 @@ export class Tasks {
     });
   }
   material(m: Incoming, workspace: WorkspaceBinding): void {
-    const pending = this.store.db.prepare("SELECT * FROM inbox WHERE chatKey=? AND senderId=? AND state='material'").all(m.chatKey, m.senderId);
+    const pending = this.store.db.prepare("SELECT * FROM inbox WHERE chatKey=? AND senderId=? AND state IN ('material','material_previewed')").all(m.chatKey, m.senderId);
     const silent = silentGroupMaterial(m);
     if (pending.filter(row => scopeOf(this.store.decode(row)!) === scopeOf(m)).length >= 30) {
       if (!silent) throw new TaskInputError('同一话题最多暂存 30 条材料，请先处理或等待过期；本条尚未加入材料。');
@@ -232,15 +240,15 @@ export class Tasks {
     }
     this.store.db.prepare("UPDATE inbox SET state='material',materialUntil=? WHERE key=?").run(Date.now() + 600_000, m.key);
     this.store.db.prepare('INSERT INTO settings VALUES(?,?)').run(`material-binding:${m.key}`, JSON.stringify(workspace));
-    if (!silent) this.store.addOutput(m.key, 'progress', '材料已保存，尚未开工。请在同一话题发送处理说明；10 分钟后未收到说明只提醒，不自动执行。附件内容可能尚未解析。');
+    if (!silent && !conversationalMaterial(m)) this.store.addOutput(m.key, 'progress', '材料已保存，尚未开工。请在同一话题发送处理说明；10 分钟后未收到说明只提醒，不自动执行。附件内容可能尚未解析。');
   }
   expireMaterials(): void {
     this.store.transaction(() => {
-      const rows = this.store.db.prepare("SELECT * FROM inbox WHERE state='material' AND materialUntil<?").all(Date.now());
+      const rows = this.store.db.prepare("SELECT * FROM inbox WHERE state IN ('material','material_previewed') AND materialUntil<?").all(Date.now());
       for (const row of rows) {
         const material = this.store.decode(row)!;
-        this.store.db.prepare("UPDATE inbox SET state='material_expired' WHERE key=? AND state='material'").run(material.key);
-        if (!silentGroupMaterial(material)) {
+        this.store.db.prepare("UPDATE inbox SET state='material_expired' WHERE key=? AND state IN ('material','material_previewed')").run(material.key);
+        if (!silentGroupMaterial(material) && !conversationalMaterial(material)) {
           this.store.addOutput(material.key, 'notice', '这份材料尚无处理说明，未执行任务。需要使用时请重新提交材料和要求；历史记录仍保留。');
         }
       }

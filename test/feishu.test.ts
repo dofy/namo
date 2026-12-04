@@ -97,6 +97,16 @@ test('malformed content and rich text cannot poison the receiver callback', () =
   }
 });
 
+test('a rich post containing only a bot mention and image is a bare upload', () => {
+  const e = event();
+  e.message!.message_type = 'post';
+  e.message!.content = JSON.stringify({content:[[{tag:'at',user_id:'ou_bot'},{tag:'img',image_key:'photo'}]]});
+  const upload = normalizeEvent(e, config, 'ou_bot')!;
+  assert.equal(upload.text, '');
+  assert.equal(upload.envelope?.kind, 'material');
+  assert.equal(upload.envelope?.mentionedBot, true);
+});
+
 test('rich text keeps inline resources and the top-level attachment zone', () => {
   const e = event(); e.message!.message_type = 'post';
   e.message!.content = JSON.stringify({ files: [{ file_key: 'archive', file_name: 'data.zip' }, { key: 'archive' }, { file_key: 'folder', is_folder: true }],

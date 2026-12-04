@@ -51,6 +51,11 @@ const TYPES: Readonly<Record<string, TypeInfo>> = Object.freeze({
   '.jpeg': Object.freeze({ kind: 'image', mime: 'image/jpeg', platformFileType: 'stream' }),
   '.gif': Object.freeze({ kind: 'image', mime: 'image/gif', platformFileType: 'stream' }),
   '.webp': Object.freeze({ kind: 'image', mime: 'image/webp', platformFileType: 'stream' }),
+  '.bmp': Object.freeze({ kind: 'image', mime: 'image/bmp', platformFileType: 'stream' }),
+  '.ico': Object.freeze({ kind: 'image', mime: 'image/x-icon', platformFileType: 'stream' }),
+  '.tif': Object.freeze({ kind: 'image', mime: 'image/tiff', platformFileType: 'stream' }),
+  '.tiff': Object.freeze({ kind: 'image', mime: 'image/tiff', platformFileType: 'stream' }),
+  '.heic': Object.freeze({ kind: 'image', mime: 'image/heic', platformFileType: 'stream' }),
 });
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
@@ -101,6 +106,17 @@ function signatureMatches(type: TypeInfo, ext: string, bytes: Buffer): boolean {
   if (ext === '.gif') return bytes.subarray(0, 6).toString('ascii') === 'GIF87a' || bytes.subarray(0, 6).toString('ascii') === 'GIF89a';
   if (ext === '.webp') return bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
     && bytes.subarray(8, 12).toString('ascii') === 'WEBP';
+  if (ext === '.bmp') return bytes.length >= 14 && bytes.subarray(0, 2).toString('ascii') === 'BM';
+  if (ext === '.ico') return bytes.length >= 6 && bytes.readUInt32LE(0) === 0x00010000 && bytes.readUInt16LE(4) > 0;
+  if (ext === '.tif' || ext === '.tiff') return bytes.length >= 8 && (bytes.readUInt32LE(0) === 0x002a4949 || bytes.readUInt32BE(0) === 0x4d4d002a);
+  if (ext === '.heic') {
+    if (bytes.length < 16 || bytes.subarray(4, 8).toString('ascii') !== 'ftyp') return false;
+    const end = Math.min(bytes.readUInt32BE(0), bytes.length, 1024);
+    for (let offset = 8; offset + 4 <= end; offset += 4) {
+      if (offset !== 12 && /^(?:heic|heix|hevc|hevx)$/.test(bytes.subarray(offset, offset + 4).toString('ascii'))) return true;
+    }
+    return false;
+  }
   return type.kind === 'file';
 }
 
@@ -155,7 +171,7 @@ class PreparedArtifactValue implements PreparedArtifact {
  * This function performs no network access and does not send anything.
  */
 export function prepareArtifact(request: ArtifactRequest, authorization: ArtifactAuthorization,
-  options: Partial<ArtifactLimits> = {}): PreparedArtifact {
+  { rejectHardLinks = false, ...options }: Partial<ArtifactLimits> & { rejectHardLinks?: boolean } = {}): PreparedArtifact {
   const limits = configuredLimits(options);
   if (![request.taskId, request.ownerId, request.chatId].every(validIdentity)) throw new ArtifactError('invalid_artifact_binding');
   if (!sameBinding(request, authorization)) throw new ArtifactError('artifact_not_authorized');
@@ -206,11 +222,13 @@ export function prepareArtifact(request: ArtifactRequest, authorization: Artifac
     fd = openSync(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     before = fstatSync(fd);
     if (!before.isFile()) throw new ArtifactError('artifact_not_file');
+    if (rejectHardLinks && before.nlink !== 1) throw new ArtifactError('artifact_hardlink_denied');
     if (before.size <= 0) throw new ArtifactError('artifact_empty');
     if (before.size > limits.maxBytes) throw new ArtifactError('artifact_size_limit');
     payload = readFileSync(fd);
     const after = fstatSync(fd);
-    if (!statIdentity(before, after) || payload.byteLength !== before.size) throw new ArtifactError('artifact_changed_during_read');
+    if (!statIdentity(before, after) || payload.byteLength !== before.size || rejectHardLinks && after.nlink !== 1)
+      throw new ArtifactError('artifact_changed_during_read');
   } catch (error) {
     if (error instanceof ArtifactError) throw error;
     throw new ArtifactError('artifact_read_failed');

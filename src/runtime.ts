@@ -7,6 +7,7 @@ import { PR_REVIEW_TOOL, PR_REVIEW_INSTRUCTIONS, REVIEW_RESPONSE_STYLE } from '.
 import { MCP_TOOL, MCP_INSTRUCTIONS } from './mcp-connections.js';
 import { GITHUB_API_TOOL, GITHUB_API_INSTRUCTIONS } from './github-api.js';
 import { RuntimeError, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult, type WaitRequest, type WaitResult } from './runtime-contract.js';
+import { replyToMaterial } from './memory-extractor.js';
 import { connectCodex } from './codex-connection.js';
 import { isWaitToolItem, isEffectfulItem, itemSettled } from './codex-items.js';
 import { stageGeneratedImage } from './generated-images.js';
@@ -104,6 +105,7 @@ export class CodexRuntime implements Runtime {
   async run(r: RunRequest): Promise<RunResult> {
     if (r.signal.aborted) throw new RuntimeError('cancelled');
     mkdirSync(this.config.home, { recursive: true, mode: 0o700 });
+    if (r.materialReply) return replyToMaterial(this.config, r);
     mkdirSync(r.cwd, { recursive: true, mode: 0o700 });
     const rpc = await connectCodex(this.config, r.cwd);
     let timer: NodeJS.Timeout | undefined;

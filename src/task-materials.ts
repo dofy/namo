@@ -165,8 +165,17 @@ export async function taskMaterials(store:Store,task:Task,appId:string,adapter:M
   const limits = configuredLimits(options), deadline = Date.now() + limits.timeoutMs;
   const rows=store.db.prepare(`SELECT i.* FROM task_messages tm JOIN inbox i ON i.key=tm.inboxKey
     WHERE tm.taskId=? AND tm.version<=? ORDER BY i.seq`).all(task.id,task.inputVersion);
+  const messages = rows.map(row => store.decode(row)!);
+  const primary = messages.find(message => message.key === task.inboxKey);
+  for (const key of primary?.envelope?.materialReplySources ?? []) {
+    const source = store.get(key);
+    if (source?.envelope?.kind === 'material' && source.senderId === task.ownerId
+      && source.chatKey === task.chatKey && source.envelope.scopeKey === task.scopeKey) {
+      messages.push(source);
+    }
+  }
   const candidates:Candidate[]=[];
-  for(const row of rows){const message=store.decode(row)!;
+  for(const message of messages){
     for(const [index,descriptor] of (message.envelope?.materials??[]).entries()) candidates.push({
       source:{appId,chatId:message.chatId,ownerId:message.senderId,messageId:message.messageId},descriptor,key:`material:${message.key}:${index}` });
   }

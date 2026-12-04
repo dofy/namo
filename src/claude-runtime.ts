@@ -19,7 +19,7 @@ import type { Config } from './config.js';
 import { verifyImageInput } from './image-inputs.js';
 import { pathsOverlap } from './path-policy.js';
 import { MEMORY_EXTRACTION_INSTRUCTIONS, MEMORY_OUTPUT_SCHEMA } from './memory-extractor.js';
-import { RuntimeError, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
+import { RuntimeError, MATERIAL_REPLY_INSTRUCTIONS, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
 import { codexEnvironment } from './safety.js';
 
 const TODO_TOOL = 'TodoWrite';
@@ -144,24 +144,54 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals): void {
   } catch { /* The group may already have exited. */ }
 }
 
-// Claude can carry a rejected prompt into subsequent requests. Use its native
-// resume checkpoint only when everything after a completed reply consists of
-// rejected turns that never used tools. The on-disk history stays intact.
-function refusalCheckpoint(home: string, cwd: string, sessionId: string): string | undefined {
+function transcriptTail(home: string, cwd: string, sessionId: string, maxBytes: number): string[] {
+  if (!nativeSession.test(sessionId)) return [];
   let fd: number | undefined;
   try {
     const project = realpathSync(cwd).replace(/[^a-zA-Z0-9-]/g, '-');
     const file = join(realpathSync(home), '.claude', 'projects', project, `${sessionId}.jsonl`);
-    if (realpathSync(file) !== file) return;
+    if (realpathSync(file) !== file) return [];
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || !stat.size) return;
-    const bytes = Buffer.allocUnsafe(Math.min(stat.size, maxTranscriptTailBytes));
+    if (!stat.isFile() || !stat.size) return [];
+    const bytes = Buffer.allocUnsafe(Math.min(stat.size, maxBytes));
     const offset = stat.size - bytes.length;
-    if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) return;
+    if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) return [];
     const lines = bytes.toString('utf8').split('\n');
     if (offset) lines.shift();
 
+    return lines;
+  } catch { return []; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function contextLimitMessage(entry: {error?: string; message?: {content?: unknown}}): boolean {
+  return entry.error === 'invalid_request' && Array.isArray(entry.message?.content)
+    && entry.message.content.some(block => block?.type === 'text' && typeof block.text === 'string'
+      && /^prompt is too long\b/i.test(block.text));
+}
+
+// Older receivers only recorded a generic failure. Inspect the most recent native turn
+// so an upgrade can recover those conversations without replaying the failed request.
+export function claudeSessionExceededContext(home: string, cwd: string, sessionId: string): boolean {
+  for (const line of transcriptTail(home, cwd, sessionId, 64 * 1024).reverse()) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry.sessionId !== sessionId || entry.isSidechain === true) continue;
+      if (entry.type === 'assistant') return entry.isApiErrorMessage === true && contextLimitMessage(entry);
+      if (entry.type === 'user' || entry.type === 'system' && entry.subtype === 'compact_boundary') return false;
+    } catch { return false; }
+  }
+  return false;
+}
+
+// Claude can carry a rejected prompt into subsequent requests. Use its native
+// resume checkpoint only when everything after a completed reply consists of
+// rejected turns that never used tools. The on-disk history stays intact.
+function refusalCheckpoint(home: string, cwd: string, sessionId: string): string | undefined {
+  try {
+    const lines = transcriptTail(home, cwd, sessionId, maxTranscriptTailBytes);
     let checkpoint: string | undefined;
     let awaitingReply = false;
     let refused = false;
@@ -193,7 +223,6 @@ function refusalCheckpoint(home: string, cwd: string, sessionId: string): string
     }
     return refused && !awaitingReply ? checkpoint : undefined;
   } catch { /* An unrecognized or missing transcript leaves native resume in control. */ }
-  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 export class ClaudeRuntime implements Runtime {
@@ -221,13 +250,15 @@ export class ClaudeRuntime implements Runtime {
     if (gateway) prepareClaudeHome(this.config.dataDir, this.profile.home);
     else if (!existsSync(this.profile.home) || !privateClaudeHome(this.config.dataDir, this.profile.home))
       throw new RuntimeError('claude_login_required');
-    const threadId = r.threadId ?? randomUUID(), turnId = randomUUID();
+    const isolated = extracting || !!r.materialReply;
+    const resume = isolated ? undefined : r.threadId;
+    const threadId = resume ?? randomUUID(), turnId = randomUUID();
     if (!nativeSession.test(threadId)) throw new RuntimeError('claude_session_invalid');
-    const policy = extracting ? undefined : filePolicy(this.config, this.profile.home, r.cwd);
+    const policy = isolated ? undefined : filePolicy(this.config, this.profile.home, r.cwd);
     const directories = policy?.directories ?? [];
     const commandTools = r.taskId && policy;
     const model = r.model === undefined ? readAgentModel(this.profile) : r.model;
-    const checkpoint = gateway && r.threadId ? refusalCheckpoint(this.profile.home, r.cwd, threadId) : undefined;
+    const checkpoint = gateway && resume ? refusalCheckpoint(this.profile.home, r.cwd, threadId) : undefined;
     const content: unknown[] = [{ type: 'text', text: r.prompt }];
     for (const image of r.images ?? []) {
       const bytes = verifyImageInput(this.config.dataDir, image);
@@ -258,10 +289,10 @@ export class ClaudeRuntime implements Runtime {
       ...(sandbox ? { sandbox } : {}),
     };
     const args = ['--print', '--restricted', '--no-chrome', '--strict-mcp-config',
-      '--permission-mode', extracting || review ? 'dontAsk' : 'acceptEdits', '--permission-prompts', 'none',
+      '--permission-mode', isolated || review ? 'dontAsk' : 'acceptEdits', '--permission-prompts', 'none',
       '--tools', builtIns.join(','), '--settings', JSON.stringify(settings),
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-      r.threadId ? '--resume' : '--session-id', threadId];
+      resume ? '--resume' : '--session-id', threadId];
     const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
     if (bridge) {
       args.push('--disable-slash-commands', '--system-prompt-snapshot', 'off', '--mcp-config', bridge.configFile,
@@ -273,15 +304,15 @@ export class ClaudeRuntime implements Runtime {
     if (checkpoint) args.push('--resume-session-at', checkpoint);
     if (model) args.push('--model', model);
     if (directories.length && !review) args.push('--add-dir', ...directories);
-    if (extracting) args.push('--no-session-persistence', '--disable-slash-commands', '--system-prompt', memorySystemPrompt);
+    if (isolated) args.push('--no-session-persistence', '--disable-slash-commands', '--system-prompt', extracting ? memorySystemPrompt : MATERIAL_REPLY_INSTRUCTIONS);
     const result = new Promise<RunResult>((resolve, reject) => {
       const env = claudeEnvironment(this.profile.home, gateway);
       if (reportTodos) {
         env.CLAUDE_CODE_ENABLE_TASKS = '0';
         env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
       }
-      if (extracting || bridge) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-      if (bridge) {
+      if (isolated || bridge) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+      if (isolated || bridge) {
         env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
         env.CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME = '1';
         env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
@@ -298,7 +329,7 @@ export class ClaudeRuntime implements Runtime {
       const commands = new Map<string, NonNullable<ReturnType<typeof evidenceItem>>>();
       const pendingTodos = new Map<string, PublicPlanStep[]>();
       let buffered = '', result: { text: string; failed: boolean } | undefined;
-      let refused = false;
+      let refused = false, contextLimit = false;
       let failure: RuntimeError | undefined, killTimer: NodeJS.Timeout | undefined;
       const stop = (error: RuntimeError) => {
         if (failure) return;
@@ -346,9 +377,11 @@ export class ClaudeRuntime implements Runtime {
         } else if (event.type === 'assistant') {
           // The CLI surfaces streaming refusals here even when its result envelope calls them invalid requests.
           if (event.message?.stop_reason === 'refusal') refused = true;
+          if (event.session_id === threadId && !event.parent_tool_use_id && !event.isReplay)
+            contextLimit = contextLimitMessage(event);
           const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
           const tool = blocks.some((item: { type?: string } | null) => item?.type === 'tool_use' || item?.type === 'server_tool_use');
-          if (extracting && tool) throw new RuntimeError('memory_extraction_tool_rejected');
+          if (isolated && tool) throw new RuntimeError(extracting ? 'memory_extraction_tool_rejected' : 'material_reply_tool_rejected');
           r.onActivity?.(tool ? 'tool' : 'answering');
           if (reportTodos && !event.isReplay && event.session_id === threadId && !event.parent_tool_use_id) {
             for (const item of blocks) {
@@ -397,9 +430,9 @@ export class ClaudeRuntime implements Runtime {
         try {
           consume(buffered + decoder.end());
           if (refused) throw new RuntimeError('claude_response_refused');
-          if (code !== 0 || !result || result.failed || !result.text.trim()) throw new RuntimeError('claude_turn_failed');
-          r.onThread(threadId);
-          r.onTurn(turnId);
+          if (code !== 0 || !result || result.failed || !result.text.trim())
+            throw new RuntimeError(contextLimit ? 'claude_context_limit' : 'claude_turn_failed');
+          if (!isolated) { r.onThread(threadId); r.onTurn(turnId); }
           const text = review && !review.ready() ? '本轮没有成功读取 Namo 的 PR 审查材料。\n\n' + result.text : result.text;
           resolve({ threadId, turnId, text });
         } catch (error) { reject(error instanceof RuntimeError ? error : new RuntimeError('claude_protocol_failed')); }

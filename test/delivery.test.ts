@@ -546,6 +546,9 @@ test('generated images are queued once and sent as images to the original topic'
       writeFileSync(join(request.cwd,path),bytes);
       return {id,path,sha256:createHash('sha256').update(bytes).digest('hex'),size:bytes.length};
     });
+    const staged = join(request.cwd, JSON.parse(request.prompt).output_delivery.directory);
+    mkdirSync(staged);
+    writeFileSync(join(staged,'official-image-copy.png'),bytes);
     return {text:'generated',threadId:'thread',turnId:'turn',generatedImages:images};
   }};
   const sender:Sender={async send(_c,_t,uuid){return uuid;},async uploadArtifact(){throw Error('expected image upload');},async sendArtifact(){throw Error('expected image message');},
@@ -653,6 +656,8 @@ test('explicit delivery of the same generated image is not sent twice', async t 
   const bytes=Buffer.from([137,80,78,71,13,10,26,10,3]);let images=0,files=0;
   const runtime:Runtime={async run(request){const id=createHash('sha256').update('one').digest('hex'),path=`namo-generated-${request.runId}-${id.slice(0,20)}.png`;
     writeFileSync(join(request.cwd,path),bytes);writeFileSync(join(request.cwd,'answer.png'),bytes);
+    const staged=join(request.cwd,JSON.parse(request.prompt).output_delivery.directory);
+    mkdirSync(staged);writeFileSync(join(staged,'answer.png'),bytes);
     return {text:'done',threadId:'thread',turnId:'turn',generatedImages:[{id,path,sha256:createHash('sha256').update(bytes).digest('hex'),size:bytes.length}]};}};
   const sender:Sender={async send(_c,_t,uuid){return uuid;},async uploadArtifact(){return 'file';},async sendArtifact(){files++;return 'receipt';},
     async uploadImage(){images++;return 'img';},async sendImage(){images++;return 'receipt';}};
@@ -660,6 +665,7 @@ test('explicit delivery of the same generated image is not sent twice', async t 
   t.after(async()=>{await engine.stop();store.close();rmSync(dir,{recursive:true,force:true});});
   engine.start();engine.accept(message('explicit-image',{text:'/run --deliver answer.png -- 生成图片'}));
   await waitFor(()=>files===1);for(let i=0;i<4;i++)await engine.pump();assert.equal(files,1);assert.equal(images,0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) count FROM artifact_deliveries').get()?.count,1);
 });
 
 test('expanded material reaches the runtime prompt and remains explicitly untrusted', async t => {

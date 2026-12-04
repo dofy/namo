@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Config } from '../src/config.js';
 import type { AutoMemoryInput } from '../src/auto-memory.js';
-import { extractConversationMemory, RuntimeError } from '../src/runtime.js';
+import { CodexRuntime, extractConversationMemory, RuntimeError } from '../src/runtime.js';
 import { waitFor } from './helpers.js';
 
 const input: AutoMemoryInput = { ownerId: 'fixture-user', chatKey: 'fixture-dm', chatType: 'p2p', directory: 'fixture-directory', existing: [],
@@ -75,6 +75,25 @@ test('memory extraction uses an ephemeral constrained official-provider turn and
   assert.deepEqual(turn.outputSchema.properties.memories.items.properties.privacy.enum, ['shared', 'private', 'chat']);
   assert.equal(existsSync(join(f.home, 'sessions')), false);
   assert.throws(() => process.kill(spawn.pid, 0), (error: unknown) => (error as NodeJS.ErrnoException).code === 'ESRCH');
+});
+
+test('Codex material replies use the selected model in a fresh toolless turn with the supplied image', async t => {
+  const f = fixture(t);
+  const runtime = new CodexRuntime(f.config);
+  const result = await runtime.run({ materialReply:true, model:'preview-model', cwd:f.home, threadId:'ordinary-thread',
+    prompt:'preview', signal:new AbortController().signal, onThread:assert.fail, onTurn:assert.fail,
+    images:[{id:'image', path:'/fixture/input.png', mime:'image/png', width:2,height:2,bytes:100,sha256:'fixture'}] });
+  const records = f.records();
+  assert.equal(result.threadId,'extract-thread');
+  const thread = records.find(row => row.method === 'thread/start').params;
+  assert.ok(thread.ephemeral && thread.model === 'preview-model');
+  assert.match(thread.developerInstructions,/表情/);
+  assert.notEqual(thread.cwd,f.home);
+  assert.equal(existsSync(thread.cwd),false);
+  assert.ok(records[0].argv.includes('features.shell_tool=false'));
+  const turn = records.find(row => row.method === 'turn/start').params;
+  assert.equal(turn.outputSchema, undefined);
+  assert.deepEqual(turn.input,[{type:'text',text:'preview'},{type:'localImage',path:'/fixture/input.png'}]);
 });
 
 test('memory extractor rejects an attempted tool call and closes its owned process', async t => {

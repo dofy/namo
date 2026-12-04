@@ -18,6 +18,8 @@ export interface Envelope {
   threadId?: string;
   parentId?: string;
   readQuotedMessage?: true;
+  /** Host-created references for a conversational reply to pending materials. */
+  materialReplySources?: string[];
   rootId?: string;
   sentAt?: number;
   materials: Material[];

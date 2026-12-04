@@ -110,13 +110,14 @@ export function normalizeEvent(event: FeishuEvent, config: Config['feishu'], bot
         if (!item || typeof item !== 'object') return '';
         if (item.tag === 'text' || item.tag === 'md') return typeof item.text === 'string' ? item.text : '';
         if (item.tag === 'a') return `${item.text ?? ''} (${item.href ?? ''})`;
-        if (item.tag === 'at') return `[提及 ${item.user_name ?? item.user_id ?? ''}]`;
+        if (item.tag === 'at') return mentioned.length && (item.user_id === botId || mentioned.some(mention => item.user_id === mention.key))
+          ? '' : `[提及 ${item.user_name ?? item.user_id ?? ''}]`;
         const type = item.tag === 'img' ? 'image' : String(item.tag ?? 'unknown').slice(0, 48);
         const resourceKey = type === 'image' ? item.image_key : isFileMaterial(type) ? item.file_key : undefined;
         materials.push({ type, resourceKey: typeof resourceKey === 'string' ? resourceKey.slice(0, 512) : undefined,
           name: typeof item.file_name === 'string' ? item.file_name.slice(0, 256) : undefined,
           limitation: '仅保存资源描述，尚未读取内容' });
-        return type === 'image' ? '[图片附件]' : isFileMaterial(type) ? '[文件附件]' : '[此富文本元素暂不支持读取]';
+        return '';
       }).join(''))].filter(Boolean).join('\n');
     }
     if (Array.isArray(content.files)) {
