@@ -135,7 +135,8 @@ const input = JSON.parse(stdin), id = input.session_id, output = value => consol
 appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, input, home: process.env.HOME,
   config: process.env.CLAUDE_CONFIG_DIR, codexHome: process.env.CODEX_HOME, anthropicKey: !!process.env.ANTHROPIC_API_KEY, subprocessScrub: process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
   feishuSecret: !!process.env.FEISHU_APP_SECRET }) + '\\n');
-output({ type: 'system', subtype: 'init', session_id: id, model: 'claude-sonnet-test' });
+const hostTools = args.includes('--allowed-tools') ? args[args.indexOf('--allowed-tools') + 1].split(',').filter(tool => tool.startsWith('mcp__')) : [];
+output({ type: 'system', subtype: 'init', session_id: id, model: 'claude-sonnet-test', tools: [...args[args.indexOf('--tools') + 1].split(',').filter(Boolean), ...hostTools] });
 const text = input.message.content[0].text;
 if (text !== 'hold' && JSON.parse(text).messages?.[0]?.text === 'hello') {
   for (const [callId, content, status, error] of [['todo-ok', '核对示例', 'completed', false], ['todo-denied', '被拒绝的计划', 'pending', true]]) {
@@ -257,7 +258,8 @@ writeFileSync('scratch.txt', 'Unrelated scratch text');
 writeFileSync(join(directory, '.env'), 'Fixture value');
 symlinkSync(join(process.cwd(), 'scratch.txt'), join(directory, 'shortcut.txt'));
 linkSync('scratch.txt', join(directory, 'hardlink.txt'));
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: id }));
+const args = process.argv.slice(2), hostTools = args.includes('--allowed-tools') ? args[args.indexOf('--allowed-tools') + 1].split(',').filter(tool => tool.startsWith('mcp__')) : [];
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: id, tools: [...args[args.indexOf('--tools') + 1].split(',').filter(Boolean), ...hostTools] }));
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'Created the image and report' }));
 `, { mode: 0o700 });
   const raw = JSON.parse(readFileSync(f.file, 'utf8'));
@@ -330,7 +332,7 @@ test('Claude PR reads send only the selected target to the authenticated host to
   assert.equal(existsSync(bridge.configFile),false);
 });
 
-test('Claude exposes Namo MCP in new and resumed task sessions with host authorization', async t => {
+test('Claude exposes Namo MCP and schedules in new and resumed task sessions with host authorization', async t => {
   const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
   const raw = JSON.parse(readFileSync(f.file, 'utf8'));
   raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
@@ -354,33 +356,45 @@ const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(c
 assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
 assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
 assert.deepEqual(Object.keys(servers), ['namo_host']);
-const name = 'mcp__namo_host__mcp_read';
-assert.ok(arg('--allowed-tools').split(',').includes(name));
-assert.ok(arg('--append-system-prompt').includes(name));
+const name = 'mcp__namo_host__mcp_read', schedule = 'mcp__namo_host__manage_schedule';
+assert.ok(arg('--allowed-tools').split(',').includes(name) && arg('--allowed-tools').split(',').includes(schedule));
+assert.ok(arg('--append-system-prompt').includes(name) && arg('--append-system-prompt').includes(schedule));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
-assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read']);
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'manage_schedule']);
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { session_id } = JSON.parse(input);
 assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name] }));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, schedule] }));
 for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
   const reply = await client.callTool({ name: 'mcp_read', arguments: request });
   assert.equal(reply.isError, undefined);
   assert.deepEqual(JSON.parse(reply.content[0].text), { operation: request.operation });
 }
+const listed = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'list' } });
+assert.equal(listed.isError, undefined);
+assert.deepEqual(JSON.parse(listed.content[0].text), { result: 'listed' });
+const refused = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'pause' } });
+assert.equal(refused.isError, true);
+assert.deepEqual(JSON.parse(refused.content[0].text), { error: 'schedule_unavailable' });
 await client.close();
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
 `, { mode: 0o700 });
   const runtime = runtimeFor(loadConfig(f.file), 'claude');
-  const requests: unknown[] = [];
+  const requests: unknown[] = [], schedules: unknown[] = [];
   const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
     onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
       assert.equal(signal.aborted, false);
       requests.push(args);
       return { operation: (args as { operation: string }).operation };
+    },
+    onSchedule: (args: unknown, callId: string) => {
+      assert.equal(typeof callId, 'string');
+      schedules.push(args);
+      if ((args as { operation: string }).operation !== 'list') throw Error('access_configuration_changed');
+      return { result: 'listed' };
     },
   };
   const first = await runtime.run(request);
@@ -388,6 +402,7 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
   assert.equal((await runtime.run({ ...request, threadId: first.threadId })).threadId, first.threadId);
   const turnRequests = [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, write];
   assert.deepEqual(requests, [...turnRequests, ...turnRequests]);
+  assert.equal(schedules.length, 4);
 });
 
 test('PR ast-grep matches syntax instead of text and bounds its output', async () => {

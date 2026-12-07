@@ -55,3 +55,13 @@ export interface Runtime {
 export class RuntimeError extends Error {
   constructor(readonly code: string, readonly detail?: string) { super(code); }
 }
+
+export const SCHEDULE_TOOL = {
+  type:'function', name:'manage_schedule',
+  description:'Create, list, pause, resume or delete the current user’s persistent schedules in a private chat. Use only when requested by the user.',
+  inputSchema:{type:'object' as const,properties:{operation:{type:'string',enum:['list','create','pause','resume','delete']},kind:{type:'string',enum:['reminder','task']},frequency:{type:'string',enum:['once','daily','weekly']},time:{type:'string',description:'First future occurrence as ISO 8601 with explicit UTC offset'},content:{type:'string',maxLength:4000},id:{type:'string'}},required:['operation'],additionalProperties:false},
+};
+
+export function scheduleInstructions(now = new Date()): string {
+  return `当前时间：${now.toISOString()}；设备时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}。根据用户明确时区或已知档案解释时间；不确定时询问。`;
+}
