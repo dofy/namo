@@ -8,7 +8,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { evidenceItem } from './evidence.js';
-import { openClaudeTool } from './claude-mcp.js';
+import { openClaudeTool, type ClaudeHostTool } from './claude-mcp.js';
 import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
 import { REVIEW_RESPONSE_STYLE } from './github-review.js';
 import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
@@ -19,12 +19,13 @@ import type { Config } from './config.js';
 import { verifyImageInput } from './image-inputs.js';
 import { pathsOverlap } from './path-policy.js';
 import { MEMORY_EXTRACTION_INSTRUCTIONS, MEMORY_OUTPUT_SCHEMA } from './memory-extractor.js';
-import { RuntimeError, MATERIAL_REPLY_INSTRUCTIONS, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
+import { RuntimeError, MATERIAL_REPLY_INSTRUCTIONS, SCHEDULE_TOOL, scheduleInstructions, TASK_RESPONSE_STYLE, type Runtime, type RunRequest, type RunResult } from './runtime-contract.js';
 import { codexEnvironment } from './safety.js';
 
 const TODO_TOOL = 'TodoWrite';
 const MCP_SERVER = 'namo_host';
 const CLAUDE_MCP_TOOL = `mcp__${MCP_SERVER}__${MCP_TOOL.name}`;
+const CLAUDE_SCHEDULE_TOOL = `mcp__${MCP_SERVER}__${SCHEDULE_TOOL.name}`;
 const TODO_INSTRUCTIONS = '较长任务用 TodoWrite 登记本轮公开清单，完成实际工作后更新，并在答复前记录最后状态。保持步骤名称简短且稳定，不包含凭据、路径或内部推理。最终答复直接交付结果，省略步骤回顾。';
 
 function todoSteps(input: unknown): PublicPlanStep[] | undefined {
@@ -267,11 +268,23 @@ export class ClaudeRuntime implements Runtime {
     const sandbox = commandTools ? commandSandbox(policy, r.cwd, this.config.codex.networkAccess === true) : undefined;
     const review = commandTools && r.reviewUrl && r.onReview
       ? await openClaudeReview(this.config.dataDir, r.reviewUrl, r) : undefined;
-    const mcp = commandTools && !review && r.onMcp && this.config.mcpConnections?.length
-      ? await openClaudeTool(this.config.dataDir, r.signal, {
-        serverName: MCP_SERVER, tool: MCP_TOOL, callLimit: 30, run: r.onMcp,
-        unavailable: 'mcp_connection_failed', errorPrefix: 'mcp_',
-      })
+    const hostTools: ClaudeHostTool[] = [];
+    const hostToolNames: string[] = [];
+    const hostInstructions: string[] = [];
+    if (commandTools && !review && r.onMcp && this.config.mcpConnections?.length) {
+      hostTools.push({ tool: MCP_TOOL, callLimit: 30, run: r.onMcp, unavailable: 'mcp_connection_failed', errorPrefix: 'mcp_' });
+      hostToolNames.push(CLAUDE_MCP_TOOL);
+      hostInstructions.push(MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
+    }
+    const onSchedule = r.onSchedule;
+    if (commandTools && !review && onSchedule) {
+      hostTools.push({ tool: SCHEDULE_TOOL, callLimit: 30, unavailable: 'schedule_unavailable', errorPrefix: 'schedule_',
+        run: async args => onSchedule(args, randomUUID()) });
+      hostToolNames.push(CLAUDE_SCHEDULE_TOOL);
+      hostInstructions.push(`管理定时任务时调用 ${CLAUDE_SCHEDULE_TOOL}，不要读写调度文件或数据库。修改任务说明时先暂停旧任务，再用新说明创建任务。${scheduleInstructions()}`);
+    }
+    const mcp = hostTools.length
+      ? await openClaudeTool(this.config.dataDir, r.signal, { serverName: MCP_SERVER, tools: hostTools })
       : undefined;
     const bridge = review ?? mcp;
     const reportTodos = !!(commandTools && r.onProgress);
@@ -296,8 +309,8 @@ export class ClaudeRuntime implements Runtime {
     const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
     if (bridge) {
       args.push('--disable-slash-commands', '--system-prompt-snapshot', 'off', '--mcp-config', bridge.configFile,
-        '--allowed-tools', [...permitted, review ? CLAUDE_REVIEW_TOOL : CLAUDE_MCP_TOOL].join(','));
-      responseInstructions.unshift(review?.instructions ?? MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
+        '--allowed-tools', [...permitted, ...(review ? [CLAUDE_REVIEW_TOOL] : hostToolNames)].join(','));
+      responseInstructions.unshift(...(review ? [review.instructions] : hostInstructions));
     }
     else args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
     if (commandTools) args.push('--append-system-prompt', responseInstructions.join('\n'));
@@ -368,9 +381,9 @@ export class ClaudeRuntime implements Runtime {
           if (review && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_REVIEW_TOOL)
             || event.tools.some((tool: unknown) => tool !== CLAUDE_REVIEW_TOOL && !(reportTodos && tool === TODO_TOOL))))
             throw new RuntimeError('github_review_tool_unavailable');
-          if (mcp && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_MCP_TOOL)
+          if (mcp && (!Array.isArray(event.tools) || hostToolNames.some(name => !event.tools.includes(name))
             || event.tools.some((tool: unknown) => typeof tool !== 'string'
-              || !builtIns.includes(tool) && tool !== CLAUDE_MCP_TOOL)))
+              || !builtIns.includes(tool) && !hostToolNames.includes(tool))))
             throw new RuntimeError('claude_mcp_tool_unavailable');
           r.onActivity?.('working');
           if (isModelId(event.model)) { r.onModel?.(event.model); r.onRuntimeModel?.(event.model); }

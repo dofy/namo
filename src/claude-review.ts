@@ -39,8 +39,8 @@ export async function openClaudeReview(dataDir: string, url: string, run: RunReq
     }
   };
   const bridge = await openClaudeTool(dataDir, run.signal, {
-    serverName, tool: PR_REVIEW_TOOL, callLimit: 300, run: readReview,
-    unavailable: 'github_review_unavailable', errorPrefix: 'github_',
+    serverName, tools: [{ tool: PR_REVIEW_TOOL, callLimit: 300, run: readReview,
+      unavailable: 'github_review_unavailable', errorPrefix: 'github_' }],
   });
   const instructions = `${PR_REVIEW_INSTRUCTIONS.replaceAll(PR_REVIEW_TOOL.name, CLAUDE_REVIEW_TOOL)}\n本轮允许读取的 PR 是 ${url}。本轮只在飞书提供审查结果。`;
   return { ...bridge, instructions, ready: () => successes > 0 };
