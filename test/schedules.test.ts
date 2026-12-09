@@ -124,7 +124,9 @@ test('accepts a direct rich-text command but rejects attached content',t=>{
  const m=message('post','/schedule add reminder once 2030-01-01T09:00+08:00 hello');m.envelope!.type='post';store.enqueue(m);
  assert.match(new Schedules(store).command(m,()=>({}),Date.parse('2029-01-01'))!,/已创建/);
  const attached=message('attached',m.text);attached.envelope!.type='post';attached.envelope!.materials=[{type:'image'}];
- assert.match(new Schedules(store).command(attached,()=>({}),Date.parse('2029-01-01'))!,/单独发送/);
+ assert.match(new Schedules(store).command(attached,()=>({}),Date.parse('2029-01-01'))!,/不带附件/);
+ const quoted=message('quoted','/schedule list');quoted.envelope!.parentId='earlier-card';
+ assert.match(new Schedules(store).command(quoted,()=>({}))!,/S-[A-F0-9]{12}/);
 });
 
 test('trigger and schedule cursor roll back together on persistence failure',t=>{

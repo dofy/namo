@@ -258,7 +258,7 @@ export class Tasks {
     return this.store.transaction(() => {
       if (new Waits(this.store).current(task.id)) throw new TaskInputError('任务正在进入等待。请收到问题后引用回复，或询问任务状态。');
       if (task.state === 'running' && this.selection(task.id)?.adapter === 'claude')
-        throw new TaskInputError('Claude Code 运行中暂不能追加要求。请等任务完成后续接，或先停止当前任务。');
+        throw new TaskInputError('Claude Code 运行中无法实时修改；请把补充要求作为后续任务提交。');
       if(task.state==='running'&&(m.envelope?.materials?.length??0)>0)throw new TaskInputError('运行中的任务暂不支持追加附件。请等任务完成后重新发送附件和要求，或先停止任务再新建任务；这条附件未加入执行。');
       const version = task.inputVersion + 1;
       if (version > 100) throw new TaskInputError('本任务已达到 100 个输入版本，请明确发起后续任务。');

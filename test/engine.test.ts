@@ -196,6 +196,45 @@ for (const stopMessage of ['停止','请停止当前任务']) test(`"${stopMessa
  assert.equal(new Tasks(store).get(store.get('work')!.taskId!)?.state,'cancelled');
 });
 
+test('a quoted Claude update becomes a follow-up and a mixed pause interrupts before that follow-up',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'namo-claude-follow-up-')),store=new Store(join(dir,'db'));let started=0;
+ const engine=new Engine(store,{run(r){started++;return new Promise((_resolve,reject)=>r.signal.addEventListener('abort',()=>reject(new RuntimeError('cancelled')),{once:true}));}},
+  {async send(_c,_text,id){return id;}},{dataDir:dir,concurrency:1});
+ t.after(async()=>{await engine.stop();store.close();rmSync(dir,{recursive:true,force:true});});
+ engine.start();engine.accept({...msg('work'),envelope:{version:1,type:'text',kind:'instruction',chatType:'p2p',scopeKey:'chat',materials:[],limitations:[]}});await wait(()=>started===1);
+ const tasks=new Tasks(store),running=tasks.get(store.get('work')!.taskId!)!;
+ const selection=JSON.stringify({profileId:'claude',adapter:'claude',revision:'test'});
+ store.db.prepare('INSERT INTO execution_bindings(subjectId,selection) VALUES(?,?)').run(running.id,selection);
+ store.db.prepare('INSERT INTO execution_bindings(subjectId,selection) VALUES(?,?)').run(running.workstreamId,selection);
+ const quoted=(key:string,text:string):Incoming=>({...msg(key,'chat',text),envelope:{version:1,type:'text',kind:'instruction',chatType:'p2p',scopeKey:'chat',parentId:'work',materials:[],limitations:[]}});
+ engine.accept(quoted('update','核对提交作者后再发布'));
+ const next=tasks.get(store.get('update')!.taskId!)!;
+ assert.equal(next.state,'queued');assert.equal(next.workstreamId,running.workstreamId);
+ assert.equal(tasks.selection(next.id)?.adapter,'claude');
+ assert.equal(tasks.revisions(running.id).length,0);
+ engine.accept(quoted('pause','先暂停推送，核对远端状态再继续'));
+ await wait(()=>tasks.get(running.id)?.state==='cancelled');
+ assert.equal(store.get('work')?.cancelRequested,1);
+ assert.ok(store.get('pause')?.taskId);
+ assert.equal(tasks.get(store.get('pause')!.taskId!)?.workstreamId,running.workstreamId);
+});
+
+test('explicit personal commands work in a private reply without changing their identity checks',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'namo-quoted-commands-')),store=new Store(join(dir,'db'));
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const engine=new Engine(store,{async run(){throw Error('unexpected model task');}},
+  {async send(_c,_text,id){return id;}},{dataDir:dir,concurrency:1,
+  codex:{bin:'codex',home:join(dir,'auth'),sandbox:'workspace-write',timeoutMs:1000,directories:[]},
+  feishu:{appId:'app',appSecret:'fixture',domain:'feishu',allowedUserIds:['user'],allowedChatIds:[],requireMention:true}});
+ const quoted=(key:string,text:string):Incoming=>({...msg(key,'chat',text),envelope:{version:1,type:'text',kind:'instruction',chatType:'p2p',scopeKey:'chat',parentId:'earlier-card',materials:[],limitations:[]}});
+ for(const [key,command] of [['agent','/agent'],['model','/model'],['profile','/profile']] as const){
+   engine.accept(quoted(key,command));
+   const result=String(store.db.prepare("SELECT content FROM outbox WHERE inboxKey=? AND kind='result'").get(key)?.content);
+   assert.doesNotMatch(result,/单独发送|不带附件/);
+   assert.notEqual(result,'undefined');
+ }
+});
+
 
 test('natural approval reaches a waiting operation without accepting another user',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'namo-natural-approval-')),store=new Store(join(dir,'db'));

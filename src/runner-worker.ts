@@ -22,6 +22,7 @@ import { admitted, executionPolicy, taskAuthorizationValid } from './access.js';
 import { readReview, assertReviewDelivery } from './github-review.js';
 import { mcpRead, assertMcpDelivery } from './mcp-connections.js';
 import { githubApi } from './github-api.js';
+import { gitPush } from './github-push.js';
 import { Schedules } from './schedules.js';
 import { conversationControl } from './conversation-control.js';
 import { EgoBrowserPrototype, egoExecute, browserAction } from './ego-browser-prototype.js';
@@ -180,7 +181,10 @@ async function main(): Promise<void> {
         }} : {}),
         onReview: (args, signal = abort.signal) => readReview(store,file,task,args,signal),
         ...(selection.adapter==='claude' && !message.key.startsWith('schedule:') ? {reviewUrl:explicitReviewUrl(message.text)} : {}),
-        ...(config.github && (config.github.source==='gh'||!!config.github.token)?{onGitHub:(args:unknown,signal:AbortSignal)=>githubApi(store,file,task,args,signal)}:{}),
+        ...(config.github && (config.github.source==='gh'||!!config.github.token)?{
+          onGitHub:(args:unknown,signal:AbortSignal)=>githubApi(store,file,task,args,signal),
+          onGitPush:(args:unknown,signal:AbortSignal)=>gitPush(store,file,task,args,signal),
+        }:{}),
         onControl: (args,callId) => {
           const latest=loadConfig(file);
           if(abort.signal.aborted || !taskAuthorizationValid(config,latest,message)) throw new RuntimeError('access_configuration_changed');

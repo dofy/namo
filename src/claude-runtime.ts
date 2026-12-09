@@ -12,6 +12,7 @@ import { openClaudeTool, type ClaudeHostTool } from './claude-mcp.js';
 import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
 import { REVIEW_RESPONSE_STYLE } from './github-review.js';
 import { GITHUB_API_INSTRUCTIONS, GITHUB_API_TOOL } from './github-api.js';
+import { GIT_PUSH_INSTRUCTIONS, GIT_PUSH_TOOL } from './github-push.js';
 import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
 import { planProgress, type PublicPlanStep } from './public-progress.js';
 import type { AgentProfile, ClaudeGateway } from './agent-registry.js';
@@ -27,6 +28,7 @@ const TODO_TOOL = 'TodoWrite';
 const MCP_SERVER = 'namo_host';
 const CLAUDE_MCP_TOOL = `mcp__${MCP_SERVER}__${MCP_TOOL.name}`;
 const CLAUDE_GITHUB_TOOL = `mcp__${MCP_SERVER}__${GITHUB_API_TOOL.name}`;
+const CLAUDE_GIT_PUSH_TOOL = `mcp__${MCP_SERVER}__${GIT_PUSH_TOOL.name}`;
 const CLAUDE_SCHEDULE_TOOL = `mcp__${MCP_SERVER}__${SCHEDULE_TOOL.name}`;
 const TODO_INSTRUCTIONS = '较长任务用 TodoWrite 登记本轮公开清单，完成实际工作后更新，并在答复前记录最后状态。保持步骤名称简短且稳定，不包含凭据、路径或内部推理。最终答复直接交付结果，省略步骤回顾。';
 
@@ -284,6 +286,12 @@ export class ClaudeRuntime implements Runtime {
         unavailable: 'github_api_unavailable', errorPrefix: 'github_' });
       hostToolNames.push(CLAUDE_GITHUB_TOOL);
       hostInstructions.push(GITHUB_API_INSTRUCTIONS.replaceAll(GITHUB_API_TOOL.name, CLAUDE_GITHUB_TOOL));
+    }
+    if (commandTools && !review && r.onGitPush) {
+      hostTools.push({tool:{...GIT_PUSH_TOOL,inputSchema:{...GIT_PUSH_TOOL.inputSchema,type:'object' as const}},callLimit:10,run:r.onGitPush,
+        unavailable:'git_push_unavailable',errorPrefix:'git_push_'});
+      hostToolNames.push(CLAUDE_GIT_PUSH_TOOL);
+      hostInstructions.push(GIT_PUSH_INSTRUCTIONS.replaceAll(GIT_PUSH_TOOL.name,CLAUDE_GIT_PUSH_TOOL));
     }
     const onSchedule = r.onSchedule;
     if (commandTools && !review && onSchedule) {

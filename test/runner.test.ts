@@ -356,18 +356,18 @@ const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(c
 assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
 assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
 assert.deepEqual(Object.keys(servers), ['namo_host']);
-const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', schedule = 'mcp__namo_host__manage_schedule';
-assert.ok([name, github, schedule].every(tool => arg('--allowed-tools').split(',').includes(tool)));
-assert.ok([name, github, schedule].every(tool => arg('--append-system-prompt').includes(tool)));
+const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', push = 'mcp__namo_host__git_push', schedule = 'mcp__namo_host__manage_schedule';
+assert.ok([name, github, push, schedule].every(tool => arg('--allowed-tools').split(',').includes(tool)));
+assert.ok([name, github, push, schedule].every(tool => arg('--append-system-prompt').includes(tool)));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
-assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'manage_schedule']);
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'git_push', 'manage_schedule']);
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { session_id } = JSON.parse(input);
 assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, schedule] }));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, push, schedule] }));
 for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
   const reply = await client.callTool({ name: 'mcp_read', arguments: request });
   assert.equal(reply.isError, undefined);
@@ -379,6 +379,9 @@ assert.deepEqual(JSON.parse(listed.content[0].text), { result: 'listed' });
 const githubResult = await client.callTool({ name: 'github_api', arguments: { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' } });
 assert.equal(githubResult.isError, undefined);
 assert.deepEqual(JSON.parse(githubResult.content[0].text), { method: 'GET', endpoint: '/repos/example/repo' });
+const pushResult = await client.callTool({ name: 'git_push', arguments: { requestId:'publish', directory:'/example', branch:'main', expectedHead:'b'.repeat(40), expectedRemote:'a'.repeat(40) } });
+assert.equal(pushResult.isError, undefined);
+assert.deepEqual(JSON.parse(pushResult.content[0].text), { state:'completed' });
 const refused = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'pause' } });
 assert.equal(refused.isError, true);
 assert.deepEqual(JSON.parse(refused.content[0].text), { error: 'schedule_unavailable' });
@@ -386,7 +389,7 @@ await client.close();
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
 `, { mode: 0o700 });
   const runtime = runtimeFor(loadConfig(f.file), 'claude');
-  const requests: unknown[] = [], githubRequests: unknown[] = [], schedules: unknown[] = [];
+  const requests: unknown[] = [], githubRequests: unknown[] = [], pushRequests: unknown[] = [], schedules: unknown[] = [];
   const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
     onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
       assert.equal(signal.aborted, false);
@@ -398,6 +401,9 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
       githubRequests.push(args);
       const request = args as { method: string; endpoint: string };
       return { method: request.method, endpoint: request.endpoint };
+    },
+    onGitPush: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted,false);pushRequests.push(args);return {state:'completed'};
     },
     onSchedule: (args: unknown, callId: string) => {
       assert.equal(typeof callId, 'string');
@@ -415,6 +421,7 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
     { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
   ]);
+  assert.equal(pushRequests.length,2);
   assert.equal(schedules.length, 4);
 });
 
@@ -1113,6 +1120,18 @@ test('out-of-band natural intent is classified while the original task is runnin
  await wait(()=>starts===1);receiver.accept(message('cancel-natural','别继续刚才那件事了'));
  await wait(()=>f.tasks.get(f.store.get('work-natural')!.taskId!)?.state==='cancelled');
  assert.equal(classifications,1);assert.equal(starts,1);assert.equal(f.store.get('cancel-natural')?.text,'别继续刚才那件事了');
+});
+
+test('failed control classification queues a follow-up without asking for a separate stop message',async t=>{
+ const f=fixture(t);let starts=0;
+ const runtime:Runtime={run(r){starts++;return new Promise((_resolve,reject)=>r.signal.addEventListener('abort',()=>reject(new RuntimeError('cancelled')),{once:true}));},
+  async classifyControl(){throw new RuntimeError('control_classification_failed');}};
+ const receiver=new Engine(f.store,runtime,{async send(_chat,_text,uuid){return uuid;}},f.config);
+ t.after(()=>receiver.stop());receiver.start();receiver.accept(message('running-work','long work'));
+ await wait(()=>starts===1);receiver.accept(message('follow-up','核对提交作者'));
+ await wait(()=>!!f.store.get('follow-up')?.taskId);
+ assert.equal(f.tasks.get(f.store.get('follow-up')!.taskId!)?.state,'queued');
+ assert.equal(f.store.db.prepare("SELECT 1 FROM output_sources WHERE inboxKey='follow-up' AND kind='control-classification-notice'").get(),undefined);
 });
 
 

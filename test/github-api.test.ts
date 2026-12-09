@@ -1,7 +1,8 @@
 import { storeFixture } from './helpers.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
@@ -9,6 +10,7 @@ import { Tasks } from '../src/tasks.js';
 import { loadConfig, parseConfig } from '../src/config.js';
 import { executionPolicy } from '../src/access.js';
 import { githubApi, assertGitHubApiDelivery } from '../src/github-api.js';
+import { gitPush } from '../src/github-push.js';
 import { ScopedGitHubAdapter, parseGitHubAccessConfig, publicGitHubAccess } from '../src/github-access.js';
 import { Management } from '../src/management.js';
 
@@ -27,6 +29,68 @@ function fixture(t:any,chatType:'p2p'|'group'='p2p',owner='alice',tenant='tenant
 }
 const get={requestId:'read',method:'GET',endpoint:'/repos/org/repo/pulls?per_page=10'};
 const post={requestId:'comment-1',method:'POST',endpoint:'/repos/org/repo/issues/1/comments',body:{body:'requested comment'}};
+
+test('host Git push publishes only the checked local commit and verifies the remote ref',async t=>{
+ const f=fixture(t),directory=realpathSync(mkdtempSync(join(tmpdir(),'namo-git-push-project-'))),head='b'.repeat(40),before='a'.repeat(40);
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ f.store.db.prepare('INSERT INTO task_directories(taskId,path) VALUES(?,?)').run(f.task.id,directory);
+ f.edit(c=>{c.codex.directories=[directory];});
+ let remote=before,pushes=0;
+ const run=async(args:string[],env:NodeJS.ProcessEnv)=>{
+   if(args.includes('config'))return 'core.repositoryformatversion\nremote.origin.url';
+   if(args.includes('rev-parse'))return args.at(-1)==='HEAD'?head:directory;
+   if(args.includes('symbolic-ref'))return 'main';
+   if(args.includes('get-url'))return 'git@github.com:org/repo.git';
+   if(args.includes('ls-remote'))return `${remote}\trefs/heads/main`;
+   if(args.includes('push')){
+     pushes++;assert.equal(args.at(-1),`${head}:refs/heads/main`);
+     assert.equal(env.GIT_CONFIG_KEY_0,'http.https://github.com/.extraheader');
+     assert.equal(env.GIT_CONFIG_KEY_1,'core.hooksPath');
+     assert.equal(env.GIT_CONFIG_VALUE_1,'/dev/null');
+     assert.ok(env.GIT_CONFIG_VALUE_0?.startsWith('AUTHORIZATION: basic '));
+     remote=head;return '';
+   }
+   throw Error('unexpected git call');
+ };
+ const request={requestId:'publish',directory,branch:'main',expectedHead:head,expectedRemote:before};
+ const call=(value:unknown)=>gitPush(f.store,f.file,f.task,value,new AbortController().signal,{run});
+ assert.equal((await call(request) as any).head,head);assert.equal(pushes,1);
+ assert.equal((await call(request) as any).head,head);assert.equal(pushes,1);
+ assert.equal((await call({...request,requestId:'another'}) as any).alreadyPublished,true);assert.equal(pushes,1);
+ await assert.rejects(call({...request,requestId:'outside',directory:'/tmp'}),/git_push_directory_denied/);
+});
+
+test('host Git push refuses remote drift before a write',async t=>{
+ const f=fixture(t),directory=realpathSync(mkdtempSync(join(tmpdir(),'namo-git-push-project-'))),head='b'.repeat(40),before='a'.repeat(40);
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ f.store.db.prepare('INSERT INTO task_directories(taskId,path) VALUES(?,?)').run(f.task.id,directory);
+ f.edit(c=>{c.codex.directories=[directory];});
+ let pushes=0;
+ const run=async(args:string[])=>{
+   if(args.includes('config'))return 'core.repositoryformatversion\nremote.origin.url';
+   if(args.includes('rev-parse'))return args.at(-1)==='HEAD'?head:directory;
+   if(args.includes('symbolic-ref'))return 'main';
+   if(args.includes('get-url'))return 'git@github.com:org/repo.git';
+   if(args.includes('ls-remote'))return `${'c'.repeat(40)}\trefs/heads/main`;
+   if(args.includes('push')){pushes++;return '';}
+   throw Error('unexpected git call');
+ };
+ await assert.rejects(gitPush(f.store,f.file,f.task,{requestId:'drift',directory,branch:'main',expectedHead:head,expectedRemote:before},
+   new AbortController().signal,{run}),/git_push_remote_changed/);
+ assert.equal(pushes,0);
+});
+
+test('host Git push rejects repository URL rewrites before loading the credential',async t=>{
+ const f=fixture(t),directory=realpathSync(mkdtempSync(join(tmpdir(),'namo-git-push-project-')));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ f.store.db.prepare('INSERT INTO task_directories(taskId,path) VALUES(?,?)').run(f.task.id,directory);
+ f.edit(c=>{c.codex.directories=[directory];});
+ let calls=0;
+ const run=async(args:string[])=>{calls++;if(args.includes('config'))return 'url.https://other.example/.insteadof';throw Error('unsafe config was ignored');};
+ await assert.rejects(gitPush(f.store,f.file,f.task,{requestId:'unsafe',directory,branch:'main',expectedHead:'b'.repeat(40),expectedRemote:'a'.repeat(40)},
+   new AbortController().signal,{run}),/git_push_config_unsafe/);
+ assert.equal(calls,1);
+});
 
 test('owner GitHub writes execute directly without approval messages',async t=>{
  const f=fixture(t);let calls=0;

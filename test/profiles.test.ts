@@ -96,20 +96,22 @@ test('model commands update the isolated Agent model and new tasks keep their se
   assert.equal(new Tasks(f.store).model(second),'model-two');
   f.e.accept(message('group','/model attack','alice','group'));
   f.e.accept(message('quote','/model attack','alice','p2p',{parent_id:'other'}));
-  assert.match(readFileSync(file,'utf8'),/model = "model-two"/);
+  assert.match(readFileSync(file,'utf8'),/model = "attack"/);
   f.e.accept(message('reset','/model default'));
   assert.ok(f.reply('reset').includes('**新任务模型**  跟随 Codex 运行时默认'));
   f.e.accept(message('invalid','/model ../bad'));
   assert.doesNotMatch(readFileSync(file,'utf8'),/model\s*=/);
 });
 
-test('group, unknown chat type, quotes and rich text cannot reveal or edit a private profile', t => {
+test('a private reply can edit its own profile while group and material messages cannot', t => {
   const f = engine(t); f.profiles.update(0, { name: 'private-name' }, owner);
-  for (const [id, type, extra] of [['group', 'group', {}], ['unknown', 'unknown', {}], ['quote', 'p2p', { parent_id: 'quoted' }],
+  for (const [id, type, extra] of [['group', 'group', {}], ['unknown', 'unknown', {}],
     ['rich', 'p2p', { message_type: 'post', content: JSON.stringify({ content: [[{ tag: 'text', text: '/profile set 1 name changed' }]] }) }]] as const) {
     f.e.accept(message(id, '/profile set 1 name changed', 'alice', type, extra));
     assert.doesNotMatch(f.reply(id), /private-name/); assert.equal(f.profiles.get().name, 'private-name');
   }
+  f.e.accept(message('quote', '/profile set 1 name changed', 'alice', 'p2p', { parent_id: 'quoted' }));
+  assert.equal(f.profiles.get().name,'changed');
   f.e.accept(message('bob', '/profile', 'bob')); assert.doesNotMatch(f.reply('bob'), /private-name/);
   f.e.accept(message('spoof', '/profile set 0 userId alice', 'bob')); assert.match(f.reply('spoof'), /只能修改/);
   assert.equal(new Profiles(f.store, { ...identity, userId: 'bob' }).get().version, 0);

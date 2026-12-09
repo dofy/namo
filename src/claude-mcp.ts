@@ -20,7 +20,7 @@ export interface ClaudeHostTool {
   callLimit: number;
   run: (args: Record<string, unknown> | undefined, signal: AbortSignal) => Promise<unknown>;
   unavailable: string;
-  errorPrefix: 'mcp_' | 'github_' | 'schedule_';
+  errorPrefix: 'mcp_' | 'github_' | 'git_push_' | 'schedule_';
 }
 
 /** Serves one or more host tools to a Claude run over an authenticated loopback MCP server. */
