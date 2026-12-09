@@ -2,6 +2,10 @@ import { isModelId } from './agent-models.js';
 import { deliveries } from './business-storage.js';
 import { legacyPolicyHash, agentSessionKey, type AgentSelection } from './agent-registry.js';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { Config } from './config.js';
 import { Store, type Inbox, type Incoming } from './store.js';
 import { readEvidence } from './evidence.js';
 import { runnerDetails } from './runner-store.js';
@@ -22,7 +26,17 @@ export const conversationalMaterial = (m: Incoming) => m.envelope?.kind === 'mat
   && !silentGroupMaterial(m) && !m.text.trim() && !!m.envelope.materials.length
   && (m.envelope.chatType === 'p2p' || m.envelope.mentionedBot);
 export const sessionKey = (w: string) => `workstream:${w}`;
-export const toolSessionKey = (threadId: string) => `control-tools-v5-thread:${threadId}`;
+export function hostToolAvailability(config: {github?:Config['github'];feishu?:Partial<Config['feishu']>;codex?:Partial<Config['codex']>}, message: Incoming, materialReply = false): {github:boolean;browser:boolean} {
+  return {
+    github: !!config.github && (config.github.source === 'gh' || !!config.github.token),
+    browser: !materialReply && process.platform === 'darwin' && existsSync(join(homedir(), '.local', 'bin', 'ego-browser'))
+      && message.envelope?.chatType === 'p2p' && message.envelope.kind === 'instruction'
+      && config.feishu?.allowedUserIds?.includes(message.senderId) === true && !message.key.startsWith('schedule:')
+      && config.codex?.networkAccess === true,
+  };
+}
+export const toolSessionKey = (threadId: string, availability: {github:boolean;browser:boolean}) =>
+  `control-tools-v6-${Number(availability.github)}${Number(availability.browser)}-thread:${threadId}`;
 export const PROGRESS_DELAY_MS = 200;
 const id = (prefix: string) => `${prefix}-${randomBytes(6).toString('hex').toUpperCase()}`;
 export class TaskInputError extends Error {}
@@ -53,10 +67,10 @@ export class Tasks {
       return true;
     });
   }
-  upgradeToolSession(t:Task):void {
+  upgradeToolSession(t:Task, availability:{github:boolean;browser:boolean}):void {
     if (this.selection(t.id)?.adapter === 'claude') return;
     const key=this.sessionKey(t), thread=this.store.thread(key);
-    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread))) return;
+    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread,availability))) return;
     this.refreshNativeSession(key, thread);
   }
   refreshContext(t: Task): unknown[] {

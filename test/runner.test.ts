@@ -332,7 +332,7 @@ test('Claude PR reads send only the selected target to the authenticated host to
   assert.equal(existsSync(bridge.configFile),false);
 });
 
-test('Claude exposes Namo MCP, GitHub and schedules in new and resumed task sessions with host authorization', async t => {
+test('Claude exposes authorized Namo host tools in new and resumed task sessions', async t => {
   const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
   const raw = JSON.parse(readFileSync(f.file, 'utf8'));
   raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
@@ -356,18 +356,18 @@ const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(c
 assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
 assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
 assert.deepEqual(Object.keys(servers), ['namo_host']);
-const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', push = 'mcp__namo_host__git_push', schedule = 'mcp__namo_host__manage_schedule';
-assert.ok([name, github, push, schedule].every(tool => arg('--allowed-tools').split(',').includes(tool)));
-assert.ok([name, github, push, schedule].every(tool => arg('--append-system-prompt').includes(tool)));
+const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', push = 'mcp__namo_host__git_push', schedule = 'mcp__namo_host__manage_schedule', control = 'mcp__namo_host__manage_namo', browser = 'mcp__namo_host__ego_browser', review = 'mcp__namo_host__read_pull_request';
+assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--allowed-tools').split(',').includes(tool)));
+assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--append-system-prompt').includes(tool)));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
-assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'git_push', 'manage_schedule']);
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'git_push', 'manage_schedule', 'manage_namo', 'ego_browser', 'read_pull_request']);
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { session_id } = JSON.parse(input);
 assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, push, schedule] }));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, push, schedule, control, browser, review] }));
 for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
   const reply = await client.callTool({ name: 'mcp_read', arguments: request });
   assert.equal(reply.isError, undefined);
@@ -382,6 +382,15 @@ assert.deepEqual(JSON.parse(githubResult.content[0].text), { method: 'GET', endp
 const pushResult = await client.callTool({ name: 'git_push', arguments: { requestId:'publish', directory:'/example', branch:'main', expectedHead:'b'.repeat(40), expectedRemote:'a'.repeat(40) } });
 assert.equal(pushResult.isError, undefined);
 assert.deepEqual(JSON.parse(pushResult.content[0].text), { state:'completed' });
+const controlResult = await client.callTool({ name: 'manage_namo', arguments: { operation:'tasks' } });
+assert.equal(controlResult.isError, undefined);
+assert.deepEqual(JSON.parse(controlResult.content[0].text), { result:'listed' });
+const browserResult = await client.callTool({ name: 'ego_browser', arguments: { operation:'snapshot' } });
+assert.equal(browserResult.isError, undefined);
+assert.deepEqual(JSON.parse(browserResult.content[0].text), { result:'browser snapshot' });
+const reviewResult = await client.callTool({ name: 'read_pull_request', arguments: { url:'https://github.com/example/repo/pull/1' } });
+assert.equal(reviewResult.isError, undefined);
+assert.deepEqual(JSON.parse(reviewResult.content[0].text), { result:'reviewed' });
 const refused = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'pause' } });
 assert.equal(refused.isError, true);
 assert.deepEqual(JSON.parse(refused.content[0].text), { error: 'schedule_unavailable' });
@@ -389,7 +398,7 @@ await client.close();
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
 `, { mode: 0o700 });
   const runtime = runtimeFor(loadConfig(f.file), 'claude');
-  const requests: unknown[] = [], githubRequests: unknown[] = [], pushRequests: unknown[] = [], schedules: unknown[] = [];
+  const requests: unknown[] = [], githubRequests: unknown[] = [], pushRequests: unknown[] = [], schedules: unknown[] = [], controls: unknown[] = [], browsers: unknown[] = [], reviews: unknown[] = [];
   const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
     onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
       assert.equal(signal.aborted, false);
@@ -411,6 +420,15 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
       if ((args as { operation: string }).operation !== 'list') throw Error('access_configuration_changed');
       return { result: 'listed' };
     },
+    onControl: (args: unknown, callId: string) => {
+      assert.equal(typeof callId, 'string'); controls.push(args); return { result:'listed' };
+    },
+    onBrowser: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false); browsers.push(args); return { result:'browser snapshot' };
+    },
+    onReview: async (args: unknown, signal?: AbortSignal) => {
+      assert.equal(signal?.aborted, false); reviews.push(args); return { result:'reviewed' };
+    },
   };
   const first = await runtime.run(request);
   assert.equal(first.text, 'Connected');
@@ -423,6 +441,9 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
   ]);
   assert.equal(pushRequests.length,2);
   assert.equal(schedules.length, 4);
+  assert.deepEqual(controls,[{operation:'tasks'},{operation:'tasks'}]);
+  assert.deepEqual(browsers,[{operation:'snapshot'},{operation:'snapshot'}]);
+  assert.deepEqual(reviews,[{url:'https://github.com/example/repo/pull/1'},{url:'https://github.com/example/repo/pull/1'}]);
 });
 
 test('PR ast-grep matches syntax instead of text and bounds its output', async () => {

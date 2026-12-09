@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, type Incoming } from '../src/store.js';
 import { Engine, pathsOverlap } from '../src/engine.js';
-import { Tasks } from '../src/tasks.js';
+import { Tasks, toolSessionKey } from '../src/tasks.js';
 import { RuntimeError, type RunRequest, type Runtime } from '../src/runtime.js';
 import { type MaterialDescriptor, type MaterialExpansion, type MaterialNode, type MaterialReadAdapter } from '../src/materials.js';
 import { stageTaskFiles, taskMaterials, type TaskMaterialLimits } from '../src/task-materials.js';
@@ -28,6 +28,19 @@ test('new directory configuration refreshes the native session in the same works
   assert.equal(next.workstreamId,old.workstreamId);assert.equal(tasks.thread(next),undefined);assert.equal(Object.hasOwn(next,'project'),false);
   assert.deepEqual(tasks.directories(next),['/namo/scratch','/shared/source']);assert.deepEqual(tasks.directories(old),['/old/project']);
   assert.equal(tasks.refreshContext(next).length,1);assert.equal(tasks.get(old.id)?.cwd,'/old/project');
+});
+test('Codex tool sessions refresh when host capabilities change', t => {
+  const {store}=storeFixture(t,'namo-tool-session-'),tasks=new Tasks(store);
+  store.enqueue(msg('tool-session'));
+  const task=tasks.create(store.get('tool-session')!,{cwd:'/namo/project',policyHash:'same'});
+  const thread='old-tool-session',previous={github:false,browser:false};
+  store.saveThread(tasks.sessionKey(task),thread);
+  store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(thread,previous),'1');
+  tasks.upgradeToolSession(task,previous);
+  assert.equal(tasks.thread(task),thread);
+  tasks.upgradeToolSession(task,{github:true,browser:false});
+  assert.equal(tasks.thread(task),undefined);
+  assert.ok(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(tasks.refreshKey(task)));
 });
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, runtime?: Runtime, projects = false) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'namo-tasks-')));

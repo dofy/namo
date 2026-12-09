@@ -14,7 +14,7 @@ import { ApprovalService } from './approval-service.js';
 import { chatWorkspace } from './safety.js';
 import { Store, type Incoming, type Inbox, type Outbox } from './store.js';
 import { RuntimeError, MATERIAL_REPLY_INSTRUCTIONS, type Runtime, type RunControls } from './runtime.js';
-import { Tasks, TaskInputError, policyHash, scopeOf, conversationalMaterial, silentGroupMaterial, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
+import { Tasks, TaskInputError, policyHash, scopeOf, conversationalMaterial, silentGroupMaterial, hostToolAvailability, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { Recovery, RecoveryError } from './recovery.js';
 import { Cards, renderTaskListCard, resultCardRequestBytes, type CardEvent } from './cards.js';
@@ -876,7 +876,7 @@ export class Engine {
             const thread = this.tasks.thread(task);
             if (thread && claudeSessionExceededContext(resolveAgent({...this.config,codex}, selection).home, cwd, thread))
               this.tasks.refreshNativeSession(this.tasks.sessionKey(task), thread);
-          } else this.tasks.upgradeToolSession(task);
+          } else this.tasks.upgradeToolSession(task, this.runtime.persistent ? hostToolAvailability(this.config,m,materialReply) : {github:false,browser:false});
         }
         recordActivity(this.store, run, 'connecting');
         const feishu:Config['feishu']={appId:'local',appSecret:'',allowedUserIds:[],allowedChatIds:[],requireMention:true,domain:'feishu',...this.config.feishu};
@@ -946,7 +946,7 @@ export class Engine {
         onSchedule: (args,callId) => new Schedules(this.store).tool(m,args,callId,()=>this.workspace(m,task)),
         onActivity: phase => recordActivity(this.store, run, phase),
         onProgress: event => recordProgress(this.store, run, event, this.redact),
-        onThread: threadId => { if (materialReply) return; if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(threadId),'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
+        onThread: threadId => { if (materialReply) return; if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(threadId,this.runtime.persistent ? hostToolAvailability(this.config,m,materialReply) : {github:false,browser:false}),'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
         onTurn: turnId => { if (materialReply) return; const threadId = this.store.thread(this.tasks.sessionKey(task)); if (threadId) { this.store.saveRun(m.key, threadId, turnId); this.tasks.saveRun(run, threadId, turnId); } },
         onReady: controls => { const slot = this.active.get(this.slotKey(task)); if (slot?.task.id === task.id) { slot.controls = controls; void this.steer(slot).catch(() => this.fatal('revision_storage_error')); } },
         onEvidence: item => evidence!.observe(item),
