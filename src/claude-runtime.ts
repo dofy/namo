@@ -11,6 +11,7 @@ import { evidenceItem } from './evidence.js';
 import { openClaudeTool, type ClaudeHostTool } from './claude-mcp.js';
 import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
 import { REVIEW_RESPONSE_STYLE } from './github-review.js';
+import { GITHUB_API_INSTRUCTIONS, GITHUB_API_TOOL } from './github-api.js';
 import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
 import { planProgress, type PublicPlanStep } from './public-progress.js';
 import type { AgentProfile, ClaudeGateway } from './agent-registry.js';
@@ -25,6 +26,7 @@ import { codexEnvironment } from './safety.js';
 const TODO_TOOL = 'TodoWrite';
 const MCP_SERVER = 'namo_host';
 const CLAUDE_MCP_TOOL = `mcp__${MCP_SERVER}__${MCP_TOOL.name}`;
+const CLAUDE_GITHUB_TOOL = `mcp__${MCP_SERVER}__${GITHUB_API_TOOL.name}`;
 const CLAUDE_SCHEDULE_TOOL = `mcp__${MCP_SERVER}__${SCHEDULE_TOOL.name}`;
 const TODO_INSTRUCTIONS = '较长任务用 TodoWrite 登记本轮公开清单，完成实际工作后更新，并在答复前记录最后状态。保持步骤名称简短且稳定，不包含凭据、路径或内部推理。最终答复直接交付结果，省略步骤回顾。';
 
@@ -276,6 +278,13 @@ export class ClaudeRuntime implements Runtime {
       hostToolNames.push(CLAUDE_MCP_TOOL);
       hostInstructions.push(MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
     }
+    if (commandTools && !review && r.onGitHub) {
+      hostTools.push({ tool: { ...GITHUB_API_TOOL, inputSchema: { ...GITHUB_API_TOOL.inputSchema, type: 'object' as const } },
+        callLimit: 100, run: r.onGitHub,
+        unavailable: 'github_api_unavailable', errorPrefix: 'github_' });
+      hostToolNames.push(CLAUDE_GITHUB_TOOL);
+      hostInstructions.push(GITHUB_API_INSTRUCTIONS.replaceAll(GITHUB_API_TOOL.name, CLAUDE_GITHUB_TOOL));
+    }
     const onSchedule = r.onSchedule;
     if (commandTools && !review && onSchedule) {
       hostTools.push({ tool: SCHEDULE_TOOL, callLimit: 30, unavailable: 'schedule_unavailable', errorPrefix: 'schedule_',
@@ -290,7 +299,10 @@ export class ClaudeRuntime implements Runtime {
     const reportTodos = !!(commandTools && r.onProgress);
     const builtIns = commandTools && !review ? ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] : [];
     if (reportTodos) builtIns.push(TODO_TOOL);
-    const permitted = [...(commandTools && !review ? ['Bash'] : []), ...(reportTodos ? [TODO_TOOL] : [])];
+    // Unattended runs cannot answer permission prompts. Explicitly allow file
+    // edits inside the configured working directories; the restricted mode,
+    // blockWritesOutsideWorkingDirectories and deny rules still bound them.
+    const permitted = [...(commandTools && !review ? ['Bash', 'Edit', 'Write'] : []), ...(reportTodos ? [TODO_TOOL] : [])];
     const input = JSON.stringify({ type: 'user', session_id: threadId, parent_tool_use_id: null, message: { role: 'user', content } }) + '\n';
     const settings = {
       disableAllHooks: true,

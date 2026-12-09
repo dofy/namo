@@ -203,7 +203,7 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
   assert.ok(rows[1].args.includes('--strict-mcp-config'));
   const policy = JSON.parse(rows[1].args[rows[1].args.indexOf('--settings') + 1]);
   assert.ok(policy.permissions.deny.includes(`Read(/${raw.codex.denyPaths[0]})`));
-  assert.deepEqual(policy.permissions.allow, ['Bash','TodoWrite']);
+  assert.deepEqual(policy.permissions.allow, ['Bash','Edit','Write','TodoWrite']);
   assert.equal(policy.sandbox.enabled, true);
   assert.equal(policy.sandbox.failIfUnavailable, true);
   assert.equal(policy.sandbox.allowUnsandboxedCommands, false);
@@ -332,7 +332,7 @@ test('Claude PR reads send only the selected target to the authenticated host to
   assert.equal(existsSync(bridge.configFile),false);
 });
 
-test('Claude exposes Namo MCP and schedules in new and resumed task sessions with host authorization', async t => {
+test('Claude exposes Namo MCP, GitHub and schedules in new and resumed task sessions with host authorization', async t => {
   const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
   const raw = JSON.parse(readFileSync(f.file, 'utf8'));
   raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
@@ -356,18 +356,18 @@ const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(c
 assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
 assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
 assert.deepEqual(Object.keys(servers), ['namo_host']);
-const name = 'mcp__namo_host__mcp_read', schedule = 'mcp__namo_host__manage_schedule';
-assert.ok(arg('--allowed-tools').split(',').includes(name) && arg('--allowed-tools').split(',').includes(schedule));
-assert.ok(arg('--append-system-prompt').includes(name) && arg('--append-system-prompt').includes(schedule));
+const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', schedule = 'mcp__namo_host__manage_schedule';
+assert.ok([name, github, schedule].every(tool => arg('--allowed-tools').split(',').includes(tool)));
+assert.ok([name, github, schedule].every(tool => arg('--append-system-prompt').includes(tool)));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
-assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'manage_schedule']);
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'manage_schedule']);
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { session_id } = JSON.parse(input);
 assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, schedule] }));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, schedule] }));
 for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
   const reply = await client.callTool({ name: 'mcp_read', arguments: request });
   assert.equal(reply.isError, undefined);
@@ -376,6 +376,9 @@ for (const request of [{ operation: 'connections' }, { operation: 'list', connec
 const listed = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'list' } });
 assert.equal(listed.isError, undefined);
 assert.deepEqual(JSON.parse(listed.content[0].text), { result: 'listed' });
+const githubResult = await client.callTool({ name: 'github_api', arguments: { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' } });
+assert.equal(githubResult.isError, undefined);
+assert.deepEqual(JSON.parse(githubResult.content[0].text), { method: 'GET', endpoint: '/repos/example/repo' });
 const refused = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'pause' } });
 assert.equal(refused.isError, true);
 assert.deepEqual(JSON.parse(refused.content[0].text), { error: 'schedule_unavailable' });
@@ -383,12 +386,18 @@ await client.close();
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
 `, { mode: 0o700 });
   const runtime = runtimeFor(loadConfig(f.file), 'claude');
-  const requests: unknown[] = [], schedules: unknown[] = [];
+  const requests: unknown[] = [], githubRequests: unknown[] = [], schedules: unknown[] = [];
   const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
     onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
       assert.equal(signal.aborted, false);
       requests.push(args);
       return { operation: (args as { operation: string }).operation };
+    },
+    onGitHub: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false);
+      githubRequests.push(args);
+      const request = args as { method: string; endpoint: string };
+      return { method: request.method, endpoint: request.endpoint };
     },
     onSchedule: (args: unknown, callId: string) => {
       assert.equal(typeof callId, 'string');
@@ -402,6 +411,10 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
   assert.equal((await runtime.run({ ...request, threadId: first.threadId })).threadId, first.threadId);
   const turnRequests = [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, write];
   assert.deepEqual(requests, [...turnRequests, ...turnRequests]);
+  assert.deepEqual(githubRequests, [
+    { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
+    { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
+  ]);
   assert.equal(schedules.length, 4);
 });
 
