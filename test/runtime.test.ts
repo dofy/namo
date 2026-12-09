@@ -14,7 +14,7 @@ import { awaitMcpApproval, mcpApprovalCommand } from '../src/mcp-write-approval.
 const FAKE = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
 const write = m => process.stdout.write(JSON.stringify(m)+'\\n');
-let directoryMode=false,waitAfterLate=false,apiRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,planRegistered=false,threadModel,modelInstructions,parallelMode='',parallelReplies=[];
+let directoryMode=false,waitAfterLate=false,apiRegistered=false,pushRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,planRegistered=false,threadModel,modelInstructions,parallelMode='',parallelReplies=[];
 createInterface({input:process.stdin}).on('line', line=>{
  const m=JSON.parse(line);
  if([101,102,103].includes(m.id)&&!m.method){
@@ -38,7 +38,7 @@ createInterface({input:process.stdin}).on('line', line=>{
  if(m.method==='skills/list')return write({id:m.id,result:{data:[{cwd:m.params.cwds[0],skills:[],errors:[]}]}});
  if(m.method==='model/list')return write({id:m.id,result:{data:[{model:'default-model',isDefault:true}],nextCursor:null}});
  if(m.method==='thread/start' && new Set((m.params.dynamicTools??[]).map(t=>Object.hasOwn(t,'type')?'canonical':'legacy')).size>1)return write({id:m.id,error:{code:-32600,message:'mixed dynamic tool formats'}});
- if(m.method==='thread/start'){apiRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='github_api');mcpRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='mcp_read');scheduleRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_schedule');controlRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_namo');}
+ if(m.method==='thread/start'){apiRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='github_api');pushRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='git_push');mcpRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='mcp_read');scheduleRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_schedule');controlRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_namo');}
  if(m.method==='thread/start')planRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='report_task_plan');
  if(m.method==='thread/start'||m.method==='thread/resume'){threadModel=m.params.model;modelInstructions=m.params.developerInstructions;return write({id:m.id,result:{thread:{id:m.params.threadId||'thread-one'}}});}
  if(m.method==='turn/interrupt'&&directoryMode){write({id:m.id,result:{}});return write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'interrupted',items:[]}}});}
@@ -99,6 +99,11 @@ createInterface({input:process.stdin}).on('line', line=>{
   if(prompt==='github-api'||prompt==='github-api-invalid'){
    if(!apiRegistered)return write({id:m.id,error:{code:-32602,message:'github API not registered'}});
    write({id:99,method:'item/tool/call',params:{namespace:null,tool:'github_api',threadId:'thread-one',turnId:prompt==='github-api-invalid'?'foreign-turn':'turn-one',callId:'api-call',arguments:{requestId:'owner-write',method:'POST',endpoint:'/repos/org/repo/issues',body:{title:'requested'}}}});
+   return write({id:m.id,result:{turn:{id:'turn-one'}}});
+  }
+  if(prompt==='git-push'||prompt==='git-push-invalid'){
+   if(!pushRegistered)return write({id:m.id,error:{code:-32602,message:'git push not registered'}});
+   write({id:99,method:'item/tool/call',params:{namespace:null,tool:'git_push',threadId:'thread-one',turnId:prompt==='git-push-invalid'?'foreign-turn':'turn-one',callId:'push-call',arguments:{requestId:'publish',directory:'/example',branch:'main',expectedHead:'b'.repeat(40),expectedRemote:'a'.repeat(40)}}});
    return write({id:m.id,result:{turn:{id:'turn-one'}}});
   }
   if(prompt==='review'||prompt==='review-invalid'){
@@ -362,6 +367,14 @@ test('an explicit active or unknown tool status in a terminal snapshot never bec
  assert.equal((await run('github-api',async args=>{calls++;assert.equal((args as any).method,'POST');return {state:'completed'};})).text,'review received');
  await run('github-api-invalid',async()=>{calls++;throw Error('must not run');});assert.equal(calls,1);
  const failure=await run('github-api',async()=>{throw Error('PRIVATE_CREDENTIAL');});assert.match(failure.text,/github_api_unavailable/);assert.doesNotMatch(failure.text,/PRIVATE_CREDENTIAL/);
+ });
+
+ test('Git push is registered on Codex threads and keeps host errors private',async t=>{
+ const {dir,runtime}=fixture(t);let calls=0;
+ const run=(prompt:string,onGitPush:(args:unknown,signal:AbortSignal)=>Promise<unknown>)=>runtime.run({cwd:dir,prompt,signal:new AbortController().signal,onThread(){},onTurn(){},onGitPush});
+ assert.equal((await run('git-push',async args=>{calls++;assert.equal((args as {requestId:string}).requestId,'publish');return {state:'completed'};})).text,'review received');
+ await run('git-push-invalid',async()=>{calls++;throw Error('must not run');});assert.equal(calls,1);
+ const failure=await run('git-push',async()=>{throw Error('PRIVATE_CREDENTIAL');});assert.match(failure.text,/git_push_unavailable/);assert.doesNotMatch(failure.text,/PRIVATE_CREDENTIAL/);
  });
 
  test('MCP tool is registered on new threads and rejects foreign turns and unsafe errors',async t=>{

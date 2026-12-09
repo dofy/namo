@@ -1,4 +1,5 @@
 import * as lark from '@larksuiteoapi/node-sdk';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Config } from './config.js';
 import type { Incoming } from './store.js';
@@ -13,6 +14,11 @@ import { feishuCardUpdateBody, feishuMessageBody, feishuReplyBody } from './feis
 import { earlierInTopic, topicReplyLimit, type TopicMessage, type TopicReader } from './topic-context.js';
 
 const avatarByteLimit = 2 * 1024 * 1024;
+const acceptanceReactions = ['OK', 'THUMBSUP', 'MUSCLE', 'FISTBUMP', 'SMILE', 'WAVE', 'JIAYI'] as const;
+
+function acceptanceReaction(messageId: string): string {
+  return acceptanceReactions[createHash('sha256').update(messageId).digest()[0]! % acceptanceReactions.length]!;
+}
 
 function avatarSources(value: unknown, domain: Config['feishu']['domain']): URL[] {
   if (typeof value !== 'string' || !URL.canParse(value)) return [];
@@ -247,7 +253,7 @@ export class FeishuTransport implements Sender {
   }
   async react(messageId: string): Promise<string> {
     let response;
-    try { response = await this.client.im.messageReaction.create({path:{message_id:messageId},data:{reaction_type:{emoji_type:'OK'}}}); }
+    try { response = await this.client.im.messageReaction.create({path:{message_id:messageId},data:{reaction_type:{emoji_type:acceptanceReaction(messageId)}}}); }
     catch { throw new SendError(true, 'reaction_transport_unknown'); }
     if(response.code!==0)throw new SendError(false,`feishu_${response.code}`);
     if(!response.data?.reaction_id)throw new SendError(true,'reaction_missing_receipt');

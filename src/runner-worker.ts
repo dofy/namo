@@ -1,6 +1,6 @@
 import { selectAgent, selectedPolicyHash, AgentRegistryError } from './agent-registry.js';
 import { runtimeFor } from './agents.js';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadConfig, type Config } from './config.js';
@@ -8,7 +8,7 @@ import { readWorkerSnapshot, runtimeSecrets } from './runtime-config.js';
 import { digest } from './paths.js';
 import { makeRedactor } from './safety.js';
 import { Store } from './store.js';
-import { Tasks, toolSessionKey } from './tasks.js';
+import { Tasks, hostToolAvailability, toolSessionKey } from './tasks.js';
 import { RuntimeError, type RunControls, type RunResult } from './runtime.js';
 import { EvidenceRecorder } from './evidence.js';
 import { explicitReviewUrl } from './claude-review.js';
@@ -22,6 +22,7 @@ import { admitted, executionPolicy, taskAuthorizationValid } from './access.js';
 import { readReview, assertReviewDelivery } from './github-review.js';
 import { mcpRead, assertMcpDelivery } from './mcp-connections.js';
 import { githubApi } from './github-api.js';
+import { gitPush } from './github-push.js';
 import { Schedules } from './schedules.js';
 import { conversationControl } from './conversation-control.js';
 import { EgoBrowserPrototype, egoExecute, browserAction } from './ego-browser-prototype.js';
@@ -74,9 +75,8 @@ async function main(): Promise<void> {
         || task.policyHash !== selectedPolicyHash(effectiveConfig, selection) || realpathSync(task.cwd) !== task.cwd) throw new RuntimeError('task_configuration_changed');
       const redact = makeRedactor(runtimeSecrets(config));
       const egoBin=join(homedir(),'.local','bin','ego-browser');
-      const browserEligible=!materialReply && process.platform==='darwin' && existsSync(egoBin) && message.envelope?.chatType==='p2p'
-        && message.envelope.kind==='instruction' && config.feishu.allowedUserIds.includes(message.senderId)
-        && !message.key.startsWith('schedule:') && config.codex.networkAccess===true;
+      const availability=hostToolAvailability(config,message,materialReply);
+      const browserEligible=availability.browser;
       const browser=browserEligible ? new EgoBrowserPrototype(egoExecute(egoBin)) : undefined;
       let browserGranted=false, browserBusy=false, permanentId:string|undefined;
       const browserValid=()=>{
@@ -132,7 +132,7 @@ async function main(): Promise<void> {
         onProcess: pid => write(() => { store.db.prepare('UPDATE runner_jobs SET runtimePid=? WHERE runId=?').run(pid, runId); runnerEvent(store, runId, 'runtime_started'); }),
         onThread: thread => write(() => {
           if (selection.adapter === 'codex' && !new Waits(store).resume(task))
-            store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(thread),'1');
+            store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(thread,availability),'1');
           store.saveThread(tasks.sessionKey(task), thread); store.saveRun(task.inboxKey, thread); tasks.saveRun(runId, thread);
           runnerEvent(store, runId, 'thread_bound');
         }),
@@ -180,7 +180,10 @@ async function main(): Promise<void> {
         }} : {}),
         onReview: (args, signal = abort.signal) => readReview(store,file,task,args,signal),
         ...(selection.adapter==='claude' && !message.key.startsWith('schedule:') ? {reviewUrl:explicitReviewUrl(message.text)} : {}),
-        ...(config.github && (config.github.source==='gh'||!!config.github.token)?{onGitHub:(args:unknown,signal:AbortSignal)=>githubApi(store,file,task,args,signal)}:{}),
+        ...(config.github && (config.github.source==='gh'||!!config.github.token)?{
+          onGitHub:(args:unknown,signal:AbortSignal)=>githubApi(store,file,task,args,signal),
+          onGitPush:(args:unknown,signal:AbortSignal)=>gitPush(store,file,task,args,signal),
+        }:{}),
         onControl: (args,callId) => {
           const latest=loadConfig(file);
           if(abort.signal.aborted || !taskAuthorizationValid(config,latest,message)) throw new RuntimeError('access_configuration_changed');

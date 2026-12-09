@@ -46,12 +46,14 @@ export class Profiles {
     return this.store.transaction(() => {
       const before = this.get();
       if (before.version !== version) throw new ProfileError(tr("profiles.profileChangedDraftDidNotOverwriteSaved"));
-      // Self-service writes must trace to an accepted private text message from
-      // this sender. Neither quoted authors nor caller-supplied names are identity.
+      // Self-service writes trace to this sender's accepted private instruction.
+      // A reply may carry an explicit /profile command; quoted content itself
+      // never supplies identity or a profile mutation.
       if (origin.source === 'self') {
         const m = this.store.get(origin.sourceRef);
         if (!m || m.senderId !== this.identity.userId || m.envelope?.chatType !== 'p2p' || m.envelope.type !== 'text' || m.envelope.kind !== 'instruction'
-          || m.envelope.parentId || m.envelope.rootId || m.envelope.materials.length || m.key !== `${this.identity.appId}:${m.messageId}`)
+          || (m.envelope.parentId||m.envelope.rootId) && !/^\/profile(?:\s|$)/.test(m.text.trim())
+          || m.envelope.materials.length || m.envelope.limitations.length || m.key !== `${this.identity.appId}:${m.messageId}`)
           throw new ProfileError(tr("profiles.profilesCanChangedThroughOwnersDirectText"));
       }
       const changed = fields.filter(field => patch[field] !== undefined && patch[field] !== before[field]);

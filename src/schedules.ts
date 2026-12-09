@@ -25,7 +25,7 @@ export class Schedules {
     const quotedResume=!!envelope?.parentId && /^(?:请|请帮我|帮我)?恢复(?:这(?:条|个)定时任务)?[。！!]?$/u.test(text);
     if (!quotedResume && !/^\/schedule(?:\s|$)/.test(text)) return;
     if (envelope?.chatType !== 'p2p' || !['text','post'].includes(envelope.type) || envelope.materials.length || envelope.limitations.length) {
-      return quotedResume ? undefined : '请在机器人私聊中单独发送定时任务命令。';
+      return quotedResume ? undefined : '请在机器人私聊中发送不带附件的定时任务命令。';
     }
     if (quotedResume) {
       const alert=this.store.db.prepare(`SELECT inboxKey FROM outbox
@@ -33,7 +33,7 @@ export class Schedules {
       const match=/^schedule-alert:(S-[A-F0-9]{12}):\d+$/.exec(String(alert?.inboxKey));
       if (!match) return;
       text=`/schedule resume ${match[1]}`;
-    } else if (envelope.parentId || envelope.rootId) return '请在机器人私聊中单独发送定时任务命令。';
+    }
     if (/^\/schedule(?:\s+list)?$/.test(text)) {
       const rows=this.store.db.prepare('SELECT * FROM schedules WHERE ownerId=? AND chatKey=? AND scopeKey=? AND state!=\'deleted\' ORDER BY createdAt DESC LIMIT 100').all(m.senderId,m.chatKey,scopeOf(m)) as unknown as Schedule[];
       return rows.length ? rows.map(r=>{const row=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(`schedule-status:${r.id}`);let detail='';
@@ -102,7 +102,7 @@ export class Schedules {
     if(!row) return;
     if(row.deliveryId) {
       const delivery=`D-${row.deliveryId}`;
-      return `请核对投递 ${delivery}。在私聊中单独发送 /issue ${delivery} 查看消息和处理选项。已收到可确认收到，若决定不再发送可选择放弃。核对后再引用暂停通知回复“恢复”。`;
+      return `请核对投递 ${delivery}。在私聊中发送 /issue ${delivery} 查看消息和处理选项。已收到可确认收到，若决定不再发送可选择放弃。核对后再引用暂停通知回复“恢复”。`;
     }
     return row.taskId ? `请先在工作台核对上次执行的任务 ${row.taskId}。` : '请先在工作台核对上次执行记录。';
   }

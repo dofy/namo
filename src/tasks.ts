@@ -2,6 +2,10 @@ import { isModelId } from './agent-models.js';
 import { deliveries } from './business-storage.js';
 import { legacyPolicyHash, agentSessionKey, type AgentSelection } from './agent-registry.js';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { Config } from './config.js';
 import { Store, type Inbox, type Incoming } from './store.js';
 import { readEvidence } from './evidence.js';
 import { runnerDetails } from './runner-store.js';
@@ -22,7 +26,17 @@ export const conversationalMaterial = (m: Incoming) => m.envelope?.kind === 'mat
   && !silentGroupMaterial(m) && !m.text.trim() && !!m.envelope.materials.length
   && (m.envelope.chatType === 'p2p' || m.envelope.mentionedBot);
 export const sessionKey = (w: string) => `workstream:${w}`;
-export const toolSessionKey = (threadId: string) => `control-tools-v5-thread:${threadId}`;
+export function hostToolAvailability(config: {github?:Config['github'];feishu?:Partial<Config['feishu']>;codex?:Partial<Config['codex']>}, message: Incoming, materialReply = false): {github:boolean;browser:boolean} {
+  return {
+    github: !!config.github && (config.github.source === 'gh' || !!config.github.token),
+    browser: !materialReply && process.platform === 'darwin' && existsSync(join(homedir(), '.local', 'bin', 'ego-browser'))
+      && message.envelope?.chatType === 'p2p' && message.envelope.kind === 'instruction'
+      && config.feishu?.allowedUserIds?.includes(message.senderId) === true && !message.key.startsWith('schedule:')
+      && config.codex?.networkAccess === true,
+  };
+}
+export const toolSessionKey = (threadId: string, availability: {github:boolean;browser:boolean}) =>
+  `control-tools-v6-${Number(availability.github)}${Number(availability.browser)}-thread:${threadId}`;
 export const PROGRESS_DELAY_MS = 200;
 const id = (prefix: string) => `${prefix}-${randomBytes(6).toString('hex').toUpperCase()}`;
 export class TaskInputError extends Error {}
@@ -53,10 +67,10 @@ export class Tasks {
       return true;
     });
   }
-  upgradeToolSession(t:Task):void {
+  upgradeToolSession(t:Task, availability:{github:boolean;browser:boolean}):void {
     if (this.selection(t.id)?.adapter === 'claude') return;
     const key=this.sessionKey(t), thread=this.store.thread(key);
-    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread))) return;
+    if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread,availability))) return;
     this.refreshNativeSession(key, thread);
   }
   refreshContext(t: Task): unknown[] {
@@ -258,7 +272,7 @@ export class Tasks {
     return this.store.transaction(() => {
       if (new Waits(this.store).current(task.id)) throw new TaskInputError('任务正在进入等待。请收到问题后引用回复，或询问任务状态。');
       if (task.state === 'running' && this.selection(task.id)?.adapter === 'claude')
-        throw new TaskInputError('Claude Code 运行中暂不能追加要求。请等任务完成后续接，或先停止当前任务。');
+        throw new TaskInputError('Claude Code 运行中无法实时修改；请把补充要求作为后续任务提交。');
       if(task.state==='running'&&(m.envelope?.materials?.length??0)>0)throw new TaskInputError('运行中的任务暂不支持追加附件。请等任务完成后重新发送附件和要求，或先停止任务再新建任务；这条附件未加入执行。');
       const version = task.inputVersion + 1;
       if (version > 100) throw new TaskInputError('本任务已达到 100 个输入版本，请明确发起后续任务。');

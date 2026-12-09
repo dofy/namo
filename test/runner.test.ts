@@ -203,7 +203,7 @@ else output({ type: 'result', subtype: 'success', is_error: false, session_id: i
   assert.ok(rows[1].args.includes('--strict-mcp-config'));
   const policy = JSON.parse(rows[1].args[rows[1].args.indexOf('--settings') + 1]);
   assert.ok(policy.permissions.deny.includes(`Read(/${raw.codex.denyPaths[0]})`));
-  assert.deepEqual(policy.permissions.allow, ['Bash','TodoWrite']);
+  assert.deepEqual(policy.permissions.allow, ['Bash','Edit','Write','TodoWrite']);
   assert.equal(policy.sandbox.enabled, true);
   assert.equal(policy.sandbox.failIfUnavailable, true);
   assert.equal(policy.sandbox.allowUnsandboxedCommands, false);
@@ -332,7 +332,7 @@ test('Claude PR reads send only the selected target to the authenticated host to
   assert.equal(existsSync(bridge.configFile),false);
 });
 
-test('Claude exposes Namo MCP and schedules in new and resumed task sessions with host authorization', async t => {
+test('Claude exposes authorized Namo host tools in new and resumed task sessions', async t => {
   const f = fixture(t), bin = join(f.dir, 'claude-mcp.mjs'), credential = 'fixture-linear-token';
   const raw = JSON.parse(readFileSync(f.file, 'utf8'));
   raw.agents = { profiles: { claude: { enabled: true, adapter: 'claude', bin,
@@ -356,18 +356,18 @@ const config = readFileSync(arg('--mcp-config'), 'utf8'), servers = JSON.parse(c
 assert.equal(statSync(arg('--mcp-config')).mode & 0o777, 0o600);
 assert.ok(!config.includes(${JSON.stringify(credential)}) && !config.includes('linear.app'));
 assert.deepEqual(Object.keys(servers), ['namo_host']);
-const name = 'mcp__namo_host__mcp_read', schedule = 'mcp__namo_host__manage_schedule';
-assert.ok(arg('--allowed-tools').split(',').includes(name) && arg('--allowed-tools').split(',').includes(schedule));
-assert.ok(arg('--append-system-prompt').includes(name) && arg('--append-system-prompt').includes(schedule));
+const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', push = 'mcp__namo_host__git_push', schedule = 'mcp__namo_host__manage_schedule', control = 'mcp__namo_host__manage_namo', browser = 'mcp__namo_host__ego_browser', review = 'mcp__namo_host__read_pull_request';
+assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--allowed-tools').split(',').includes(tool)));
+assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--append-system-prompt').includes(tool)));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
-assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'manage_schedule']);
+assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['mcp_read', 'github_api', 'git_push', 'manage_schedule', 'manage_namo', 'ego_browser', 'read_pull_request']);
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const { session_id } = JSON.parse(input);
 assert.equal(arg(args.includes('--resume') ? '--resume' : '--session-id'), session_id);
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, schedule] }));
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id, tools: [...arg('--tools').split(','), name, github, push, schedule, control, browser, review] }));
 for (const request of [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, ${JSON.stringify(write)}]) {
   const reply = await client.callTool({ name: 'mcp_read', arguments: request });
   assert.equal(reply.isError, undefined);
@@ -376,6 +376,21 @@ for (const request of [{ operation: 'connections' }, { operation: 'list', connec
 const listed = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'list' } });
 assert.equal(listed.isError, undefined);
 assert.deepEqual(JSON.parse(listed.content[0].text), { result: 'listed' });
+const githubResult = await client.callTool({ name: 'github_api', arguments: { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' } });
+assert.equal(githubResult.isError, undefined);
+assert.deepEqual(JSON.parse(githubResult.content[0].text), { method: 'GET', endpoint: '/repos/example/repo' });
+const pushResult = await client.callTool({ name: 'git_push', arguments: { requestId:'publish', directory:'/example', branch:'main', expectedHead:'b'.repeat(40), expectedRemote:'a'.repeat(40) } });
+assert.equal(pushResult.isError, undefined);
+assert.deepEqual(JSON.parse(pushResult.content[0].text), { state:'completed' });
+const controlResult = await client.callTool({ name: 'manage_namo', arguments: { operation:'tasks' } });
+assert.equal(controlResult.isError, undefined);
+assert.deepEqual(JSON.parse(controlResult.content[0].text), { result:'listed' });
+const browserResult = await client.callTool({ name: 'ego_browser', arguments: { operation:'snapshot' } });
+assert.equal(browserResult.isError, undefined);
+assert.deepEqual(JSON.parse(browserResult.content[0].text), { result:'browser snapshot' });
+const reviewResult = await client.callTool({ name: 'read_pull_request', arguments: { url:'https://github.com/example/repo/pull/1' } });
+assert.equal(reviewResult.isError, undefined);
+assert.deepEqual(JSON.parse(reviewResult.content[0].text), { result:'reviewed' });
 const refused = await client.callTool({ name: 'manage_schedule', arguments: { operation: 'pause' } });
 assert.equal(refused.isError, true);
 assert.deepEqual(JSON.parse(refused.content[0].text), { error: 'schedule_unavailable' });
@@ -383,12 +398,21 @@ await client.close();
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id, result: 'Connected' }));
 `, { mode: 0o700 });
   const runtime = runtimeFor(loadConfig(f.file), 'claude');
-  const requests: unknown[] = [], schedules: unknown[] = [];
+  const requests: unknown[] = [], githubRequests: unknown[] = [], pushRequests: unknown[] = [], schedules: unknown[] = [], controls: unknown[] = [], browsers: unknown[] = [], reviews: unknown[] = [];
   const request = { cwd: f.project, taskId: 'fixture-task', prompt: 'test', signal: new AbortController().signal,
     onThread() {}, onTurn() {}, onMcp: async (args: unknown, signal: AbortSignal) => {
       assert.equal(signal.aborted, false);
       requests.push(args);
       return { operation: (args as { operation: string }).operation };
+    },
+    onGitHub: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false);
+      githubRequests.push(args);
+      const request = args as { method: string; endpoint: string };
+      return { method: request.method, endpoint: request.endpoint };
+    },
+    onGitPush: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted,false);pushRequests.push(args);return {state:'completed'};
     },
     onSchedule: (args: unknown, callId: string) => {
       assert.equal(typeof callId, 'string');
@@ -396,13 +420,30 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
       if ((args as { operation: string }).operation !== 'list') throw Error('access_configuration_changed');
       return { result: 'listed' };
     },
+    onControl: (args: unknown, callId: string) => {
+      assert.equal(typeof callId, 'string'); controls.push(args); return { result:'listed' };
+    },
+    onBrowser: async (args: unknown, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false); browsers.push(args); return { result:'browser snapshot' };
+    },
+    onReview: async (args: unknown, signal?: AbortSignal) => {
+      assert.equal(signal?.aborted, false); reviews.push(args); return { result:'reviewed' };
+    },
   };
   const first = await runtime.run(request);
   assert.equal(first.text, 'Connected');
   assert.equal((await runtime.run({ ...request, threadId: first.threadId })).threadId, first.threadId);
   const turnRequests = [{ operation: 'connections' }, { operation: 'list', connection: 'linear' }, write];
   assert.deepEqual(requests, [...turnRequests, ...turnRequests]);
+  assert.deepEqual(githubRequests, [
+    { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
+    { requestId: 'check', method: 'GET', endpoint: '/repos/example/repo' },
+  ]);
+  assert.equal(pushRequests.length,2);
   assert.equal(schedules.length, 4);
+  assert.deepEqual(controls,[{operation:'tasks'},{operation:'tasks'}]);
+  assert.deepEqual(browsers,[{operation:'snapshot'},{operation:'snapshot'}]);
+  assert.deepEqual(reviews,[{url:'https://github.com/example/repo/pull/1'},{url:'https://github.com/example/repo/pull/1'}]);
 });
 
 test('PR ast-grep matches syntax instead of text and bounds its output', async () => {
@@ -1100,6 +1141,18 @@ test('out-of-band natural intent is classified while the original task is runnin
  await wait(()=>starts===1);receiver.accept(message('cancel-natural','别继续刚才那件事了'));
  await wait(()=>f.tasks.get(f.store.get('work-natural')!.taskId!)?.state==='cancelled');
  assert.equal(classifications,1);assert.equal(starts,1);assert.equal(f.store.get('cancel-natural')?.text,'别继续刚才那件事了');
+});
+
+test('failed control classification queues a follow-up without asking for a separate stop message',async t=>{
+ const f=fixture(t);let starts=0;
+ const runtime:Runtime={run(r){starts++;return new Promise((_resolve,reject)=>r.signal.addEventListener('abort',()=>reject(new RuntimeError('cancelled')),{once:true}));},
+  async classifyControl(){throw new RuntimeError('control_classification_failed');}};
+ const receiver=new Engine(f.store,runtime,{async send(_chat,_text,uuid){return uuid;}},f.config);
+ t.after(()=>receiver.stop());receiver.start();receiver.accept(message('running-work','long work'));
+ await wait(()=>starts===1);receiver.accept(message('follow-up','核对提交作者'));
+ await wait(()=>!!f.store.get('follow-up')?.taskId);
+ assert.equal(f.tasks.get(f.store.get('follow-up')!.taskId!)?.state,'queued');
+ assert.equal(f.store.db.prepare("SELECT 1 FROM output_sources WHERE inboxKey='follow-up' AND kind='control-classification-notice'").get(),undefined);
 });
 
 

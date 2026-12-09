@@ -14,7 +14,7 @@ import { ApprovalService } from './approval-service.js';
 import { chatWorkspace } from './safety.js';
 import { Store, type Incoming, type Inbox, type Outbox } from './store.js';
 import { RuntimeError, MATERIAL_REPLY_INSTRUCTIONS, type Runtime, type RunControls } from './runtime.js';
-import { Tasks, TaskInputError, policyHash, scopeOf, conversationalMaterial, silentGroupMaterial, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
+import { Tasks, TaskInputError, policyHash, scopeOf, conversationalMaterial, silentGroupMaterial, hostToolAvailability, toolSessionKey, type Task, type WorkspaceBinding } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { Recovery, RecoveryError } from './recovery.js';
 import { Cards, renderTaskListCard, resultCardRequestBytes, type CardEvent } from './cards.js';
@@ -243,6 +243,17 @@ export class Engine {
         const pending=this.tasks.pending(m).filter(t=>t.scopeKey===scopeOf(m));
         if(!all && !stop?.[1] && pending.length>1) {if(this.store.claim(m.key))this.store.finish(m.key,'有多个未完成任务，请说明要停止哪一个。');return true;}
         m={...m,text:`/cancel${stop?.[1]?` ${stop[1]}`:''}`};
+      } else if (/^(?:请|麻烦|帮我|请帮我)?(?:先)?(?:暂停|停止|取消|终止)(?:一下)?(?:当前|这次|这个)?(?:任务|执行|推送)[，,；;\s]+\S/u.test(text)) {
+        const pending=this.tasks.pending(m).filter(t=>t.scopeKey===scopeOf(m)&&t.state==='running');
+        const referenced=this.tasks.referenced(m);
+        const target=referenced?.state==='running'?referenced:!referenced&&pending.length===1?pending[0]:undefined;
+        if(pending.length>1&&!target) {if(this.store.claim(m.key))this.store.finish(m.key,'有多个正在执行的任务，请引用要暂停的任务并附上后续要求。');return true;}
+        if(target) {
+          const stopped=this.tasks.cancel(target);
+          this.route(this.store.get(m.key)!,false,target);
+          if(stopped&&this.store.get(m.key)?.taskId)this.store.addOutput(m.key,'control-notice','已请求停止所指任务；已发生的操作不会自动撤销。后续要求已排队，将在前一任务停止后执行。');
+          return true;
+        }
       } else if(/^(?:请|帮我|请帮我)?(?:查看|看看|查询|列出)(?:一下)?(?:我的)?任务(?:列表|清单)$/u.test(text))m={...m,text:'/tasks'};
       else if(/^(?:请|帮我|请帮我)?(?:查看|看看|查询)(?:一下)?(?:当前|我的)?(?:任务状态|服务状态)$/u.test(text))m={...m,text:'/status'};
     }
@@ -360,8 +371,8 @@ export class Engine {
   private agentCommand(m: Incoming): string {
     const f = this.config.feishu, codex = this.config.codex, e = m.envelope;
     if (e?.chatType !== 'p2p' || e.kind !== 'instruction' || e.type !== 'text'
-      || e.parentId || e.rootId || e.materials.length || e.limitations.length)
-      return '请在机器人私聊中单独发送 /agent 文字命令。';
+      || e.materials.length || e.limitations.length)
+      return '请在机器人私聊中发送不带附件的 /agent 文字命令。';
     if (!codex || !f || !admitted(this.contextConfig().feishu, m.senderId, m.chatId, e.tenantKey))
       return '当前身份未获准切换执行器。';
     const config = { ...this.config, codex };
@@ -385,8 +396,8 @@ export class Engine {
   }
   private modelCommand(m: Incoming): string {
     const f = this.config.feishu, e = m.envelope, codex = this.config.codex;
-    if (e?.chatType !== 'p2p' || e.kind !== 'instruction' || e.type !== 'text' || e.parentId || e.rootId || e.materials.length || e.limitations.length)
-      return '请在机器人私聊中单独发送 /model 文字命令。';
+    if (e?.chatType !== 'p2p' || e.kind !== 'instruction' || e.type !== 'text' || e.materials.length || e.limitations.length)
+      return '请在机器人私聊中发送不带附件的 /model 文字命令。';
     if (!f || !codex) return '当前 Agent 不可用。';
     const parts = m.text.trim().split(/\s+/);
     if (parts.length > 2) return '发送 `/model` 查询，或发送 `/model 模型ID` 设置共享模型。';
@@ -420,7 +431,7 @@ export class Engine {
   private profileCommand(m: Incoming): string {
     // Unknown/legacy chat types fail closed, and group replies never include a profile.
     if (m.envelope?.chatType !== 'p2p') return '用户档案仅在机器人私聊中查看和修改，请私聊发送 /profile。';
-    if (m.envelope.type !== 'text' || m.envelope.parentId || m.envelope.rootId || m.envelope.materials.length) return '请单独发送 /profile 文字命令；引用、转发和材料不会修改档案。';
+    if (m.envelope.kind !== 'instruction' || m.envelope.type !== 'text' || m.envelope.materials.length || m.envelope.limitations.length) return '请在私聊中发送不带附件的 /profile 文字命令。';
     const f = this.config.feishu;
     if (!f?.appId || !f.domain || !(f.access ? admitted(f as Config['feishu'],m.senderId,m.chatId,m.envelope?.tenantKey) : f.allowedUserIds?.includes(m.senderId))) return '当前身份未获准访问档案，请先通过本机初始化完成配对。';
     try {
@@ -612,7 +623,6 @@ export class Engine {
       const category=error instanceof RuntimeError && ['schema','rate_limit','quota','authentication','other'].includes(error.detail??'')?error.detail:undefined;this.log('control_classification_failed',{code,...(category?{category}:{})});
       this.store.transaction(()=>{const m=this.store.get(message.key);if(m?.state==='queued'&&!m.taskId){
         this.store.db.prepare('DELETE FROM settings WHERE key=?').run(`control-classify:${message.key}`);
-        this.store.addOutput(m.key,'control-classification-notice','这条消息已按普通任务排队。如需停止当前任务，请单独发送“停止”。');
         this.route(m,true);
       }});
     }).catch(()=>{if(!this.stopped)this.fatal('control_storage_error');}).finally(()=>{this.controlRunning=undefined;this.controlAbort=undefined;void this.pump();});
@@ -633,7 +643,11 @@ export class Engine {
       const wait=new Waits(this.store).current(task.id);
       if(wait){try{new Waits(this.store).answer(wait,m,m.text);this.reply(m,'回答已保存，将继续原任务。');return;}catch(e){if(e instanceof WaitInputError){this.reply(m,e.message);return;}throw e;}}
     }
-    if(result.kind==='amend' && task&&['running','queued'].includes(task.state)) {this.tasks.amend(task,m);return;}
+    if(result.kind==='amend' && task&&['running','queued'].includes(task.state)) {
+      if(task.state==='running'&&this.tasks.selection(task.id)?.adapter==='claude')this.route(m,true,task);
+      else this.tasks.amend(task,m);
+      return;
+    }
     if(result.kind==='control' && typeof result.operation==='string' && pending.length && this.config.file) {
       const current=task??pending[0], args={...result} as Record<string,unknown>;delete args.kind;
       if (task && result.operation === 'model') args.id = task.id;
@@ -862,7 +876,7 @@ export class Engine {
             const thread = this.tasks.thread(task);
             if (thread && claudeSessionExceededContext(resolveAgent({...this.config,codex}, selection).home, cwd, thread))
               this.tasks.refreshNativeSession(this.tasks.sessionKey(task), thread);
-          } else this.tasks.upgradeToolSession(task);
+          } else this.tasks.upgradeToolSession(task, this.runtime.persistent ? hostToolAvailability(this.config,m,materialReply) : {github:false,browser:false});
         }
         recordActivity(this.store, run, 'connecting');
         const feishu:Config['feishu']={appId:'local',appSecret:'',allowedUserIds:[],allowedChatIds:[],requireMention:true,domain:'feishu',...this.config.feishu};
@@ -932,7 +946,7 @@ export class Engine {
         onSchedule: (args,callId) => new Schedules(this.store).tool(m,args,callId,()=>this.workspace(m,task)),
         onActivity: phase => recordActivity(this.store, run, phase),
         onProgress: event => recordProgress(this.store, run, event, this.redact),
-        onThread: threadId => { if (materialReply) return; if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(threadId),'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
+        onThread: threadId => { if (materialReply) return; if (this.tasks.selection(task.id)?.adapter !== 'claude' && !new Waits(this.store).resume(task)) this.store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(threadId,this.runtime.persistent ? hostToolAvailability(this.config,m,materialReply) : {github:false,browser:false}),'1'); this.store.saveThread(this.tasks.sessionKey(task), threadId); this.store.saveRun(m.key, threadId); this.tasks.saveRun(run, threadId); },
         onTurn: turnId => { if (materialReply) return; const threadId = this.store.thread(this.tasks.sessionKey(task)); if (threadId) { this.store.saveRun(m.key, threadId, turnId); this.tasks.saveRun(run, threadId, turnId); } },
         onReady: controls => { const slot = this.active.get(this.slotKey(task)); if (slot?.task.id === task.id) { slot.controls = controls; void this.steer(slot).catch(() => this.fatal('revision_storage_error')); } },
         onEvidence: item => evidence!.observe(item),
@@ -1002,7 +1016,7 @@ export class Engine {
       this.log('turn_failed', { messageId: m.messageId, code });
     }
   }
-  private route(m: Inbox, acceptedBeforeDrain=false): void {
+  private route(m: Inbox, acceptedBeforeDrain=false, followUp?: Task): void {
     const silent = silentGroupMaterial(m);
     try {
       // Topic replies point at the root even without an explicit quotation.
@@ -1040,7 +1054,7 @@ export class Engine {
       // In a Feishu topic every post reply points at the topic root, even when
       // the user did not quote a task. Do not interpret that link as a quote.
       const materialRef = !explicit && !topicRoot ? this.tasks.referenceMaterial(m) : undefined;
-      const ref = explicit ? this.tasks.owned(explicit[1], m) : topicRoot || materialRef ? undefined : this.tasks.referenced(m);
+      const ref = explicit ? this.tasks.owned(explicit[1], m) : followUp ?? (topicRoot || materialRef ? undefined : this.tasks.referenced(m));
       const envelope = m.envelope;
       const readQuote = !explicit && !ref && !materialRef && !topicRoot && envelope?.kind === 'instruction'
         && !!envelope.parentId && !m.key.startsWith('schedule:')
@@ -1052,7 +1066,8 @@ export class Engine {
       }
       if (m.envelope?.kind === 'material') { this.tasks.material(m, workspace); return; }
       if (ref?.state === 'waiting') { this.reply(m, '任务正在等待补充，请引用它的问题回复。'); return; }
-      if (ref && ['queued', 'running'].includes(ref.state)) {
+      const followUpRequired=ref?.state==='running'&&(this.tasks.selection(ref.id)?.adapter==='claude'||!!this.store.get(ref.inboxKey)?.cancelRequested);
+      if (ref && ['queued', 'running'].includes(ref.state) && !followUpRequired) {
         this.tasks.amend(ref, m); return;
       }
       const delivery=/^\/run\s+--deliver\s+(\S+)\s+--\s+\S/.exec(m.text);
@@ -1067,7 +1082,7 @@ export class Engine {
         if(delivery)this.artifacts.intent(m,task,delivery[1]);
       });
       if (!m.key.startsWith('material-reply:') && this.config.feishu?.progressUpdates !== false) {
-        this.store.addOutput(m.key, 'progress', '正在处理，完成后会在这里回复。');
+        this.store.addOutput(m.key, 'progress', followUpRequired?'补充要求已保存为后续任务，当前任务结束后继续处理。':'正在处理，完成后会在这里回复。');
         this.store.db.prepare("UPDATE outbox SET state='deferred' WHERE inboxKey=? AND kind='progress' AND state='pending'").run(m.key);
       }
     } catch (e) {

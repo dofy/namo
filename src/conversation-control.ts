@@ -65,7 +65,12 @@ export function conversationControl(store:Store,config:Config,message:Incoming,c
           const input:Incoming={...message,key:syntheticKey,text:value,envelope:{...message.envelope!,parentId:undefined,rootId:undefined,materials:[],limitations:[],kind:a.operation==='stage_material'?'material':'instruction'}};
           if(a.operation==='amend'){
             const t=target(id);if(!t || t.id===current.id || !['running','queued'].includes(t.state)){result='未找到可追加要求的任务。';break;}
-            store.enqueue(input);tasks.amend(t,input);result='补充要求已保存，将送给原任务。';
+            store.enqueue(input);
+            if(t.state==='running'&&tasks.selection(t.id)?.adapter==='claude'){
+              const selection=tasks.selection(t.id);
+              tasks.create(store.get(input.key)!,{cwd:t.cwd,directories:tasks.directories(t),policyHash:t.policyHash,...(selection?{agentSelection:selection}:{})},t,selection);
+              result='补充要求已保存为后续任务，当前 Claude 任务结束后继续处理。';
+            } else {tasks.amend(t,input);result='补充要求已保存，将送给原任务。';}
           } else if(a.operation==='resume') {
             const w=new Waits(store).get(id);if(!w){result='未找到等待事项。';break;}
             store.enqueue(input);new Waits(store).answer(w,input,value);store.db.prepare("UPDATE inbox SET state='linked' WHERE key=?").run(input.key);result='回答已保存，原任务将继续。';

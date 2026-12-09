@@ -26,6 +26,7 @@ export interface RunRequest {
   onReview?: (arguments_: unknown, signal?: AbortSignal) => Promise<unknown>;
   reviewUrl?: string;
   onGitHub?: (arguments_: unknown, signal: AbortSignal) => Promise<unknown>;
+  onGitPush?: (arguments_: unknown, signal: AbortSignal) => Promise<unknown>;
   onMcp?: (arguments_: unknown, signal: AbortSignal) => Promise<unknown>;
   onBrowser?: (arguments_: unknown, signal: AbortSignal) => Promise<unknown>;
   onEvidence?: (item: EvidenceItem) => void;
