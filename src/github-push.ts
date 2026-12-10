@@ -11,12 +11,12 @@ import type { Task } from './tasks.js';
 import { Tasks } from './tasks.js';
 
 export const GIT_PUSH_TOOL={type:'function',name:'git_push',
-  description:'Publish an existing local commit to the connected GitHub repository by fast-forward push. Host keeps credentials private and verifies the remote ref.',
+  description:'Publish an existing local commit to GitHub. Use this host tool whenever a task asks to push or publish a commit, including scheduled tasks; shell git push has no host credentials. Fast-forward only, with remote verification.',
   inputSchema:{type:'object',properties:{
     requestId:{type:'string'},directory:{type:'string'},branch:{type:'string'},
     expectedHead:{type:'string'},expectedRemote:{type:'string'},
   },required:['requestId','directory','branch','expectedHead','expectedRemote'],additionalProperties:false}};
-export const GIT_PUSH_INSTRUCTIONS='Use git_push for an existing local Git commit; use github_api for REST and GraphQL. Before calling git_push, check the local HEAD, author and committer, origin repository, and remote branch SHA (github_api can read /repos/{owner}/{repo}/git/ref/heads/{branch}). Supply the same requestId if checking an uncertain call. The host only performs a fast-forward push to the connected GitHub account and verifies the remote ref. Never force push or copy credentials into shell commands. A cancelled or unknown push requires remote verification before another write.';
+export const GIT_PUSH_INSTRUCTIONS='用户要求推送、发布或提交到 GitHub 时（包括定时任务），先在本地完成提交，再调用 git_push 发布。不要在 Bash 中执行 git push：沙箱没有宿主凭据，SSH、DNS 或凭据失败不能证明宿主推送不可用。调用前核对本地 HEAD、作者和提交者、origin 仓库及远端分支 SHA；远端可用 github_api 查询 /repos/{owner}/{repo}/git/ref/heads/{branch}。git_push 会通过宿主凭据执行快进推送并核实远端，即使 origin 使用 SSH 也是如此。用同一个 requestId 查询结果不明的调用；取消或结果不明时先核对远端，不要直接再次写入。不得强推或把凭据放入 shell 命令。';
 
 export class GitPushError extends Error { constructor(readonly code:string){super(code);this.name='GitPushError';} }
 interface PushRequest {requestId:string;directory:string;branch:string;expectedHead:string;expectedRemote:string}
