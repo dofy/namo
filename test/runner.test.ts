@@ -359,6 +359,8 @@ assert.deepEqual(Object.keys(servers), ['namo_host']);
 const name = 'mcp__namo_host__mcp_read', github = 'mcp__namo_host__github_api', push = 'mcp__namo_host__git_push', schedule = 'mcp__namo_host__manage_schedule', control = 'mcp__namo_host__manage_namo', browser = 'mcp__namo_host__ego_browser', review = 'mcp__namo_host__read_pull_request';
 assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--allowed-tools').split(',').includes(tool)));
 assert.ok([name, github, push, schedule, control, browser, review].every(tool => arg('--append-system-prompt').includes(tool)));
+assert.ok(arg('--append-system-prompt').includes('不要在 Bash 中执行 git push'));
+assert.ok(arg('--append-system-prompt').includes('包括定时任务'));
 const connection = servers.namo_host;
 const client = new Client({ name: 'fixture', version: '1' });
 await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
