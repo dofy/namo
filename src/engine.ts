@@ -200,7 +200,10 @@ export class Engine {
       } else this.route(this.store.get(m.key)!);
     }
     this.autoMemories?.enqueue([m.key],this.tasks.binding(m)?.cwd??null,`message:${m.key}`);
-    if (this.store.get(m.key)?.taskId && this.config.feishu?.reactions !== false) this.feedback.accepted(m.key);
+    this.acceptedFeedback(m.key);
+  }
+  private acceptedFeedback(key: string): void {
+    if (this.config.feishu?.reactions !== false && this.store.get(key)?.taskId) this.feedback.accepted(key);
   }
   private handleControl(m: Incoming): boolean {
     if (m.envelope?.kind === 'material') return false;
@@ -607,12 +610,12 @@ export class Engine {
     const limit = this.dailyTurnLimit;
     const charge = pending.length && limit ? this.store.transaction(() => this.dailyTurns.charge(limit)) : undefined;
     if(!pending.length||charge?.state==='invalid'||charge?.state==='exhausted'){
-      this.store.transaction(()=>{this.store.db.prepare('DELETE FROM settings WHERE key=?').run(`control-classify:${message.key}`);this.route(this.store.get(message.key)!,true);});return;
+      this.store.transaction(()=>{this.store.db.prepare('DELETE FROM settings WHERE key=?').run(`control-classify:${message.key}`);this.route(this.store.get(message.key)!,true);this.acceptedFeedback(message.key);});return;
     }
     this.controlAbort=new AbortController();
     this.controlRunning=this.runtime.classifyControl(input,this.controlAbort.signal).then(result=>{
       if(this.stopped)return;
-      this.store.transaction(()=>this.finishControlClassification(message,result));
+      this.store.transaction(()=>{this.finishControlClassification(message,result);this.acceptedFeedback(message.key);});
       for(const slot of this.active.values()) {
         if(this.store.get(slot.key)?.cancelRequested)slot.abort.abort();
         if(slot.task.chatKey===message.chatKey&&slot.task.ownerId===message.senderId&&slot.task.scopeKey===scopeOf(message))void this.steer(slot).catch(()=>this.fatal('revision_storage_error'));
@@ -624,6 +627,7 @@ export class Engine {
       this.store.transaction(()=>{const m=this.store.get(message.key);if(m?.state==='queued'&&!m.taskId){
         this.store.db.prepare('DELETE FROM settings WHERE key=?').run(`control-classify:${message.key}`);
         this.route(m,true);
+        this.acceptedFeedback(message.key);
       }});
     }).catch(()=>{if(!this.stopped)this.fatal('control_storage_error');}).finally(()=>{this.controlRunning=undefined;this.controlAbort=undefined;void this.pump();});
   }

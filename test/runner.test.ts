@@ -1145,15 +1145,38 @@ test('out-of-band natural intent is classified while the original task is runnin
  assert.equal(classifications,1);assert.equal(starts,1);assert.equal(f.store.get('cancel-natural')?.text,'别继续刚才那件事了');
 });
 
+test('a classified amendment gets its own acceptance reaction after task binding',async t=>{
+ const f=fixture(t),reacted:string[]=[],removed:string[]=[];let finish:(()=>void)|undefined,resolveClassification:((result:{kind:'amend'})=>void)|undefined;
+ const runtime:Runtime={run(r){r.onReady?.({async steer(){return 'accepted';}});return new Promise(resolve=>{finish=()=>resolve({text:'done',threadId:'thread',turnId:'turn'});});},
+  classifyControl(){return new Promise(resolve=>{resolveClassification=resolve;});}};
+ const receiver=new Engine(f.store,runtime,{async send(_chat,_text,uuid){return uuid;},
+  async react(id){reacted.push(id);return `reaction-${id}`;},async unreact(id){removed.push(id);}},f.config);
+ t.after(async()=>{finish?.();await receiver.stop();});receiver.start();receiver.accept(message('first','处理原任务'));
+ await wait(()=>f.store.db.prepare("SELECT state FROM message_feedback WHERE inboxKey='first'").get()?.state==='added');
+ receiver.accept(message('second','再补充一项'));
+ await wait(()=>!!resolveClassification);
+ assert.equal(f.store.get('second')?.taskId,null);
+ assert.equal(f.store.db.prepare("SELECT 1 FROM message_feedback WHERE inboxKey='second'").get(),undefined);
+ resolveClassification!({kind:'amend'});
+ await wait(()=>f.store.db.prepare("SELECT state FROM message_feedback WHERE inboxKey='second'").get()?.state==='added');
+ assert.equal(f.store.get('second')?.taskId,f.store.get('first')?.taskId);
+ assert.deepEqual(reacted,['first','second']);
+ finish!();await wait(()=>f.store.get('first')?.state==='replied');
+ await wait(()=>f.store.db.prepare("SELECT COUNT(*) n FROM message_feedback WHERE state='removed'").get()?.n===2);
+ assert.deepEqual(removed,['first','second']);
+});
+
 test('failed control classification queues a follow-up without asking for a separate stop message',async t=>{
- const f=fixture(t);let starts=0;
+ const f=fixture(t),reacted:string[]=[];let starts=0;
  const runtime:Runtime={run(r){starts++;return new Promise((_resolve,reject)=>r.signal.addEventListener('abort',()=>reject(new RuntimeError('cancelled')),{once:true}));},
   async classifyControl(){throw new RuntimeError('control_classification_failed');}};
- const receiver=new Engine(f.store,runtime,{async send(_chat,_text,uuid){return uuid;}},f.config);
+ const receiver=new Engine(f.store,runtime,{async send(_chat,_text,uuid){return uuid;},async react(id){reacted.push(id);return `reaction-${id}`;}},f.config);
  t.after(()=>receiver.stop());receiver.start();receiver.accept(message('running-work','long work'));
  await wait(()=>starts===1);receiver.accept(message('follow-up','核对提交作者'));
  await wait(()=>!!f.store.get('follow-up')?.taskId);
+ await wait(()=>f.store.db.prepare("SELECT state FROM message_feedback WHERE inboxKey='follow-up'").get()?.state==='added');
  assert.equal(f.tasks.get(f.store.get('follow-up')!.taskId!)?.state,'queued');
+ assert.deepEqual(reacted,['running-work','follow-up']);
  assert.equal(f.store.db.prepare("SELECT 1 FROM output_sources WHERE inboxKey='follow-up' AND kind='control-classification-notice'").get(),undefined);
 });
 
