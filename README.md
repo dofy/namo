@@ -14,9 +14,9 @@ Namo brings an AI agent into the conversations where your work happens. Send it 
 
 ## What Namo can do
 
-- **Work from chat.** Give Namo a task in Feishu or Lark, follow its progress, and answer questions when it needs more information.
-- **Work with your projects.** Let it use the directories and connected services you authorize, including GitHub, remote MCP services and trusted local stdio MCP tools.
-- **Keep track of work.** Review tasks, sessions, execution evidence, schedules and settings in a local workbench.
+- **Work from chat.** Give Namo a task in Feishu or Lark, follow its progress, add instructions while it runs, and answer questions when it needs more information.
+- **Work with your projects.** Let Codex or Claude Code use the directories and connected services you authorize, including GitHub, remote MCP services and trusted local stdio MCP tools. They can request a verified push for commits made in an authorized repository.
+- **Keep track of work.** Create and manage recurring tasks in chat, then review tasks, sessions, execution evidence, schedules and settings in a local workbench.
 - **Remember useful context.** Use an optional assistant profile and scoped memory to carry relevant context across conversations.
 - **Run on your own machine.** Namo stores task state locally and uses the official Codex or Claude Code CLI for execution.
 

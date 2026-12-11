@@ -54,7 +54,7 @@ pnpm cli init
 
 ```sh
 pnpm pack
-npm install -g ./dofy-namo-0.9.0.tgz
+npm install -g ./dofy-namo-0.10.0.tgz
 namo init
 ```
 

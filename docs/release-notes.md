@@ -1,5 +1,21 @@
 # Release notes
 
+## 0.10.0 — 2026-12-11
+
+- Claude Code tasks can create and manage scheduled tasks. Codex and Claude Code
+  can use the same scoped host tools for GitHub, verified Git pushes and other
+  configured capabilities.
+- A follow-up message can join an active task without requiring a separate stop
+  message. Newly bound amendments receive their own acceptance reaction, and
+  the reaction varies between messages.
+- Scheduled Claude tasks can edit authorized repositories and request a host
+  push. Push requests require a full expected remote commit SHA so a stale or
+  uncertain remote state cannot be mistaken for a successful update.
+- Feishu replies render HTML break tags as line breaks outside code spans and
+  fenced code blocks.
+- Existing background services need a receiver restart for this upgrade.
+  Follow the [offline upgrade procedure](operations.md#installation-upgrades-and-rollback).
+
 ## 0.9.0 — 2026-12-04
 
 - Claude and Codex tasks can send generated images as Feishu image messages
