@@ -10,7 +10,7 @@ import { Tasks } from '../src/tasks.js';
 import { loadConfig, parseConfig } from '../src/config.js';
 import { executionPolicy } from '../src/access.js';
 import { githubApi, assertGitHubApiDelivery } from '../src/github-api.js';
-import { gitPush } from '../src/github-push.js';
+import { gitPush, GIT_PUSH_TOOL } from '../src/github-push.js';
 import { ScopedGitHubAdapter, parseGitHubAccessConfig, publicGitHubAccess } from '../src/github-access.js';
 import { Management } from '../src/management.js';
 
@@ -29,6 +29,15 @@ function fixture(t:any,chatType:'p2p'|'group'='p2p',owner='alice',tenant='tenant
 }
 const get={requestId:'read',method:'GET',endpoint:'/repos/org/repo/pulls?per_page=10'};
 const post={requestId:'comment-1',method:'POST',endpoint:'/repos/org/repo/issues/1/comments',body:{body:'requested comment'}};
+
+test('host Git push identifies a remote URL or repository name instead of a commit SHA',async t=>{
+ const f=fixture(t),request={requestId:'publish',directory:f.dir,branch:'main',expectedHead:'b'.repeat(40)};
+ assert.equal(GIT_PUSH_TOOL.inputSchema.properties.expectedRemote.pattern,'^[0-9a-fA-F]{40}$');
+ assert.match(GIT_PUSH_TOOL.inputSchema.properties.expectedRemote.description,/object\.sha/);
+ for(const expectedRemote of ['git@github.com:org/repo.git','org/repo','https://github.com/org/repo.git']) {
+   await assert.rejects(gitPush(f.store,f.file,f.task,{...request,expectedRemote},new AbortController().signal),/git_push_expected_remote_invalid/);
+ }
+});
 
 test('host Git push publishes only the checked local commit and verifies the remote ref',async t=>{
  const f=fixture(t),directory=realpathSync(mkdtempSync(join(tmpdir(),'namo-git-push-project-'))),head='b'.repeat(40),before='a'.repeat(40);
