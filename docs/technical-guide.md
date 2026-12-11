@@ -56,7 +56,7 @@ To build a local CLI package:
 
 ```sh
 pnpm pack
-npm install -g ./dofy-namo-0.9.0.tgz
+npm install -g ./dofy-namo-0.10.0.tgz
 namo init
 ```
 
