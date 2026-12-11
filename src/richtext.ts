@@ -19,7 +19,7 @@ export function inline(text: string): Node[] {
   return out.length ? out : [literal(' ')];
 }
 export const hasMarkdown=(text:string)=> /(?:\*\*|`|~~|(?<!\w)_[^_\n]+_(?!\w)|(?<!\w)\*[^*\n]+\*(?!\w)|\[[^\]]+\]\(|(?:^|\n)\s{0,3}(?:#{1,6}\s|>\s?|[-+*]\s|[0-9]+[.)]\s|~{3,}|\|.*\|)|(?:^|\n)\s*:?-{3,}:?\s*\|)/.test(text);
-export const plainMessage=(text:string)=>text.replace(/<(?=\/?at\b)/gi,'<\u200b');
+export const plainMessage=(text:string)=>displayBreaks(text).replace(/<(?=\/?at\b)/gi,'<\u200b');
 export function openFence(text:string):string|undefined {
   let fence:string|undefined;
   for(const line of text.split('\n')){
@@ -42,6 +42,31 @@ function proseLines(text:string, transform:(line:string,index:number,lines:strin
     if(match){fence={mark:match[1][0],length:match[1].length};return line;}
     return transform(line,index,lines);
   }).join('\n');
+}
+
+/** Treat model-written HTML break tags as display line breaks, never as markup. */
+function displayBreaks(text:string):string {
+  return proseLines(text,line=>{
+    let result='', index=0;
+    while(index<line.length){
+      if(line[index]==='`'){
+        let end=index+1;
+        while(line[end]==='`')end++;
+        const mark=line.slice(index,end);
+        let close=line.indexOf(mark,end);
+        while(close!==-1 && (line[close-1]==='`'||line[close+mark.length]==='`'))close=line.indexOf(mark,close+1);
+        if(close!==-1){result+=line.slice(index,close+mark.length);index=close+mark.length;continue;}
+      }
+      const br=line[index]==='<' ? /^<br\s*\/?>/i.exec(line.slice(index)) : null;
+      if(br){
+        let slashes=0;
+        for(let previous=index-1;previous>=0&&line[previous]==='\\';previous--)slashes++;
+        if(slashes%2===0){result+='\n';index+=br[0].length;continue;}
+      }
+      result+=line[index++];
+    }
+    return result;
+  });
 }
 
 function tableCells(line: string): string[] {
@@ -143,7 +168,7 @@ const safeLink=(href:string):boolean=>{try {const url=new URL(href);return ['htt
 export function safeMarkdown(text:string):string {
   // Neutralize platform tags and images even in code: not every client supports
   // the same fence syntax. Retain > so ordinary blockquotes can still render.
-  return text.split('\n').map(line=>{
+  return displayBreaks(text).split('\n').map(line=>{
     const definition=/^ {0,3}\[([^\]]+)\]:\s*(?:<([^>]*)>|(\S+))(?:\s+.*)?$/.exec(line);
     if(definition&&!safeLink(definition[2]??definition[3]))line=definition[1];
     return line.replace(/!\[([^\]\n]*)\](?:\([^\n)]*\)|\[[^\]\n]*\])?/g,'[image: $1]')

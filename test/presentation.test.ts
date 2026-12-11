@@ -14,7 +14,7 @@ import { parseConfig } from '../src/config.js';
 import { Waits } from '../src/waits.js';
 import { Cards, renderTaskCard } from '../src/cards.js';
 import { Feedback } from '../src/feedback.js';
-import { cardMarkdown, resultMarkdown, hasMarkdown, openFence, richPost, splitDisplay } from '../src/richtext.js';
+import { cardMarkdown, resultMarkdown, hasMarkdown, openFence, plainMessage, richPost, splitDisplay } from '../src/richtext.js';
 import { enqueueTitle, savedTitle, titleJobKey } from '../src/title-summary.js';
 
 const answer = { text: 'pong，在。', threadId: 'thread', turnId: 'turn' };
@@ -340,6 +340,16 @@ test('result cards use the code-capable component and degrade unsupported blocks
   for(const value of ['> quote','_italic_','*italic*','~~strike~~','|a|b|\n|---|---|'])assert.equal(hasMarkdown(value),true);
   assert.equal(cardMarkdown('# C#'),'**C#**');assert.equal(cardMarkdown('# C# ###'),'**C#**');
   assert.match(cardMarkdown('| one |\n| --- |\n| value |'),/^```text\n/);
+});
+
+test('Feishu displays prose HTML breaks as lines while keeping code examples literal',()=>{
+  const answer='**更新链接**：[README.md](https://github.com/dofy/awesome-fun-skills) ·<br>[README.zh-CN.md](https://github.com/dofy/awesome-fun-skills)';
+  for(const rendered of [resultMarkdown(answer),cardMarkdown(answer),(richPost(answer) as any).zh_cn.content[0][0].text]){
+    assert.match(rendered,/README\.md\]\(https:\/\/github\.com\/dofy\/awesome-fun-skills\) ·\n\[README\.zh-CN\.md/);
+    assert.doesNotMatch(rendered,/<br>|&lt;br&gt;/);
+  }
+  assert.equal(plainMessage('第一行<BR />第二行'),'第一行\n第二行');
+  assert.equal(resultMarkdown('`<br>`\n```html\n<br>\n```\n\\<br>'), '`&lt;br>`\n```html\n&lt;br>\n```\n\\&lt;br>');
 });
 
 test('split code fences retain their marker and length and do not swallow following prose',()=>{
