@@ -20,6 +20,8 @@ Namo brings an AI agent into the conversations where your work happens. Send it 
 - **Remember useful context.** Use an optional assistant profile and scoped memory to carry relevant context across conversations.
 - **Run on your own machine.** Namo stores task state locally and uses the official Codex or Claude Code CLI for execution.
 
+On macOS, the paired owner can optionally run personal direct-chat tasks and schedules with host CLI access and personal agent settings. Other members and group chats continue to use the configured sandbox. See the [operations guide](docs/operations.md#configuration-and-permissions).
+
 Namo is an early-access project. You host and maintain the service yourself; background service management currently supports macOS. Other platforms can run in the foreground but have not completed full platform acceptance.
 
 ## Get started

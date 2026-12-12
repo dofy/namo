@@ -55,7 +55,10 @@ export class RunnerRuntime implements Runtime {
       const child = spawn(process.execPath, [fileURLToPath(new URL('./runner-worker.js', import.meta.url)),
         join(this.config.dataDir, 'bot.sqlite'), this.config.file, runId, owner, '--snapshot'], {
         detached: true, stdio: ['pipe', 'ignore', 'ignore'], cwd: this.config.dataDir,
-        env: workerEnvironment(this.config),
+        env: workerEnvironment(this.config, (() => {
+          const row=this.store.db.prepare('SELECT inboxKey FROM tasks WHERE id=?').get(r.taskId!);
+          return row ? this.store.get(String(row.inboxKey)) : undefined;
+        })()),
       });
       // Registration is written by the worker before it can invoke the model.
       child.on('error', () => {

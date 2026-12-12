@@ -3,15 +3,17 @@ import type { Config } from './config.js';
 import { claudeGatewaySecrets } from './agent-registry.js';
 import { digest } from './paths.js';
 import { codexEnvironment } from './safety.js';
+import { hostExecutionEligible } from './access.js';
+import type { Incoming } from './store.js';
 
 export function runtimeSecrets(config: Config): string[] {
   return [config.feishu.appSecret, config.github?.token ?? '', ...(config.mcpConnections ?? []).map(c => c.token), ...claudeGatewaySecrets(config.agents)];
 }
 
 /** Resolve host credentials without inheriting ambient model-provider configuration. */
-export function workerEnvironment(config: Config): NodeJS.ProcessEnv {
+export function workerEnvironment(config: Config, message?: Incoming): NodeJS.ProcessEnv {
   const raw = JSON.parse(readFileSync(config.file, 'utf8'));
-  const env = codexEnvironment(config.codex.home);
+  const env = message && hostExecutionEligible(config,message) ? {...process.env} : codexEnvironment(config.codex.home);
   for (const name of [raw.feishu?.appSecret ? undefined : raw.feishu?.appSecretEnv ?? 'FEISHU_APP_SECRET', config.github?.tokenEnv, raw.github?.tokenEnv]) {
     if (typeof name === 'string' && Object.hasOwn(process.env, name)) env[name] = process.env[name];
   }
@@ -35,6 +37,7 @@ export function authorizationRevision(c: Config): string {
   return digest(JSON.stringify({
     appId: c.feishu.appId, domain: c.feishu.domain, access: c.feishu.access,
     users: c.feishu.allowedUserIds, chats: c.feishu.allowedChatIds,
+    hostExecution: c.hostExecution,
     directories:c.codex.directories,
     sandbox: c.codex.sandbox, network: c.codex.networkAccess, commits: c.codex.allowLocalCommits,
     // MCP has its own call and delivery authorization checks. Including all

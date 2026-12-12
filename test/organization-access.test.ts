@@ -5,7 +5,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeEvent, type FeishuEvent } from '../src/feishu.js';
 import { parseConfig, validateFeishu, type Config } from '../src/config.js';
-import { audienceAllows, executionPolicy, taskAuthorizationValid } from '../src/access.js';
+import { audienceAllows, executionPolicy, hostExecutionEligible, taskAuthorizationValid } from '../src/access.js';
 import { ScopedGitHubAdapter, parseGitHubAccessConfig } from '../src/github-access.js';
 import { type Incoming } from '../src/store.js';
 import { Tasks } from '../src/tasks.js';
@@ -108,6 +108,19 @@ test('shared directories apply to every admitted member, and revocation narrows 
  assert.equal(taskAuthorizationValid(c,{...c,feishu:{...f,access:{mode:'organization',tenantKey:'other'}}},member()),false);
  const selection=selectAgent(c,'codex'),chosen=agentCodexConfig(c,selection);
  assert.equal(chosen.sandbox,'workspace-write');assert.equal(selectedPolicyHash(c,selection),selectedPolicyHash({...c,codex:executionPolicy(c.codex,f,member())},selection));
+});
+test('host execution is confined to the paired owner private chat and its scheduled source',t=>{
+ const {dir}=fixture(t),file=join(dir,'config.json');
+ const raw={dataDir:join(dir,'data'),feishu:f,codex:{directories:[dir]},hostExecution:{ownerUserId:'legacy'}};
+ const c=parseConfig(raw,file);
+ const privateMessage={...member('legacy'),chatId:'dm',chatKey:'app:dm',envelope:{...member('legacy').envelope!,chatType:'p2p' as const,scopeKey:'app:dm'}};
+ assert.equal(hostExecutionEligible(c,privateMessage),process.platform==='darwin');
+ assert.equal(hostExecutionEligible(c,{...privateMessage,key:'schedule:S-123:1'}),process.platform==='darwin');
+ assert.equal(hostExecutionEligible(c,member('legacy')),false);
+ assert.equal(hostExecutionEligible(c,{...privateMessage,senderId:'alice'}),false);
+ assert.equal(hostExecutionEligible(c,{...privateMessage,envelope:{...privateMessage.envelope,kind:'material'}}),false);
+ assert.equal(taskAuthorizationValid(c,{...c,hostExecution:undefined},privateMessage),process.platform!=='darwin');
+ assert.throws(()=>parseConfig({...raw,hostExecution:{ownerUserId:'alice'}},file),/host_execution_owner_not_paired/);
 });
 test('shared directory knowledge remains shared while private memory stays with its owner',t=>{
  const {dir,store}=fixture(t),c=parseConfig({dataDir:join(dir,'data'),feishu:f,codex:{directories:[dir]}},join(dir,'config.json'));

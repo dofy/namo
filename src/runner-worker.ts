@@ -18,7 +18,7 @@ import { recordProgress } from './public-progress.js';
 import { Waits } from './waits.js';
 import { requestWait } from './external-wait-bridge.js';
 import { loadRunImages } from './image-inputs.js';
-import { admitted, executionPolicy, taskAuthorizationValid } from './access.js';
+import { admitted, executionPolicy, hostExecutionEligible, taskAuthorizationValid } from './access.js';
 import { readReview, assertReviewDelivery } from './github-review.js';
 import { mcpRead, assertMcpDelivery } from './mcp-connections.js';
 import { githubApi } from './github-api.js';
@@ -59,12 +59,14 @@ async function main(): Promise<void> {
     const task = tasks.get(String(run.taskId))!;
     const materialReply = task.inboxKey.startsWith('material-reply:');
     let result: RunResult | undefined, error: string | undefined, resumedThread: string | undefined;
+    let sessionKey = tasks.sessionKey(task);
     try {
       const snapshot = mode === '--snapshot' ? await readWorkerSnapshot() : undefined;
       const config: Config = snapshot === undefined ? loadConfig(file) : JSON.parse(snapshot);
       const revision = digest(snapshot ?? readFileSync(file, 'utf8'));
       const current = loadConfig(file);
       const message=store.get(task.inboxKey)!;
+      const hostExecution = !materialReply && hostExecutionEligible(config,message);
       if (config.file !== file || !taskAuthorizationValid(config,current,message))
         throw new RuntimeError('task_configuration_changed');
       if(config.codex.directories?.some(path=>!tasks.directories(task).includes(path)))throw new RuntimeError('task_directory_snapshot_changed');
@@ -122,8 +124,9 @@ async function main(): Promise<void> {
         } catch { storageFailed = true; abort.abort('storage_failed'); }
       }, 200);
       assertMcpDelivery(store,current,task);
-      resumedThread = materialReply ? undefined : tasks.thread(task);
-      const raw = await runtimeFor(effectiveConfig, selection).run({ taskId: task.id, runId, materialReply,
+      sessionKey = tasks.sessionKey(task,hostExecution);
+      resumedThread = materialReply ? undefined : hostExecution ? store.thread(sessionKey) : tasks.thread(task);
+      const raw = await runtimeFor(effectiveConfig, selection).run({ taskId: task.id, runId, materialReply, hostExecution,
         model: tasks.model(task.id),
         onModel: model => write(() => tasks.freezeDefaultModel(task.id, model)),
         onRuntimeModel: model => write(() => tasks.recordRuntimeModel(runId, model)),
@@ -133,11 +136,11 @@ async function main(): Promise<void> {
         onThread: thread => write(() => {
           if (selection.adapter === 'codex' && !new Waits(store).resume(task))
             store.db.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(toolSessionKey(thread,availability),'1');
-          store.saveThread(tasks.sessionKey(task), thread); store.saveRun(task.inboxKey, thread); tasks.saveRun(runId, thread);
+          store.saveThread(sessionKey, thread); store.saveRun(task.inboxKey, thread); tasks.saveRun(runId, thread);
           runnerEvent(store, runId, 'thread_bound');
         }),
         onTurn: turn => write(() => {
-          const thread = store.thread(tasks.sessionKey(task))!;
+          const thread = store.thread(sessionKey)!;
           store.saveRun(task.inboxKey, thread, turn); tasks.saveRun(runId, thread, turn); runnerEvent(store, runId, 'turn_bound');
         }),
         onMcp:async(args:unknown,signal:AbortSignal)=>{
@@ -227,7 +230,7 @@ async function main(): Promise<void> {
     write(() => {
       if (store.get(task.inboxKey)?.cancelRequested) error = 'cancelled';
       if (error === 'claude_context_limit' && resumedThread)
-        tasks.refreshNativeSession(tasks.sessionKey(task), resumedThread);
+        tasks.refreshNativeSession(sessionKey, resumedThread);
       if (error) new Waits(store).close(task.id, error === 'cancelled');
       if (!error && !materialReply) tasks.finishRefresh(task);
       evidence?.finish(!error);

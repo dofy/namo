@@ -19,7 +19,7 @@ export class Rpc {
   private listeners = new Set<(method: string, params: Obj) => void>();
   private requestListeners = new Set<(method: string, params: Obj, id: string | number) => boolean>();
   private closed = false;
-  constructor(bin: string, home: string, sandbox: Config['codex']['sandbox'] = 'read-only', policy?: Config['codex'], extraction = false, skills?: SkillAccess, managed = true) {
+  constructor(bin: string, home: string, sandbox: Config['codex']['sandbox'] = 'read-only', policy?: Config['codex'], extraction = false, skills?: SkillAccess, managed = true, host = false) {
     if (managed) bin = resolveCodexBinary(bin, home);
     const access = sandbox === 'workspace-write' ? 'write' : 'read';
     const executable = bin.includes('/') ? resolve(bin)
@@ -48,7 +48,7 @@ export class Rpc {
     for (const path of skills?.directories ?? []) files[path] = 'read';
     const filesystem = `{${Object.entries(files).map(([key, value]) => `${JSON.stringify(key)}=${typeof value === 'string' ? JSON.stringify(value)
       : `{${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(',')}}`}`).join(',')}}`;
-    this.process = spawn(executable ? realpathSync(executable) : bin, ['app-server', '--listen', 'stdio://', '-c', 'model_provider="openai"',
+    this.process = spawn(executable ? realpathSync(executable) : bin, host ? ['app-server', '--listen', 'stdio://'] : ['app-server', '--listen', 'stdio://', '-c', 'model_provider="openai"',
       // Do not scan host/ancestor AGENTS.md files. On 0.154 the sandboxed
       // instruction loader also fails on unreadable ancestor paths; the bot
       // supplies its own developer instructions explicitly below.
@@ -61,7 +61,7 @@ export class Rpc {
       ...(policy?.managedMcp ? ['-c','features.plugins=false','-c','features.apps=false','-c','mcp_servers={}'] : []),
       ...(extraction ? ['-c','features.shell_tool=false','-c','features.plugins=false','-c','features.apps=false','-c','features.hooks=false',
         '-c','mcp_servers={}','-c','web_search="disabled"'] : [])], {
-      env: { ...codexEnvironment(home), npm_config_script_shell: '/bin/sh',
+      env: host ? {...process.env,CODEX_HOME:home} : { ...codexEnvironment(home), npm_config_script_shell: '/bin/sh',
         CARGO_HOME: join(tmpdir(), 'namo-cargo-home'),
         GOCACHE: join(tmpdir(), 'namo-go-cache'), GOTELEMETRY: 'off',
         npm_config_userconfig: '/dev/null', npm_config_cache: join(tmpdir(), 'feishu-codex-bot-npm'),
@@ -146,8 +146,8 @@ export class Rpc {
   }
 }
 
-async function initializedRpc(config: Config['codex'], skills: SkillAccess): Promise<Rpc> {
-  const rpc = new Rpc(config.bin, config.home, config.sandbox, config, false, skills);
+async function initializedRpc(config: Config['codex'], skills: SkillAccess, host = false): Promise<Rpc> {
+  const rpc = new Rpc(config.bin, config.home, config.sandbox, config, false, skills, true, host);
   try {
     await rpc.request('initialize', { clientInfo: { name: 'namo', version: NAMO_VERSION }, capabilities: { experimentalApi: true } });
     rpc.notify('initialized');
@@ -185,8 +185,9 @@ async function verifyManagedMcp(rpc: Rpc, config: Config['codex'], cwd: string):
 }
 
 /** Discover without inference, then pin only enabled skill directories for this runtime. */
-export async function connectCodex(config: Config['codex'], cwd: string): Promise<Rpc> {
+export async function connectCodex(config: Config['codex'], cwd: string, host = false): Promise<Rpc> {
   mkdirSync(config.home, { recursive: true, mode: 0o700 });
+  if (host) return initializedRpc(config,{settings:[],directories:[]},true);
   let rpc: Rpc | undefined;
   try {
     const settings = readSkillSettings(config.home);
