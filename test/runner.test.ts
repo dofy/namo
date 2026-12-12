@@ -148,7 +148,7 @@ let input='';for await(const chunk of process.stdin)input+=chunk;
 const id=JSON.parse(input).session_id;
 writeFileSync(join(dirname(process.argv[1]),'host-claude-args'),JSON.stringify({args,home:process.env.HOME,config:process.env.CLAUDE_CONFIG_DIR,
   gateway:process.env.ANTHROPIC_AUTH_TOKEN==='fixture-secret',git:process.env.GIT_CONFIG_GLOBAL,subprocess:process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB}));
-console.log(JSON.stringify({type:'system',subtype:'init',session_id:id,model:'host-test',tools:[]}));
+console.log(JSON.stringify({type:'system',subtype:'init',session_id:id,model:'host-test',tools:['Bash','mcp__namo_host__mcp_read','mcp__personal__tool']}));
 console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,session_id:id,result:'host ready'}));
 `,{mode:0o700});
   const raw=JSON.parse(readFileSync(f.file,'utf8'));
@@ -157,11 +157,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,sessi
   writeFileSync(f.file,JSON.stringify(raw));
   const result=await runtimeFor(loadConfig(f.file),'claude').run({
     cwd:f.project,taskId:'owner-task',prompt:'hello',hostExecution:true,signal:new AbortController().signal,
-    onThread(){},onTurn(){},
+    onThread(){},onTurn(){},onMcp:async()=>({ok:true}),
   });
   assert.equal(result.text,'host ready');
   const observed=JSON.parse(readFileSync(log,'utf8'));
   assert.equal(observed.args[observed.args.indexOf('--permission-mode')+1],'bypassPermissions');
+  assert.equal(observed.args.includes('--mcp-config'),true);
   for(const flag of ['--restricted','--strict-mcp-config','--settings','--tools','--safe-mode'])
     assert.equal(observed.args.includes(flag),false);
   assert.equal(observed.home,process.env.HOME);
