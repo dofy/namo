@@ -431,10 +431,10 @@ export class ClaudeRuntime implements Runtime {
         if (event.type === 'system' && event.subtype === 'init') {
           if (event.session_id !== threadId) throw new RuntimeError('claude_session_mismatch');
           if (review && (!Array.isArray(event.tools) || !event.tools.includes(CLAUDE_REVIEW_TOOL)
-            || event.tools.some((tool: unknown) => tool !== CLAUDE_REVIEW_TOOL && !(reportTodos && tool === TODO_TOOL))))
+            || !host && event.tools.some((tool: unknown) => tool !== CLAUDE_REVIEW_TOOL && !(reportTodos && tool === TODO_TOOL))))
             throw new RuntimeError('github_review_tool_unavailable');
           if (mcp && (!Array.isArray(event.tools) || hostToolNames.some(name => !event.tools.includes(name))
-            || event.tools.some((tool: unknown) => typeof tool !== 'string'
+            || !host && event.tools.some((tool: unknown) => typeof tool !== 'string'
               || !builtIns.includes(tool) && !hostToolNames.includes(tool))))
             throw new RuntimeError('claude_mcp_tool_unavailable');
           r.onActivity?.('working');
