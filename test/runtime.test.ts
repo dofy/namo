@@ -14,7 +14,7 @@ import { awaitMcpApproval, mcpApprovalCommand } from '../src/mcp-write-approval.
 const FAKE = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
 const write = m => process.stdout.write(JSON.stringify(m)+'\\n');
-let directoryMode=false,waitAfterLate=false,apiRegistered=false,pushRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,planRegistered=false,threadModel,modelInstructions,parallelMode='',parallelReplies=[];
+let directoryMode=false,waitAfterLate=false,apiRegistered=false,pushRegistered=false,mcpRegistered=false,scheduleRegistered=false,controlRegistered=false,planRegistered=false,hostMode=false,apiDescription='',pushDescription='',threadModel,modelInstructions,parallelMode='',parallelReplies=[];
 createInterface({input:process.stdin}).on('line', line=>{
  const m=JSON.parse(line);
  if([101,102,103].includes(m.id)&&!m.method){
@@ -38,7 +38,7 @@ createInterface({input:process.stdin}).on('line', line=>{
  if(m.method==='skills/list')return write({id:m.id,result:{data:[{cwd:m.params.cwds[0],skills:[],errors:[]}]}});
  if(m.method==='model/list')return write({id:m.id,result:{data:[{model:'default-model',isDefault:true}],nextCursor:null}});
  if(m.method==='thread/start' && new Set((m.params.dynamicTools??[]).map(t=>Object.hasOwn(t,'type')?'canonical':'legacy')).size>1)return write({id:m.id,error:{code:-32600,message:'mixed dynamic tool formats'}});
- if(m.method==='thread/start'){apiRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='github_api');pushRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='git_push');mcpRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='mcp_read');scheduleRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_schedule');controlRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_namo');}
+ if(m.method==='thread/start'){hostMode=m.params.sandbox==='danger-full-access';apiRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='github_api');pushRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='git_push');apiDescription=(m.params.dynamicTools??[]).find(t=>t.name==='github_api')?.description??'';pushDescription=(m.params.dynamicTools??[]).find(t=>t.name==='git_push')?.description??'';mcpRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='mcp_read');scheduleRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_schedule');controlRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='manage_namo');}
  if(m.method==='thread/start')planRegistered=(m.params.dynamicTools??[]).some(t=>t.name==='report_task_plan');
  if(m.method==='thread/start'||m.method==='thread/resume'){threadModel=m.params.model;modelInstructions=m.params.developerInstructions;return write({id:m.id,result:{thread:{id:m.params.threadId||'thread-one'}}});}
  if(m.method==='turn/interrupt'&&directoryMode){write({id:m.id,result:{}});return write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'interrupted',items:[]}}});}
@@ -54,8 +54,15 @@ createInterface({input:process.stdin}).on('line', line=>{
   return write({method:'turn/completed',params:{threadId:m.params.threadId,turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:'steered answer'}]}}});
  }
  if(m.method==='turn/start'){
-  if(m.params.sandboxPolicy || m.params.permissions!=='feishu-bot')return write({id:m.id,error:{code:-32600,message:'legacy permissions rejected'}});
+  if(m.params.sandboxPolicy || (!hostMode && m.params.permissions!=='feishu-bot') || (hostMode && m.params.permissions!==undefined))return write({id:m.id,error:{code:-32600,message:'legacy permissions rejected'}});
   const prompt=m.params.input[0].text;
+  if(prompt==='host-git-policy'||prompt==='sandbox-git-policy'){
+   const valid=prompt==='host-git-policy'
+    ?hostMode&&modelInstructions.includes('用户指定 CLI 命令时实际执行该命令')&&!modelInstructions.includes('GitHub 使用 github_api')&&!modelInstructions.includes('不要在 Bash 中执行 git push')&&apiDescription.includes('system git and gh CLI')&&pushDescription.includes('system git push')
+    :!hostMode&&modelInstructions.includes('GitHub 使用 github_api')&&modelInstructions.includes('不要在 Bash 中执行 git push')&&apiDescription.includes('Use the connected GitHub account')&&pushDescription.includes('Use this host tool whenever');
+   write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:valid?'policy correct':'policy mismatch'}]}}});
+   return write({id:m.id,result:{turn:{id:'turn-one'}}});
+  }
   if(prompt.startsWith('{') && JSON.parse(prompt).text==='classifier-test'){
    if(!process.argv.includes('features.shell_tool=false')||!process.argv.includes('web_search="disabled"')||!m.params.outputSchema || Object.keys(m.params.outputSchema.properties).some(k=>!m.params.outputSchema.required.includes(k)))return write({id:m.id,error:{code:-32602,message:'classifier isolation or schema missing'}});
    write({method:'turn/completed',params:{threadId:'thread-one',turn:{id:'turn-one',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text:JSON.stringify({kind:'control',operation:'cancel',id:null,value:null,field:null,scope:null,path:null,action:null,stamp:null,note:null,version:null,confirm_duplicate:null})}]}}});
@@ -236,6 +243,16 @@ test('host-accepted images use official localImage input items alongside text',a
   const result=await runtime.run({cwd:dir,prompt:'image-input',images:[{id:'a'.repeat(64),path,sha256:'b'.repeat(64),mime:'image/png',width:1,height:1,bytes:1}],
     signal:new AbortController().signal,onThread(){},onTurn(){}});
   assert.equal(result.text,'public answer');
+});
+
+test('owner host Git guidance allows actual CLI while isolated Git guidance keeps host tools', async t => {
+  const {dir,runtime}=fixture(t);
+  const common={cwd:dir,signal:new AbortController().signal,onThread(){},onTurn(){},
+    onGitHub:async()=>({}),onGitPush:async()=>({})};
+  const host=await runtime.run({...common,taskId:'owner-task',hostExecution:true,prompt:'host-git-policy'});
+  const isolated=await runtime.run({...common,taskId:'member-task',prompt:'sandbox-git-policy'});
+  assert.equal(host.text,'policy correct');
+  assert.equal(isolated.text,'policy correct');
 });
 
 test('stream disconnect fails promptly and hanging turns obey the timeout', async t => {
