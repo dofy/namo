@@ -44,13 +44,15 @@ test('host Git push publishes only the checked local commit and verifies the rem
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  f.store.db.prepare('INSERT INTO task_directories(taskId,path) VALUES(?,?)').run(f.task.id,directory);
  f.edit(c=>{c.codex.directories=[directory];});
- let remote=before,pushes=0;
+ let remote=before,tracking='9'.repeat(40),pushes=0;
  const run=async(args:string[],env:NodeJS.ProcessEnv)=>{
    if(args.includes('config'))return 'core.repositoryformatversion\nremote.origin.url';
-   if(args.includes('rev-parse'))return args.at(-1)==='HEAD'?head:directory;
+   if(args.includes('rev-parse'))return args.at(-1)==='HEAD'?head:args.at(-1)==='--show-toplevel'?directory:tracking;
    if(args.includes('symbolic-ref'))return 'main';
    if(args.includes('get-url'))return 'git@github.com:org/repo.git';
    if(args.includes('ls-remote'))return `${remote}\trefs/heads/main`;
+   if(args.includes('merge-base')){assert.deepEqual(args.slice(-2),[tracking,head]);return '';}
+   if(args.includes('update-ref')){assert.deepEqual(args.slice(-3),['refs/remotes/origin/main',head,tracking]);tracking=head;return '';}
    if(args.includes('push')){
      pushes++;assert.equal(args.at(-1),`${head}:refs/heads/main`);
      assert.equal(env.GIT_CONFIG_KEY_0,'http.https://github.com/.extraheader');
@@ -63,10 +65,32 @@ test('host Git push publishes only the checked local commit and verifies the rem
  };
  const request={requestId:'publish',directory,branch:'main',expectedHead:head,expectedRemote:before};
  const call=(value:unknown)=>gitPush(f.store,f.file,f.task,value,new AbortController().signal,{run});
- assert.equal((await call(request) as any).head,head);assert.equal(pushes,1);
+ assert.equal((await call(request) as any).trackingUpdated,true);assert.equal(pushes,1);assert.equal(tracking,head);
  assert.equal((await call(request) as any).head,head);assert.equal(pushes,1);
  assert.equal((await call({...request,requestId:'another'}) as any).alreadyPublished,true);assert.equal(pushes,1);
  await assert.rejects(call({...request,requestId:'outside',directory:'/tmp'}),/git_push_directory_denied/);
+});
+
+test('host Git push reports a failed local tracking update without losing verified remote success',async t=>{
+ const f=fixture(t),directory=realpathSync(mkdtempSync(join(tmpdir(),'namo-git-push-project-'))),head='b'.repeat(40),before='a'.repeat(40);
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ f.store.db.prepare('INSERT INTO task_directories(taskId,path) VALUES(?,?)').run(f.task.id,directory);
+ f.edit(c=>{c.codex.directories=[directory];});
+ let remote=before,pushes=0;
+ const run=async(args:string[])=>{
+   if(args.includes('config'))return 'core.repositoryformatversion\nremote.origin.url';
+   if(args.includes('rev-parse'))return args.at(-1)==='HEAD'?head:args.at(-1)==='--show-toplevel'?directory:before;
+   if(args.includes('symbolic-ref'))return 'main';
+   if(args.includes('get-url'))return 'git@github.com:org/repo.git';
+   if(args.includes('ls-remote'))return `${remote}\trefs/heads/main`;
+   if(args.includes('merge-base'))return '';
+   if(args.includes('update-ref'))throw Error('local reference changed');
+   if(args.includes('push')){pushes++;remote=head;return '';}
+   throw Error('unexpected git call');
+ };
+ const result=await gitPush(f.store,f.file,f.task,{requestId:'publish',directory,branch:'main',expectedHead:head,expectedRemote:before},
+   new AbortController().signal,{run}) as any;
+ assert.equal(result.state,'completed');assert.equal(result.head,head);assert.equal(result.trackingUpdated,false);assert.equal(pushes,1);
 });
 
 test('host Git push refuses remote drift before a write',async t=>{
