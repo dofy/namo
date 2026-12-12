@@ -13,6 +13,7 @@ import { CLAUDE_REVIEW_TOOL, openClaudeReview } from './claude-review.js';
 import { PR_REVIEW_INSTRUCTIONS, PR_REVIEW_TOOL, REVIEW_RESPONSE_STYLE } from './github-review.js';
 import { GITHUB_API_INSTRUCTIONS, GITHUB_API_TOOL } from './github-api.js';
 import { GIT_PUSH_INSTRUCTIONS, GIT_PUSH_TOOL } from './github-push.js';
+import { HOST_GIT_INSTRUCTIONS, HOST_GITHUB_API_DESCRIPTION, HOST_GIT_PUSH_DESCRIPTION } from './host-git.js';
 import { MCP_INSTRUCTIONS, MCP_TOOL } from './mcp-connections.js';
 import { CONTROL_TOOL } from './conversation-control.js';
 import { BROWSER_TOOL } from './ego-browser-prototype.js';
@@ -288,17 +289,17 @@ export class ClaudeRuntime implements Runtime {
       hostInstructions.push(MCP_INSTRUCTIONS.replaceAll(MCP_TOOL.name, CLAUDE_MCP_TOOL));
     }
     if (commandTools && !review && r.onGitHub) {
-      hostTools.push({ tool: { ...GITHUB_API_TOOL, inputSchema: { ...GITHUB_API_TOOL.inputSchema, type: 'object' as const } },
+      hostTools.push({ tool: { ...GITHUB_API_TOOL, ...(host ? {description:HOST_GITHUB_API_DESCRIPTION} : {}), inputSchema: { ...GITHUB_API_TOOL.inputSchema, type: 'object' as const } },
         callLimit: 100, run: r.onGitHub,
         unavailable: 'github_api_unavailable', errorPrefix: 'github_' });
       hostToolNames.push(CLAUDE_GITHUB_TOOL);
-      hostInstructions.push(GITHUB_API_INSTRUCTIONS.replaceAll(GITHUB_API_TOOL.name, CLAUDE_GITHUB_TOOL));
+      if (!host) hostInstructions.push(GITHUB_API_INSTRUCTIONS.replaceAll(GITHUB_API_TOOL.name, CLAUDE_GITHUB_TOOL));
     }
     if (commandTools && !review && r.onGitPush) {
-      hostTools.push({tool:{...GIT_PUSH_TOOL,inputSchema:{...GIT_PUSH_TOOL.inputSchema,type:'object' as const}},callLimit:10,run:r.onGitPush,
+      hostTools.push({tool:{...GIT_PUSH_TOOL,...(host ? {description:HOST_GIT_PUSH_DESCRIPTION} : {}),inputSchema:{...GIT_PUSH_TOOL.inputSchema,type:'object' as const}},callLimit:10,run:r.onGitPush,
         unavailable:'git_push_unavailable',errorPrefix:'git_push_'});
       hostToolNames.push(CLAUDE_GIT_PUSH_TOOL);
-      hostInstructions.push(GIT_PUSH_INSTRUCTIONS.replaceAll(GIT_PUSH_TOOL.name,CLAUDE_GIT_PUSH_TOOL));
+      if (!host) hostInstructions.push(GIT_PUSH_INSTRUCTIONS.replaceAll(GIT_PUSH_TOOL.name,CLAUDE_GIT_PUSH_TOOL));
     }
     const onSchedule = r.onSchedule;
     if (commandTools && !review && onSchedule) {
@@ -353,7 +354,7 @@ export class ClaudeRuntime implements Runtime {
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       resume ? '--resume' : '--session-id', threadId];
     const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE,
-      ...(host ? ['本轮已核实为本机所有者私聊，使用宿主环境和个人 Claude 配置。按用户授权直接执行 CLI 操作，保护凭据并核对实际结果。'] : []),
+      ...(host ? [`本轮已核实为本机所有者私聊，使用宿主环境和个人 Claude 配置。按用户授权直接执行 CLI 操作，保护凭据并核对实际结果。\n${HOST_GIT_INSTRUCTIONS}`] : []),
       ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
     if (bridge) {
       args.push(...(host ? [] : ['--disable-slash-commands', '--system-prompt-snapshot', 'off']), '--mcp-config', bridge.configFile,
