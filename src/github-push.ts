@@ -19,7 +19,7 @@ export const GIT_PUSH_TOOL={type:'function',name:'git_push',
     expectedHead:{type:'string',pattern:'^[0-9a-fA-F]{40}$',description:'Full 40-character hexadecimal SHA of the local HEAD commit (git rev-parse HEAD).'},
     expectedRemote:{type:'string',pattern:'^[0-9a-fA-F]{40}$',description:'Full 40-character hexadecimal SHA currently at the remote branch. Use github_api GET /repos/{owner}/{repo}/git/ref/heads/{branch} and its object.sha, or git ls-remote. This is NOT a URL, remote name, owner/repo, or branch name.'},
   },required:['requestId','directory','branch','expectedHead','expectedRemote'],additionalProperties:false}};
-export const GIT_PUSH_INSTRUCTIONS='用户要求推送、发布或提交到 GitHub 时（包括定时任务），先在本地完成提交，再调用 git_push 发布。不要在 Bash 中执行 git push：沙箱没有宿主凭据，SSH、DNS 或凭据失败不能证明宿主推送不可用。调用前核对本地 HEAD、作者和提交者、origin 仓库及远端分支 SHA；远端可用 github_api 查询 /repos/{owner}/{repo}/git/ref/heads/{branch}，把返回的 object.sha（完整 40 位十六进制）填入 expectedRemote。expectedRemote 不是 origin URL、owner/repo 或分支名。git_push 会通过宿主凭据执行快进推送并核实远端，即使 origin 使用 SSH 也是如此。用同一个 requestId 查询结果不明的调用；取消或结果不明时先核对远端，不要直接再次写入。不得强推或把凭据放入 shell 命令。';
+export const GIT_PUSH_INSTRUCTIONS='用户要求推送、发布或提交到 GitHub 时（包括定时任务），先在本地完成提交，再调用 git_push 发布。不要在 Bash 中执行 git push：沙箱没有宿主凭据，SSH、DNS 或凭据失败不能证明宿主推送不可用。调用前核对本地 HEAD、作者和提交者、origin 仓库及远端分支 SHA；远端可用 github_api 查询 /repos/{owner}/{repo}/git/ref/heads/{branch}，把返回的 object.sha（完整 40 位十六进制）填入 expectedRemote。expectedRemote 不是 origin URL、owner/repo 或分支名。git_push 会通过宿主凭据执行快进推送、核实远端并安全同步本地 origin 分支引用；若结果的 trackingUpdated 为 false，应如实说明本地引用尚未同步，不要让用户代为执行 fetch。用同一个 requestId 查询结果不明的调用；取消或结果不明时先核对远端，不要直接再次写入。不得强推或把凭据放入 shell 命令。';
 
 export class GitPushError extends Error { constructor(readonly code:string){super(code);this.name='GitPushError';} }
 interface PushRequest {requestId:string;directory:string;branch:string;expectedHead:string;expectedRemote:string}
@@ -105,10 +105,25 @@ export async function gitPush(store:Store,file:string,task:Task,value:unknown,si
     if(lines.length!==1||observedRef!==ref||!current||!sha.test(current))throw new GitPushError('git_push_remote_unknown');
     return current.toLowerCase();
   };
+  const syncTracking=async(head:string):Promise<boolean>=>{
+    const tracking=`refs/remotes/origin/${request.branch}`,missing='0'.repeat(40);
+    let previous:string;
+    try{previous=(await local('rev-parse','--verify',tracking)).toLowerCase();}
+    catch{previous=missing;}
+    if(!sha.test(previous))return false;
+    if(previous===head)return true;
+    if(previous!==missing){
+      try{await local('merge-base','--is-ancestor',previous,head);}
+      catch{return false;}
+    }
+    try{await local('update-ref',tracking,head,previous);return true;}
+    catch{return false;}
+  };
   const save=(receipt:Receipt)=>store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(receipt));
   const current=await remoteHead();
   if(current===request.expectedHead.toLowerCase()){
-    const result={state:'completed',head:current,repository:`${remote.owner}/${remote.repo}`,branch:request.branch,alreadyPublished:true};
+    const result={state:'completed',head:current,repository:`${remote.owner}/${remote.repo}`,branch:request.branch,alreadyPublished:true,
+      trackingUpdated:await syncTracking(current)};
     save({hash,state:'completed',result});return result;
   }
   if(prior) return {state:'unknown',note:'An earlier push may have happened. Verify the remote and local state before any new write.'};
@@ -127,7 +142,8 @@ export async function gitPush(store:Store,file:string,task:Task,value:unknown,si
     await runner(['-C',directory,'push','--porcelain','--no-verify','--',url,`${request.expectedHead}:${ref}`],env,signal);
     const verified=await remoteHead();
     if(verified!==request.expectedHead.toLowerCase())throw new GitPushError('git_push_remote_unknown');
-    const result={state:'completed',head:verified,repository:`${remote.owner}/${remote.repo}`,branch:request.branch,alreadyPublished:false};
+    const result={state:'completed',head:verified,repository:`${remote.owner}/${remote.repo}`,branch:request.branch,alreadyPublished:false,
+      trackingUpdated:await syncTracking(verified)};
     save({hash,state:'completed',result});return result;
   } catch {
     save({hash,state:'unknown'});

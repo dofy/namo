@@ -116,6 +116,8 @@ In **Settings → Maintenance → Runtime and maintenance → Git pushes and his
 
 A push requires a clean worktree, an exact commit and a preconfigured target branch. The push entry point rejects force pushes, tags, branch deletion, deployments, custom hooks and Git LFS filters. These checks apply only to this entry point. Other network-enabled tools have their own controls.
 
+Namo does not pass the host's SSH agent or connected GitHub token into either executor's command environment. Claude Code's file sandbox also blocks the host home directory and Unix sockets. Direct shell Git commands against an SSH remote may therefore fail, and Codex tasks must not rely on their success. For a chat or scheduled task, use Namo's `git_push` host tool after committing locally. It checks the remote branch, pushes through the connected GitHub account and verifies the result. After a verified push, Namo advances the local `origin/<branch>` reference only when it can prove a fast-forward and update that reference atomically. A failed local reference update is reported separately from the successful remote push; the task does not ask the user to run `git fetch` as a routine final step.
+
 <a name="openclaw-导入"></a>
 
 ## OpenClaw import
