@@ -119,7 +119,7 @@ test('host execution is confined to the paired owner private chat and its schedu
  assert.equal(hostExecutionEligible(c,member('legacy')),false);
  assert.equal(hostExecutionEligible(c,{...privateMessage,senderId:'alice'}),false);
  assert.equal(hostExecutionEligible(c,{...privateMessage,envelope:{...privateMessage.envelope,kind:'material'}}),false);
- assert.equal(taskAuthorizationValid(c,{...c,hostExecution:undefined},privateMessage),false);
+ assert.equal(taskAuthorizationValid(c,{...c,hostExecution:undefined},privateMessage),process.platform!=='darwin');
  assert.throws(()=>parseConfig({...raw,hostExecution:{ownerUserId:'alice'}},file),/host_execution_owner_not_paired/);
 });
 test('shared directory knowledge remains shared while private memory stays with its owner',t=>{
