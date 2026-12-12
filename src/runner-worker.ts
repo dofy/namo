@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     const run = store.db.prepare('SELECT taskId FROM task_runs WHERE id=?').get(runId)!;
     const task = tasks.get(String(run.taskId))!;
     const materialReply = task.inboxKey.startsWith('material-reply:');
-    let result: RunResult | undefined, error: string | undefined, resumedThread: string | undefined;
+    let result: RunResult | undefined, error: string | undefined, resumedThread: string | undefined, hostExecution = false;
     let sessionKey = tasks.sessionKey(task);
     try {
       const snapshot = mode === '--snapshot' ? await readWorkerSnapshot() : undefined;
@@ -66,7 +66,7 @@ async function main(): Promise<void> {
       const revision = digest(snapshot ?? readFileSync(file, 'utf8'));
       const current = loadConfig(file);
       const message=store.get(task.inboxKey)!;
-      const hostExecution = !materialReply && hostExecutionEligible(config,message);
+      hostExecution = !materialReply && hostExecutionEligible(config,message);
       if (config.file !== file || !taskAuthorizationValid(config,current,message))
         throw new RuntimeError('task_configuration_changed');
       if(config.codex.directories?.some(path=>!tasks.directories(task).includes(path)))throw new RuntimeError('task_directory_snapshot_changed');
@@ -232,7 +232,7 @@ async function main(): Promise<void> {
       if (error === 'claude_context_limit' && resumedThread)
         tasks.refreshNativeSession(sessionKey, resumedThread);
       if (error) new Waits(store).close(task.id, error === 'cancelled');
-      if (!error && !materialReply) tasks.finishRefresh(task);
+      if (!error && !materialReply) tasks.finishRefresh(task,hostExecution);
       evidence?.finish(!error);
       store.db.prepare('UPDATE runner_jobs SET state=?,result=?,error=?,updatedAt=? WHERE runId=?')
         .run(error ? 'failed' : 'completed', error ? null : JSON.stringify(result), error ?? null, Date.now(), runId);

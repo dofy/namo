@@ -138,6 +138,28 @@ test('paired owner private task uses personal Codex home and host permissions', 
   assert.ok(f.store.thread(f.tasks.sessionKey(task,true)));
 });
 
+test('owner host instruction upgrade opens a fresh Codex thread with recent context', async t => {
+  if (process.platform !== 'darwin') return t.skip('macOS host execution only');
+  const f=fixture(t),raw=JSON.parse(readFileSync(f.file,'utf8'));
+  raw.hostExecution={ownerUserId:'alice'};
+  writeFileSync(f.file,JSON.stringify(raw));
+  const engine=f.receiver(loadConfig(f.file));engine.start();
+  assert.equal(engine.accept(message('host-before-upgrade','instant')),true);
+  await wait(()=>f.store.get('host-before-upgrade')?.state==='replied');
+  const first=f.tasks.get(f.store.get('host-before-upgrade')!.taskId!)!;
+  const key=f.tasks.sessionKey(first,true);
+  assert.ok(f.store.thread(key));
+  f.store.db.prepare('UPDATE settings SET value=? WHERE key=?').run('older-policy',`host-instructions:${key}`);
+  assert.equal(engine.accept(message('host-after-upgrade','instant')),true);
+  await wait(()=>f.store.get('host-after-upgrade')?.state==='replied');
+  const second=f.tasks.get(f.store.get('host-after-upgrade')!.taskId!)!;
+  const starts=readFileSync(join(second.cwd,'host-params'),'utf8').trim().split('\n');
+  assert.equal(starts.length,2);
+  const prompts=readFileSync(join(second.cwd,'task-prompts'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(prompts.at(-1)?.prior_context?.[0]?.request,'instant');
+  assert.ok(f.store.thread(key));
+});
+
 test('owner host Claude task uses personal settings and no Namo sandbox flags', async t => {
   const f=fixture(t),bin=join(f.dir,'host-claude.mjs'),log=join(f.dir,'host-claude-args');
   writeFileSync(bin,`#!/usr/bin/env node

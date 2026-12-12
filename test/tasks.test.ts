@@ -42,6 +42,26 @@ test('Codex tool sessions refresh when host capabilities change', t => {
   assert.equal(tasks.thread(task),undefined);
   assert.ok(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(tasks.refreshKey(task)));
 });
+
+test('host instruction migration refreshes once without touching the isolated session', t => {
+  const {store}=storeFixture(t,'namo-host-instructions-'),tasks=new Tasks(store);
+  store.enqueue(msg('host-old'));
+  const old=tasks.create(store.get('host-old')!,{cwd:'/namo/project',policyHash:'same'});
+  const hostKey=tasks.sessionKey(old,true),isolatedKey=tasks.sessionKey(old);
+  store.saveThread(hostKey,'old-host-thread');store.saveThread(isolatedKey,'isolated-thread');
+  store.db.prepare("UPDATE tasks SET state='succeeded',finishedAt=? WHERE id=?").run(Date.now(),old.id);
+  store.enqueue(msg('host-new'));
+  const next=tasks.create(store.get('host-new')!,{cwd:'/namo/project',policyHash:'same'});
+  assert.equal(tasks.ensureHostInstructions(next,'git-cli-v1'),true);
+  assert.equal(store.thread(hostKey),undefined);
+  assert.equal(store.thread(isolatedKey),'isolated-thread');
+  assert.equal(tasks.refreshContext(next,true).length,1);
+  store.saveThread(hostKey,'new-host-thread');
+  assert.equal(tasks.ensureHostInstructions(next,'git-cli-v1'),false);
+  assert.equal(store.thread(hostKey),'new-host-thread');
+  tasks.finishRefresh(next,true);
+  assert.equal(tasks.refreshContext(next,true).length,0);
+});
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, runtime?: Runtime, projects = false) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'namo-tasks-')));
   for (const p of ['one', 'two']) mkdirSync(join(dir, p));
