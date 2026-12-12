@@ -36,7 +36,7 @@ export function executionPolicy(c: Config['codex'], f: Config['feishu'], m: Inco
 }
 
 /** Host access is a local-owner privilege, evaluated against the actual inbox identity. */
-export function hostExecutionEligible(c: Config, m: Incoming): boolean {
+export function hostExecutionEligible(c: Pick<Config, 'hostExecution'> & {feishu:Pick<Config['feishu'],'allowedUserIds'|'allowedChatIds'|'access'>}, m: Incoming): boolean {
   return process.platform === 'darwin' && !!c.hostExecution
     && c.feishu.allowedUserIds.includes(c.hostExecution.ownerUserId)
     && m.senderId === c.hostExecution.ownerUserId && m.envelope?.chatType === 'p2p'

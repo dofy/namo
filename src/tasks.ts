@@ -54,7 +54,7 @@ export class Tasks {
     return host ? `host:${key}` : key;
   }
   directories(t:Task):string[] {const paths=this.store.db.prepare('SELECT path FROM task_directories WHERE taskId=? ORDER BY path').all(t.id).map(row=>String(row.path));return paths.length?paths:[t.cwd];}
-  refreshKey(t: Task): string { return `session-refresh:${this.sessionKey(t)}`; }
+  refreshKey(t: Task, host = false): string { return `session-refresh:${this.sessionKey(t, host)}`; }
   refresh(m: Incoming): boolean {
     const w=this.binding(m); if(!w)return false;
     const key=agentSessionKey(w.id,this.selection(w.id)), thread=this.store.thread(key);
@@ -70,14 +70,26 @@ export class Tasks {
       return true;
     });
   }
+  /** One-time migration when owner host instructions change. Existing tasks stay intact. */
+  ensureHostInstructions(t: Task, version: string): boolean {
+    const key=this.sessionKey(t,true), marker=`host-instructions:${key}`;
+    return this.store.transaction(() => {
+      const saved=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(marker);
+      if(saved?.value===version)return false;
+      const thread=this.store.thread(key);
+      if(thread)this.refreshNativeSession(key,thread);
+      this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(marker,version);
+      return !!thread;
+    });
+  }
   upgradeToolSession(t:Task, availability:{github:boolean;browser:boolean}):void {
     if (this.selection(t.id)?.adapter === 'claude') return;
     const key=this.sessionKey(t), thread=this.store.thread(key);
     if(!thread || new Waits(this.store).resume(t) || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(toolSessionKey(thread,availability))) return;
     this.refreshNativeSession(key, thread);
   }
-  refreshContext(t: Task): unknown[] {
-    const marker=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(this.refreshKey(t));
+  refreshContext(t: Task, host = false): unknown[] {
+    const marker=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(this.refreshKey(t,host));
     if(!marker)return [];
     const before=JSON.parse(String(marker.value)).before;
     const rows=this.store.db.prepare(`SELECT i.text, (SELECT group_concat(content, '') FROM outbox o
@@ -87,8 +99,8 @@ export class Tasks {
       ORDER BY t.finishedAt DESC LIMIT 8`).all(t.workstreamId,t.ownerId,t.chatKey,t.scopeKey,before);
     return rows.reverse().map(row=>({request:String(row.text).slice(0,1000),result:String(row.result??'').slice(0,1000)}));
   }
-  finishRefresh(t: Task): void {
-    const key=this.refreshKey(t), row=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+  finishRefresh(t: Task, host = false): void {
+    const key=this.refreshKey(t,host), row=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
     if(row) { try {if(JSON.parse(String(row.value)).deferUntilTaskId===t.id)return;} catch { /* Invalid markers are cleared below. */ } }
     this.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
   }
