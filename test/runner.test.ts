@@ -49,9 +49,10 @@ createInterface({input:process.stdin}).on('line',line=>{
  if(m.method==='model/list')return send({id:m.id,result:{data:[{model:'default-model',isDefault:true}],nextCursor:null}});
  if(m.method==='plugin/list')return send({id:m.id,result:{marketplaces:[]}});
  if(m.method==='skills/list')return send({id:m.id,result:{data:[{cwd:m.params.cwds[0],skills:[],errors:[]}]}});
- if(m.method==='thread/start'||m.method==='thread/resume'){cwd=m.params.cwd;appendFileSync(join(cwd,'model-params'),JSON.stringify({thread:m.params.model})+'\\n');if(m.method==='thread/start')appendFileSync(join(cwd,'thread-tools'),JSON.stringify((m.params.dynamicTools??[]).map(x=>x.name))+'\\n');return send({id:m.id,result:{thread:{id:thread}}});}
+ if(m.method==='thread/start'||m.method==='thread/resume'){cwd=m.params.cwd;appendFileSync(join(cwd,'model-params'),JSON.stringify({thread:m.params.model})+'\\n');if(m.method==='thread/start'){appendFileSync(join(cwd,'thread-tools'),JSON.stringify((m.params.dynamicTools??[]).map(x=>x.name))+'\\n');appendFileSync(join(cwd,'host-params'),JSON.stringify({sandbox:m.params.sandbox,permissions:m.params.permissions,codexHome:process.env.CODEX_HOME,gitConfig:process.env.GIT_CONFIG_GLOBAL,ssh:process.env.SSH_AUTH_SOCK})+'\\n');}return send({id:m.id,result:{thread:{id:thread}}});}
  if(m.method==='turn/start'){
   appendFileSync(join(cwd,'model-params'),JSON.stringify({turn:m.params.model})+'\\n');
+  appendFileSync(join(cwd,'turn-permissions'),JSON.stringify({permissions:m.params.permissions})+'\\n');
   appendFileSync(join(cwd,'calls'),'turn\\n');send({id:m.id,result:{turn:{id:turn}}});
   send({method:'item/started',params:{threadId:thread,turnId:turn,item:{id:'command',type:'commandExecution',command:'node --test',cwd,status:'inProgress'}}});
   const prompt=JSON.parse(m.params.input[0].text);
@@ -116,6 +117,59 @@ function organization(f: ReturnType<typeof fixture>, github?: object) {
   writeFileSync(f.file, JSON.stringify(raw)); Object.assign(f.config, loadConfig(f.file));
   const input = message('organization'); input.envelope!.tenantKey = 'tenant'; return input;
 }
+
+test('paired owner private task uses personal Codex home and host permissions', async t => {
+  if (process.platform !== 'darwin') return t.skip('macOS host execution only');
+  const f=fixture(t),raw=JSON.parse(readFileSync(f.file,'utf8'));
+  raw.hostExecution={ownerUserId:'alice'};
+  writeFileSync(f.file,JSON.stringify(raw));
+  const config=loadConfig(f.file),engine=f.receiver(config);
+  engine.start();
+  assert.equal(engine.accept(message('host-codex','instant')),true);
+  await wait(()=>f.store.get('host-codex')?.state==='replied');
+  const task=f.tasks.get(f.store.get('host-codex')!.taskId!)!;
+  const params=JSON.parse(readFileSync(join(task.cwd,'host-params'),'utf8').trim());
+  assert.equal(params.sandbox,'danger-full-access');
+  assert.equal(params.permissions,undefined);
+  assert.equal(params.codexHome,join(process.env.HOME!,'.codex'));
+  assert.notEqual(params.gitConfig,'/dev/null');
+  assert.deepEqual(JSON.parse(readFileSync(join(task.cwd,'turn-permissions'),'utf8').trim()),{});
+  assert.equal(f.tasks.thread(task),undefined);
+  assert.ok(f.store.thread(f.tasks.sessionKey(task,true)));
+});
+
+test('owner host Claude task uses personal settings and no Namo sandbox flags', async t => {
+  const f=fixture(t),bin=join(f.dir,'host-claude.mjs'),log=join(f.dir,'host-claude-args');
+  writeFileSync(bin,`#!/usr/bin/env node
+import {writeFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+const args=process.argv.slice(2);
+let input='';for await(const chunk of process.stdin)input+=chunk;
+const id=JSON.parse(input).session_id;
+writeFileSync(join(dirname(process.argv[1]),'host-claude-args'),JSON.stringify({args,home:process.env.HOME,config:process.env.CLAUDE_CONFIG_DIR,
+  gateway:process.env.ANTHROPIC_AUTH_TOKEN==='fixture-secret',git:process.env.GIT_CONFIG_GLOBAL,subprocess:process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB}));
+console.log(JSON.stringify({type:'system',subtype:'init',session_id:id,model:'host-test',tools:[]}));
+console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,session_id:id,result:'host ready'}));
+`,{mode:0o700});
+  const raw=JSON.parse(readFileSync(f.file,'utf8'));
+  raw.agents={profiles:{claude:{adapter:'claude',enabled:true,bin,
+    gateway:{baseUrl:'https://example.test',auth:'bearer',secret:'fixture-secret'}}}};
+  writeFileSync(f.file,JSON.stringify(raw));
+  const result=await runtimeFor(loadConfig(f.file),'claude').run({
+    cwd:f.project,taskId:'owner-task',prompt:'hello',hostExecution:true,signal:new AbortController().signal,
+    onThread(){},onTurn(){},
+  });
+  assert.equal(result.text,'host ready');
+  const observed=JSON.parse(readFileSync(log,'utf8'));
+  assert.equal(observed.args[observed.args.indexOf('--permission-mode')+1],'bypassPermissions');
+  for(const flag of ['--restricted','--strict-mcp-config','--settings','--tools','--safe-mode'])
+    assert.equal(observed.args.includes(flag),false);
+  assert.equal(observed.home,process.env.HOME);
+  assert.equal(observed.config,process.env.CLAUDE_CONFIG_DIR);
+  assert.equal(observed.gateway,true);
+  assert.notEqual(observed.git,'/dev/null');
+  assert.notEqual(observed.subprocess,'1');
+});
 
 test('Claude Code runs in the persistent worker and switching restores each native session', async t => {
   const f = fixture(t), bin = join(f.dir, 'claude.mjs'), log = join(f.dir, 'claude-turns');

@@ -35,12 +35,22 @@ export function executionPolicy(c: Config['codex'], f: Config['feishu'], m: Inco
   return {...c,sandbox:'workspace-write',allowLocalCommits:true,readPaths:[]};
 }
 
+/** Host access is a local-owner privilege, evaluated against the actual inbox identity. */
+export function hostExecutionEligible(c: Config, m: Incoming): boolean {
+  return process.platform === 'darwin' && !!c.hostExecution
+    && c.feishu.allowedUserIds.includes(c.hostExecution.ownerUserId)
+    && m.senderId === c.hostExecution.ownerUserId && m.envelope?.chatType === 'p2p'
+    && m.envelope.kind === 'instruction'
+    && admitted(c.feishu,m.senderId,m.chatId,m.envelope?.tenantKey);
+}
+
 /** A task keeps its original grant; revocations apply immediately. */
 export function taskAuthorizationValid(applied:Config,current:Config,message:Incoming):boolean {
   try {
     if(applied.feishu.appId!==current.feishu.appId||applied.feishu.domain!==current.feishu.domain)return false;
     const before=executionPolicy(applied.codex,applied.feishu,message),after=executionPolicy(current.codex,current.feishu,message);
     return (!before.networkAccess||!!after.networkAccess)
+      && (!hostExecutionEligible(applied,message)||hostExecutionEligible(current,message))
       && (before.directories??[]).every(path=>(after.directories??[]).includes(path))
       && JSON.stringify(before.denyPaths??[])===JSON.stringify(after.denyPaths??[]);
   } catch {return false;}

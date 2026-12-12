@@ -12,6 +12,8 @@ export const MATERIAL_REPLY_INSTRUCTIONS = '用户发来了材料，暂时没有
 
 export interface RunRequest {
   materialReply?: boolean;
+  /** Set only after the inbox identity and applied local opt-in are checked. */
+  hostExecution?: boolean;
   taskId?: string; runId?: string;
   threadId?: string; cwd: string; prompt: string; signal: AbortSignal;
   model?: string | null;

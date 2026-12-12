@@ -12,6 +12,8 @@ import { parseOrganization, type OrganizationAccess } from './access.js';
 export interface Config {
   file: string;
   dataDir: string;
+  /** Explicit local owner opt-in. Never grants organization members host access. */
+  hostExecution?: { ownerUserId: string };
   feishu: {
     appId: string; appSecret: string; allowedUserIds: string[];
     access?: OrganizationAccess;
@@ -71,6 +73,11 @@ export function parseConfig(d: any, absolute: string): Config {
   if(allowedModels.length>100 || allowedModels.some(model=>!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(model)))throw new Error('codex_allowed_models_invalid');
   const github=parseGitHubAccessConfig(d.github,process.env);
   const pairedUserIds=list(f.allowedUserIds??[],'feishu.allowedUserIds');
+  const hostExecution=d.hostExecution;
+  if(hostExecution!==undefined && (!hostExecution || typeof hostExecution!=='object' || Array.isArray(hostExecution)
+    || Object.keys(hostExecution).some(key=>key!=='ownerUserId')
+    || typeof hostExecution.ownerUserId!=='string' || !hostExecution.ownerUserId
+    || !pairedUserIds.includes(hostExecution.ownerUserId))) throw new Error('host_execution_owner_not_paired');
   if(github?.mode==='simple' && !pairedUserIds.includes(github.ownerUserId!))throw new Error('github_owner_not_paired');
   const access = parseOrganization(f.access);
   if(c.dailyTurnLimit!==undefined&&(!Number.isSafeInteger(c.dailyTurnLimit)||c.dailyTurnLimit<0||c.dailyTurnLimit>10000))throw new Error('codex_daily_turn_limit_invalid');
@@ -125,7 +132,9 @@ export function parseConfig(d: any, absolute: string): Config {
     remoteNames.add(value.name); gitRemotes.push({ name: value.name, url: value.url, transport: value.transport, credentialHelpers: value.credentialHelpers ? [...new Set(value.credentialHelpers as string[])] : undefined });
   }
   return {
-    file: absolute, dataDir, concurrency, agent: 'codex', github, mcpConnections, ...(retention?.enabled===true&&retention?.acknowledgeRedaction===true?{retention:{enabled:true as const,inboxDays:retention.inboxDays}}:{}),
+    file: absolute, dataDir, concurrency, agent: 'codex', github, mcpConnections,
+    ...(hostExecution?{hostExecution:{ownerUserId:hostExecution.ownerUserId}}:{}),
+    ...(retention?.enabled===true&&retention?.acknowledgeRedaction===true?{retention:{enabled:true as const,inboxDays:retention.inboxDays}}:{}),
     agents: parseAgentRegistry(d.agents, dirname(absolute)),
     feishu: {
       appId: f.appId ?? '',

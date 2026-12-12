@@ -255,26 +255,28 @@ export class ClaudeRuntime implements Runtime {
   private async execute(r: RunRequest, extracting: boolean): Promise<RunResult> {
     if (r.signal.aborted) throw new RuntimeError('cancelled');
     if (!this.bin) throw new RuntimeError('claude_binary_missing');
+    const host = r.hostExecution === true && !!r.taskId && !r.materialReply && !extracting;
     const gateway = this.config.agents?.profiles[this.profile.id]?.gateway;
     if (this.profile.gateway && !gateway) throw new RuntimeError('claude_gateway_unavailable');
-    if (gateway) prepareClaudeHome(this.config.dataDir, this.profile.home);
+    if (host) { /* Personal Claude settings and login are owned by the macOS user. */ }
+    else if (gateway) prepareClaudeHome(this.config.dataDir, this.profile.home);
     else if (!existsSync(this.profile.home) || !privateClaudeHome(this.config.dataDir, this.profile.home))
       throw new RuntimeError('claude_login_required');
     const isolated = extracting || !!r.materialReply;
     const resume = isolated ? undefined : r.threadId;
     const threadId = resume ?? randomUUID(), turnId = randomUUID();
     if (!nativeSession.test(threadId)) throw new RuntimeError('claude_session_invalid');
-    const policy = isolated ? undefined : filePolicy(this.config, this.profile.home, r.cwd);
+    const policy = isolated || host ? undefined : filePolicy(this.config, this.profile.home, r.cwd);
     const directories = policy?.directories ?? [];
-    const commandTools = r.taskId && policy;
+    const commandTools = !!r.taskId && (host || !!policy);
     const model = r.model === undefined ? readAgentModel(this.profile) : r.model;
-    const checkpoint = gateway && resume ? refusalCheckpoint(this.profile.home, r.cwd, threadId) : undefined;
+    const checkpoint = gateway && resume && !host ? refusalCheckpoint(this.profile.home, r.cwd, threadId) : undefined;
     const content: unknown[] = [{ type: 'text', text: r.prompt }];
     for (const image of r.images ?? []) {
       const bytes = verifyImageInput(this.config.dataDir, image);
       content.push({ type: 'image', source: { type: 'base64', media_type: image.mime, data: bytes.toString('base64') } });
     }
-    const sandbox = commandTools ? commandSandbox(policy, r.cwd, this.config.codex.networkAccess === true) : undefined;
+    const sandbox = policy && commandTools ? commandSandbox(policy, r.cwd, this.config.codex.networkAccess === true) : undefined;
     const review = commandTools && r.reviewUrl && r.onReview
       ? await openClaudeReview(this.config.dataDir, r.reviewUrl, r) : undefined;
     const hostTools: ClaudeHostTool[] = [];
@@ -345,37 +347,43 @@ export class ClaudeRuntime implements Runtime {
       ...(bridge ? { disableClaudeAiConnectors: true } : {}),
       ...(sandbox ? { sandbox } : {}),
     };
-    const args = ['--print', '--restricted', '--no-chrome', '--strict-mcp-config',
-      '--permission-mode', isolated || review ? 'dontAsk' : 'acceptEdits', '--permission-prompts', 'none',
-      '--tools', builtIns.join(','), '--settings', JSON.stringify(settings),
+    const args = ['--print', ...(host ? [] : ['--restricted', '--no-chrome', '--strict-mcp-config']),
+      '--permission-mode', host ? 'bypassPermissions' : isolated || review ? 'dontAsk' : 'acceptEdits',
+      ...(host ? [] : ['--permission-prompts', 'none', '--tools', builtIns.join(','), '--settings', JSON.stringify(settings)]),
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       resume ? '--resume' : '--session-id', threadId];
-    const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE, ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
+    const responseInstructions = [TASK_RESPONSE_STYLE, REVIEW_RESPONSE_STYLE,
+      ...(host ? ['本轮已核实为本机所有者私聊，使用宿主环境和个人 Claude 配置。按用户授权直接执行 CLI 操作，保护凭据并核对实际结果。'] : []),
+      ...(reportTodos ? [TODO_INSTRUCTIONS] : [])];
     if (bridge) {
-      args.push('--disable-slash-commands', '--system-prompt-snapshot', 'off', '--mcp-config', bridge.configFile,
-        '--allowed-tools', [...permitted, ...(review ? [CLAUDE_REVIEW_TOOL] : hostToolNames)].join(','));
+      args.push(...(host ? [] : ['--disable-slash-commands', '--system-prompt-snapshot', 'off']), '--mcp-config', bridge.configFile,
+        ...(host ? [] : ['--allowed-tools', [...permitted, ...(review ? [CLAUDE_REVIEW_TOOL] : hostToolNames)].join(',')]));
       responseInstructions.unshift(...(review ? [review.instructions] : hostInstructions));
     }
-    else args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
+    else if (!host) args.push('--safe-mode', '--disallowed-tools', 'mcp__*');
     if (commandTools) args.push('--append-system-prompt', responseInstructions.join('\n'));
     if (checkpoint) args.push('--resume-session-at', checkpoint);
     if (model) args.push('--model', model);
     if (directories.length && !review) args.push('--add-dir', ...directories);
     if (isolated) args.push('--no-session-persistence', '--disable-slash-commands', '--system-prompt', extracting ? memorySystemPrompt : MATERIAL_REPLY_INSTRUCTIONS);
     const result = new Promise<RunResult>((resolve, reject) => {
-      const env = claudeEnvironment(this.profile.home, gateway);
+      const env = host ? {
+        ...process.env,
+        ...(gateway ? { ANTHROPIC_BASE_URL:gateway.baseUrl,
+          [gateway.auth === 'bearer' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY']:gateway.secret } : {}),
+      } : claudeEnvironment(this.profile.home, gateway);
       if (reportTodos) {
         env.CLAUDE_CODE_ENABLE_TASKS = '0';
         env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
       }
-      if (isolated || bridge) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-      if (isolated || bridge) {
+      if (!host && (isolated || bridge)) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+      if (!host && (isolated || bridge)) {
         env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
         env.CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME = '1';
         env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
         env.ENABLE_TOOL_SEARCH = 'false';
       }
-      if (commandTools) {
+      if (commandTools && !host) {
         env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
         env.GIT_CONFIG_GLOBAL = '/dev/null';
         env.GIT_CONFIG_NOSYSTEM = '1';

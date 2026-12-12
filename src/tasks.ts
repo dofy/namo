@@ -49,7 +49,10 @@ export class Tasks {
     const row = this.store.db.prepare('SELECT selection FROM execution_bindings WHERE subjectId=?').get(id);
     return row ? JSON.parse(String(row.selection)) as AgentSelection : undefined;
   }
-  sessionKey(t: Task): string { return agentSessionKey(t.workstreamId, this.selection(t.id)); }
+  sessionKey(t: Task, host = false): string {
+    const key=agentSessionKey(t.workstreamId, this.selection(t.id));
+    return host ? `host:${key}` : key;
+  }
   directories(t:Task):string[] {const paths=this.store.db.prepare('SELECT path FROM task_directories WHERE taskId=? ORDER BY path').all(t.id).map(row=>String(row.path));return paths.length?paths:[t.cwd];}
   refreshKey(t: Task): string { return `session-refresh:${this.sessionKey(t)}`; }
   refresh(m: Incoming): boolean {
