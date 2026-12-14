@@ -1,6 +1,6 @@
 # Namo v2.0 — Agent Instructions
 
-Namo v2.0 is a **single-binary Rust** local AI assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon. Legacy TypeScript/Web-UI v0.10 is archived on branch `legacy-v0.10`.
+Namo v2.0 is a **single-binary Rust** local AI assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon. Legacy TypeScript/Web-UI v0.10 is archived on tag `v0.10.0` and branch `legacy-v0.10`.
 
 ## Build & Test
 
