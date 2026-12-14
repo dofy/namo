@@ -8,101 +8,102 @@
 
 Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon.
 
-> The legacy TypeScript + Web UI edition (`v0.10.0`) is preserved on tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) and branch `legacy-v0.10`.
+> Legacy TypeScript + Web UI (`v0.10.0`) is archived at tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) and branch `legacy-v0.10`.
 
 ---
 
-## Highlights
+## Why v2.0
 
-- **Pure CLI + Config Files (Zero Web UI)**: One directory (`agent.toml` + `agent.md` + `memory/`) defines an agent. Edit and save to hot-reload live without dropping connections.
-- **Open Multi-Engine Harness**:
-  - Built-in streaming drivers for **`agy`** (Antigravity), **`claude`** (Claude Code `stream-json`), and **`codex`** (`codex exec --json`).
-  - Generic **`pty`** / **`oneshot`** CLI runners (`opencode`, `gemini`, or any local CLI) plus OpenAI-compatible **`http`** providers via `~/.namo/providers.toml`.
-  - Respects your native local environment, credentials, and skills without rigid wrapper sandboxes.
-- **Adaptive Light/Dark Feishu CardKit 2.0**:
-  - **No hardcoded dark backgrounds**: default `theme = "auto"` uses Feishu Card 2.0's native adaptive surface and dual-mode `{ light_mode, dark_mode }` color tokens so cards seamlessly follow Feishu's Light & Dark system appearance.
-  - Rich `[feishu.card]` customization: `mode` (`streaming` / `patch` / `plain`), `theme` (`auto` / `light` / `dark`), `accent`, `header_style` (`banner` / `compact` / `minimal` / `none`), `width_mode`, `show_thinking`, `show_tool_steps`, `collapse_steps`, `show_stats`, custom `[feishu.card.colors]`, and animated avatar keys.
-- **Single-Process Daemon**: `namo up` runs pure-Rust Feishu WebSocket (`pbbp2` protobuf), CardKit streaming, attachment auto-download, hot-reload, Unix IPC, and durable `wait` / `cron` triggers in one ~7.4 MB native binary.
-- **Multi-Agent Orchestration**: `namo run <engine>` for single-shot cross-engine calls, and `namo spawn --worktree` (`ls`, `attach`, `steer`, `diff`, `pr`, `rm`) for parallel isolated Git worktree + detached PTY development.
+- **Pure CLI + Config Files (Zero Web UI)**: One folder (`agent.toml` + `agent.md` + `memory/`) defines an agent. Save to hot-reload live without restarting WebSockets.
+- **Open Multi-Engine Harness**: First-class streaming for `agy`, `claude`, and `codex`, plus generic `pty` / `oneshot` CLIs (`opencode`, `gemini`, any binary) and OpenAI-compatible `http` endpoints via `~/.namo/providers.toml`. Reuses your native local environment and skills.
+- **Adaptive Light/Dark Feishu CardKit 2.0**: Never hardcodes black backgrounds. Default `theme = "auto"` uses Feishu Card 2.0's native surface + dual-mode `{ light_mode, dark_mode }` tokens, with full `[feishu.card]` customization.
+- **Single-Process Daemon**: `namo up` runs pure-Rust Feishu WebSocket (`pbbp2` protobuf), CardKit streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
+- **Multi-Agent Orchestration**: `namo run` for instant cross-engine calls; `namo spawn --worktree` for parallel isolated Git worktree + detached PTY coding sessions.
 
 ---
 
-## Installation
+## Install & Quick Start
 
-Requires Rust 1.85+ (`cargo`).
+Requires Rust 1.85+.
 
 ```bash
 git clone git@github.com:dofy/namo.git && cd namo
 cargo build --release
-mkdir -p ~/.local/bin
-ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
-namo version
+mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
 ```
 
----
+### 1. Feishu / Lark App Setup
+1. Enable **Bot** capability in Feishu Open Platform / Lark Developer Console.
+2. Under **Events & Callbacks**, select **Long Connection (WebSocket)** and subscribe to `im.message.receive_v1`.
+3. Enable permissions: `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:chat:readonly`, `im:resource`, `cardkit:card:read`, `cardkit:card:write`, `application:application.bot:readonly`.
+4. Publish an app version and save `~/.namo/feishu-creds.json` (`chmod 600`):
+   ```json
+   { "app_id": "cli_xxxxxxxxxxxx", "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxx" }
+   ```
 
-## Quick Start
-
-### 1. Prepare Feishu / Lark App
-
-In the Feishu Open Platform (or Lark Developer Console):
-1. Enable **Bot** capability.
-2. Under **Events & Callbacks**, choose **Long Connection (WebSocket)** and subscribe to `im.message.receive_v1`.
-3. Grant scopes: `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:chat:readonly`, `im:resource`, `cardkit:card:read`, `cardkit:card:write`, `application:application.bot:readonly`.
-4. Publish an app version and save credentials to `~/.namo/feishu-creds.json` (`chmod 600`):
-
-```json
-{
-  "app_id": "cli_xxxxxxxxxxxx",
-  "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxx"
-}
-```
-
-### 2. Initialize & Configure an Agent Bundle
+### 2. Initialize, Check & Run
 
 ```bash
 namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy
-```
-
-Edit `~/namo-agents/mimi/agent.toml` (see [examples/agent.toml](examples/agent.toml)) to add your `allow_users` open_id and customize `[feishu.card]`, and edit `agent.md` (see [examples/agent.md](examples/agent.md)) for persona/rules.
-
-### 3. Store Secrets & Run Diagnostics
-
-```bash
-# Encrypted with ChaCha20-Poly1305 (~/.namo/master.key mode 0600)
+# Add your open_id to allow_users in ~/namo-agents/mimi/agent.toml
 namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
-namo env set ANTHROPIC_BASE_URL=https://... --plain --dir ~/namo-agents/mimi
-
-# Self-check engines, tools, credentials, and DB
 namo doctor --dir ~/namo-agents/mimi
-
-# Preview adaptive Light/Dark Card 2.0 JSON (or add --send --chat oc_xxx)
-namo card preview --dir ~/namo-agents/mimi
+namo up --dir ~/namo-agents/mimi                          # foreground
+namo service install --dir ~/namo-agents/mimi             # macOS launchd / Linux systemd
 ```
 
-### 4. Run Foreground or Install as OS Service
-
-```bash
-# Foreground
-namo up --dir ~/namo-agents/mimi
-
-# Background daemon (macOS launchd or Linux systemd --user, auto-detects stable PATH)
-namo service install --dir ~/namo-agents/mimi --allow-user ou_xxxxxxxx
-namo service status --dir ~/namo-agents/mimi
-namo service logs --dir ~/namo-agents/mimi
-```
+> **Auto-discovery for `--dir`**: When omitted, Namo checks `$NAMO_AGENT_DIR`, then `./agent.toml`, then a sole agent inside `~/namo-agents/`. Global state defaults to `~/.namo` (override with `NAMO_HOME`).
 
 ---
 
-## Adaptive Feishu Card Configuration (`[feishu.card]`)
+## Configuration
+
+### 1. Agent Directory Layout
+```text
+~/namo-agents/mimi/
+├── agent.toml   # Engine, access allowlist, Feishu & card settings (hot-reloaded)
+├── agent.md     # Persona, rules, and instructions (hot-reloaded)
+├── memory/      # Pure Markdown memory files (injected within budget)
+└── assets/      # Optional GIF/PNG avatars
+```
+
+### 2. `agent.toml` & Adaptive Card Options
+Full example: [examples/agent.toml](examples/agent.toml).
 
 ```toml
+[agent]
+id = "mimi"
+display_name = "🍯 MiMi"
+persona = "agent.md"
+engine = "agy"                # agy | claude | codex | opencode | gemini | custom provider
+# model = "kaon/claude-opus-5-5"
+# workdir = "~/Works/Seven"
+concurrency = 4
+turn_timeout_secs = 600
+memory_dir = "memory"
+
+[access]
+allow_users = ["ou_xxxxxxxx"] # App-specific Feishu open_ids
+allow_chats = []
+allow_all = false
+require_mention_in_group = true
+quarantine_unknown = true     # Unlisted senders go to `namo inbox`
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+domain = "feishu"             # feishu (open.feishu.cn) | lark (open.larksuite.com)
+coalesce_ms = 1200
+download_attachments = true
+
 [feishu.card]
-mode = "streaming"              # streaming (CardKit 2.0) | patch | plain
-theme = "auto"                  # auto (follows Feishu Light/Dark) | light | dark
-accent = "orange"               # blue | indigo | purple | violet | turquoise | green | orange | yellow | red | carmine | grey | wathet
-header_style = "compact"        # banner | compact | minimal | none
-width_mode = "default"          # default (<=600px) | compact (400px) | fill
+mode = "streaming"            # streaming (CardKit 2.0) | patch | plain
+theme = "auto"                # auto (adapts to Feishu Light/Dark!) | light | dark
+accent = "orange"             # blue|indigo|purple|violet|turquoise|green|orange|yellow|red|carmine|grey|wathet
+header_style = "compact"      # banner | compact | minimal | none
+width_mode = "default"        # default (<=600px) | compact (400px) | fill
+header_template_working = "orange"
+header_template_done = "green"
+header_template_error = "red"
 show_thinking = true
 show_tool_steps = true
 collapse_steps = true
@@ -110,6 +111,9 @@ max_steps_preview = 8
 show_stats = true
 show_engine_badge = true
 streaming_interval_ms = 350
+# avatar_working = "img_v3_..."  # Upload via `namo card upload-image`
+# avatar_done = "img_v3_..."
+# footer_note = "Namo v2"
 
 # Optional custom Light/Dark RGBA overrides
 # [feishu.card.colors]
@@ -119,55 +123,135 @@ streaming_interval_ms = 350
 # surface_dark  = "rgba(255, 255, 255, 0.06)"
 ```
 
-Upload custom avatar/scene GIFs using the bot's own credentials:
-```bash
-namo card upload-image ./assets/avatar_working.gif --dir ~/namo-agents/mimi
-```
-
----
-
-## Open Provider Registry (`~/.namo/providers.toml`)
-
-Extend or register any CLI, PTY, or OpenAI-compatible HTTP model without touching Namo's source (see [examples/providers.toml](examples/providers.toml)):
+### 3. Open Provider Registry (`~/.namo/providers.toml`)
+Add any CLI, PTY agent, or OpenAI-compatible HTTP model without modifying code ([examples/providers.toml](examples/providers.toml)):
 
 ```toml
 [providers.claude-fast]
 extends = "claude"
 model = "claude-sonnet-4-5"
 
+[providers.opencode]
+protocol = "pty"              # stream-json | codex | pty | oneshot | http
+command = "opencode"
+args = ["run", "{prompt}"]
+
 [providers.local-ollama]
 protocol = "http"
 url = "http://127.0.0.1:11434/v1/chat/completions"
 model = "qwen2.5-coder:32b"
+api_key_env = "OLLAMA_API_KEY"
 ```
 
 ---
 
-## CLI Reference
+## CLI Usage & Flags
 
-| Command | Description |
-| :--- | :--- |
-| `namo init <dir>` | Scaffold `agent.toml`, `agent.md`, `memory/`, `assets/` |
-| `namo up [--dir] [--allow-user]` | Run single-process Feishu WS + CardKit + triggers + hot-reload daemon |
-| `namo chat [--dir] [--engine] [prompt]` | Interactive REPL or single-shot chat using the agent bundle |
-| `namo run <engine> -- <prompt>` | Single-shot dispatch to any built-in or custom engine |
-| `namo ask "<prompt>" [--chat]` | Inject an async prompt into the running `namo up` daemon via IPC |
-| `namo send "<text>" [--chat\|--open-id] [--card]` | Push a 0-token notification or adaptive card directly to Feishu |
-| `namo card preview [--send] \| upload-image <file>` | Inspect/send adaptive Card 2.0 JSON or upload image assets |
-| `namo env set\|list\|unset` | Manage encrypted/plain per-instance environment variables |
-| `namo wait timer\|gh-ci\|gh-run\|http\|file\|list\|cancel` | Durable one-shot async triggers stored in SQLite |
-| `namo cron add\|list\|pause\|resume\|rm` | Recurring 5-field cron jobs (supports `@morning`, `@weekdays`, `@hourly`, `@daily`) |
-| `namo inbox [--release <id>]` | Inspect or release quarantined messages from unlisted senders |
-| `namo recall [query]` / `namo memory lint` | Search Markdown memory & history; validate memory links and budget |
-| `namo spawn` / `ls` / `attach` / `steer` / `diff` / `pr` / `rm` | Parallel multi-agent coding sessions in isolated Git worktrees + PTY |
-| `namo doctor [--json]` | Check installed engines, CLI tools, Feishu auth, DB, and daemon health |
-| `namo service install\|status\|restart\|uninstall\|logs` | Manage macOS `launchd` / Linux `systemd --user` background service |
+### Core Daemon & Chat
+
+```bash
+# Scaffold a new agent bundle
+namo init <dir> [--id <id>] [--name "<display_name>"] [--engine <agy|claude|codex|...>]
+
+# Start single-process daemon (Feishu WS + CardKit + triggers + IPC + hot-reload)
+namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
+
+# Local terminal chat (omit prompt for interactive REPL; supports /reset, /quit)
+namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<single-shot prompt>"]
+
+# Single-shot cross-engine call (works anywhere, no agent bundle needed)
+namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "<prompt>"
+
+# Inject an async task into the running `namo up` daemon via Unix IPC
+namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
+
+# Push a 0-token notification (or adaptive Card 2.0 with --card) directly to Feishu
+namo send "<markdown>" [--chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
+```
+
+### Feishu Cards, Secrets & Quarantine
+
+```bash
+# Print adaptive Card 2.0 JSON, or send a live preview card to Feishu
+namo card preview [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
+
+# Upload an avatar/scene image with this bot's own credentials -> prints img_v3_...
+namo card upload-image <path/to/image.gif> [--dir <dir>]
+
+# Encrypted (ChaCha20-Poly1305) or plain per-instance env vars
+namo env set KEY=VALUE [--plain] [--instance <id>] [--dir <dir>]
+namo env list [--json] [--instance <id>] [--dir <dir>]
+namo env unset KEY [--instance <id>] [--dir <dir>]
+
+# View or release quarantined messages from non-allowlisted senders
+namo inbox [--all] [--release <id>] [--dir <dir>]
+```
+
+### Durable Triggers (`wait` & `cron`)
+
+Stored in SQLite and polled automatically by `namo up`.
+
+```bash
+# One-shot waits (timer | gh-ci | gh-run | http | file)
+namo wait timer  --in 15m --prompt "Check deployment" [--chat <oc_xxx>]       # or --at <RFC3339>
+namo wait gh-ci  --repo owner/repo --pr 42 --prompt "Summarize CI result"
+namo wait gh-run --repo owner/repo --run-id 12345 --prompt "Report workflow status"
+namo wait http   --url https://api.example.com/health --expect-status 200 [--contains "ok"] --prompt "Service is up"
+namo wait file   --path /tmp/build.done --prompt "Build artifact ready"
+namo wait list [--all]
+namo wait cancel <wait-id>
+
+# Recurring 5-field cron jobs (aliases: @morning @weekdays @hourly @daily @weekly)
+namo cron add "@morning" --prompt "Send daily standup summary" [--chat <oc_xxx>]
+namo cron add "*/30 * * * *" --prompt "Check server health"
+namo cron list
+namo cron pause <cron-id> | resume <cron-id> | rm <cron-id>
+```
+
+### Memory & Recall
+
+```bash
+# Search Markdown memory files and SQLite conversation history
+namo recall ["<keyword>"] [--sender <ou_xxx>] [--since <RFC3339>] [--limit 20] [--dir <dir>]
+
+# Validate memory file count, byte/line budget, and broken relative links
+namo memory lint [--json] [--dir <dir>]
+```
+
+### Multi-Agent Worktree & PTY Orchestration
+
+```bash
+# Launch a background coding agent (optionally in an isolated Git worktree; honors .worktreeinclude)
+namo spawn --engine <codex|claude|agy|...> [--worktree] [--branch <name>] [--repo <dir>] --prompt "<task>"
+
+# Monitor, interact with, review, and clean up spawned sessions
+namo ls [--json]                                  # List all sessions (running pinned on top)
+namo attach <id>                                  # Stream live PTY output (Ctrl+C detaches)
+namo steer <id> "<instruction>"                   # Send live input into a running session's PTY
+namo diff <id> [--file <path>]                    # View git diff in the session's worktree
+namo pr <id> [--title "<title>"] [--draft]        # Push branch & open GitHub PR via `gh`
+namo rm <id> [--worktree]                         # Stop session and optionally remove worktree
+```
+
+### Diagnostics & OS Service Management
+
+```bash
+# Check engines, CLI tools (git/gh/linear/lark-cli), Feishu auth, DB, and daemon status
+namo doctor [--dir <dir>] [--json]
+
+# Install/manage macOS launchd or Linux systemd --user daemon (auto-detects stable PATH)
+namo service install   [--dir <dir>] [--allow-user <ou_xxx>]...
+namo service status    [--dir <dir>]
+namo service restart   [--dir <dir>]
+namo service logs      [--dir <dir>] [-n 40]
+namo service uninstall [--dir <dir>]
+```
 
 ### In-Chat Feishu Slash Commands
-- `/status` — Show active engine, turns, card theme config, and working directory
+- `/status` — Active engine, session turn count, card config, and working directory
 - `/engine <name>` — Switch engine for the current chat (`agy`, `claude`, `codex`, or custom provider)
-- `/model <name|default>` — Override model for the current chat
-- `/reset` (or `/new`) — Reset the conversation session
+- `/model <name|default>` — Override or reset the model for the current chat
+- `/reset` or `/new` — Clear current session context
 
 ---
 
