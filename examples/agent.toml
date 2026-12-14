@@ -1,0 +1,75 @@
+# Namo v2.0 Agent Configuration (hot-reloaded on save)
+
+[agent]
+id = "mimi"
+display_name = "🍯 MiMi"
+persona = "agent.md"
+# Built-in engines: "agy" | "claude" | "codex" | "opencode" | "gemini" | or any custom id in ~/.namo/providers.toml
+engine = "agy"
+# Optional explicit model override (leave omitted to use engine default)
+# model = "kaon/claude-opus-5-5"
+# Optional working directory for agent commands (defaults to agent bundle dir)
+# workdir = "~/Works/Seven"
+# Keep a warm persistent process for stream-json engines (agy / claude)
+warm_session = true
+# Extra CLI args forwarded to the engine
+extra_args = []
+# Max concurrent turns across different chats
+concurrency = 4
+# Memory directory (relative to agent dir, pure Markdown files)
+memory_dir = "memory"
+
+[access]
+# Restrict to explicit Feishu open_ids (recommended when running unattended)
+allow_users = ["ou_your_app_specific_open_id"]
+allow_chats = []
+allow_all = false
+require_mention_in_group = true
+# Unlisted senders are stored in local quarantine (`namo inbox`)
+quarantine_unknown = true
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+# "feishu" (open.feishu.cn) or "lark" (open.larksuite.com)
+domain = "feishu"
+# Debounce rapid consecutive messages from the same user (ms)
+coalesce_ms = 1200
+# Automatically download incoming image/file attachments so the agent can inspect them
+download_attachments = true
+
+[feishu.card]
+# Card delivery mode: "streaming" (CardKit 2.0) | "patch" (interactive message patch) | "plain" (markdown post)
+mode = "streaming"
+# Theme adaptation: "auto" (adapts natively to Feishu Light & Dark mode!) | "light" | "dark"
+theme = "auto"
+# Semantic accent color: blue | indigo | purple | violet | turquoise | green | orange | yellow | red | carmine | grey | wathet
+accent = "orange"
+# Header layout style: "banner" | "compact" | "minimal" | "none"
+header_style = "compact"
+# Width mode: "default" (<=600px) | "compact" (400px) | "fill" (full width)
+width_mode = "default"
+# Optional per-state header templates (used when header_style = "banner")
+header_template_working = "orange"
+header_template_done = "green"
+header_template_error = "red"
+# Visibility toggles
+show_thinking = true
+show_tool_steps = true
+collapse_steps = true
+max_steps_preview = 8
+show_stats = true
+show_engine_badge = true
+# Streaming update throttle (ms)
+streaming_interval_ms = 350
+# Optional custom adaptive dual-mode colors (override default semantic palette)
+# [feishu.card.colors]
+# accent_light = "rgba(234, 118, 12, 1)"
+# accent_dark  = "rgba(255, 168, 52, 1)"
+# surface_light = "rgba(248, 249, 250, 1)"
+# surface_dark  = "rgba(255, 255, 255, 0.05)"
+# Optional custom avatar / scene image keys (uploaded via this bot's credentials)
+# avatar_working = "img_v3_..."
+# avatar_done = "img_v3_..."
+# avatar_stopped = "img_v3_..."
+# avatar_error = "img_v3_..."
+# footer_note = "Powered by Namo v2"

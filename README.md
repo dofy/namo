@@ -1,65 +1,39 @@
-<p align="center">
-  <img src="assets/namo-logo.png" alt="Namo — an orange fox with a curled tail" width="176" />
-</p>
+# Namo v2.0
 
-<h1 align="center">Namo</h1>
+Ultra-lean **single-binary Rust** local AI personal assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon.
 
-<p align="center"><strong>A little fox on your machine, helping you get work done.</strong><br />
-A self-hosted AI work companion for Feishu and Lark with Codex and Claude Code support.</p>
+> Legacy TypeScript + Web UI (`v0.10.0`) is preserved on branch `legacy-v0.10`.
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a><br />
-<a href="https://github.com/dofy/namo">GitHub</a> · <a href="https://github.com/dofy/namo/issues">Issues</a></p>
+## Why v2.0
 
-Namo brings an AI agent into the conversations where your work happens. Send it a message or mention it in a group to work on files, run tests, review a pull request, or prepare a report. It works on your machine and replies in the same conversation.
+- **Zero UI bloat, 100% config + CLI**: A directory (`agent.toml` + `agent.md` + `memory/`) is an agent. Edit and save to hot-reload live.
+- **Open multi-engine harness**: First-class streaming support for `agy`, `claude`, and `codex`, plus generic `pty` / `oneshot` / `http` providers declaratively extended via `~/.namo/providers.toml`. Respects your native local environment and skills.
+- **Adaptive Light/Dark Feishu CardKit 2.0**: Never hardcodes black card backgrounds. Uses Feishu Card 2.0's native adaptive surface and dual-mode `{ light_mode, dark_mode }` color tokens, with rich `[feishu.card]` options (`mode`, `theme`, `accent`, `header_style`, `width_mode`, `show_thinking`, `show_tool_steps`, `collapse_steps`, custom `colors`, and optional animated avatars).
+- **Single-process daemon**: `namo up` runs Feishu WebSocket (pure Rust protobuf), CardKit streaming, hot-reload, Unix IPC, and durable `wait`/`cron` triggers in one lightweight native process.
+- **Multi-agent orchestration**: `namo run <engine>` for quick cross-engine calls, and `namo spawn --engine <e> --worktree --branch <b> --prompt "..."` (`ls`, `attach`, `steer`, `diff`, `pr`, `rm`) for parallel isolated Git worktree + detached PTY development.
 
-## What Namo can do
+## Quick Start
 
-- **Work from chat.** Give Namo a task in Feishu or Lark, follow its progress, add instructions while it runs, and answer questions when it needs more information.
-- **Work with your projects.** Let Codex or Claude Code use the directories and connected services you authorize, including GitHub, remote MCP services and trusted local stdio MCP tools. They can request a verified push for commits made in an authorized repository.
-- **Keep track of work.** Create and manage recurring tasks in chat, then review tasks, sessions, execution evidence, schedules and settings in a local workbench.
-- **Remember useful context.** Use an optional assistant profile and scoped memory to carry relevant context across conversations.
-- **Run on your own machine.** Namo stores task state locally and uses the official Codex or Claude Code CLI for execution.
+```bash
+# 1. Build release binary
+cargo build --release
+cp target/release/namo ~/.local/bin/namo
 
-On macOS, the paired owner can optionally run personal direct-chat tasks and schedules with host CLI access and personal agent settings. Other members and group chats continue to use the configured sandbox. See the [operations guide](docs/operations.md#configuration-and-permissions).
+# 2. Initialize an agent bundle
+namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy
 
-Namo is an early-access project. You host and maintain the service yourself; background service management currently supports macOS. Other platforms can run in the foreground but have not completed full platform acceptance.
+# 3. Store secrets securely (ChaCha20-Poly1305 encrypted)
+namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
 
-## Get started
+# 4. Self-check engines, credentials, and config
+namo doctor --dir ~/namo-agents/mimi
 
-You need Node.js 24.15 or newer, either the official Codex CLI or Claude Code 2.1.330 or newer, and a Feishu or Lark app with bot capabilities.
+# 5. Preview adaptive Card 2.0 JSON (or send a live test card)
+namo card preview --dir ~/namo-agents/mimi
 
-```sh
-npm install -g @dofy/namo
-namo init
+# 6. Run foreground or install as macOS launchd / Linux systemd service
+namo up --dir ~/namo-agents/mimi
+namo service install --dir ~/namo-agents/mimi --allow-user ou_xxx
 ```
 
-The setup wizard lets you choose a backend, sign in, grant directory access and connect your bot. It can install a macOS background service. To run in the foreground, use `namo start`.
-
-Open **Connections** in `namo ui` to enable Claude Code or change the default backend. Use `namo login --profile claude` for Claude account sign-in, or enter a custom gateway’s Base URL and credential. In a Feishu or Lark direct chat, use `/agent claude` and `/agent codex` to switch. Namo resumes each backend’s own workstream when you switch back.
-
-Codex and Claude Code share the same scoped long-term memory. The default backend handles automatic extraction while Namo is idle.
-
-For development, build from source with pnpm 12.15.0:
-
-```sh
-git clone https://github.com/dofy/namo.git
-cd namo
-pnpm install --frozen-lockfile
-pnpm run build
-pnpm cli init
-```
-
-## Optional remote workbench
-
-`namo ui` opens the local workbench by default. To access it from another device, run `namo ui --remote-guide` and give its output to your agent. The bundled setup guide walks through starting a separate loopback listener behind your HTTPS proxy, setting an owner password, and checking sign-in and sign-out on desktop and mobile. [Remote workbench setup skill](skills/namo-remote-workbench/SKILL.md)
-
-## Connect Inkflit
-
-In **Settings → Connections → MCP**, choose **Add local MCP**. Set the ID to `inkflit`, the executable to `/Applications/Inkflit.app/Contents/MacOS/Inkflit`, and arguments to `["--mcp"]`, then save and test. You can also add local MCPs in `namo config`. Namo and Inkflit must run as the same user on the same Mac. Only configure trusted programs: they run with the Namo user’s OS permissions, and all admitted bot users can call their tools.
-
-## Learn more
-
-- [Documentation](docs-site/) — run `pnpm cli docs` to open the bilingual guide (or `namo docs` with an installed CLI).
-- [Technical guide](docs/technical-guide.md) — setup, capabilities, permissions and development.
-- [Documentation index](docs/README.md) — architecture, operations and the development roadmap.
-- [Report an issue](https://github.com/dofy/namo/issues) — please leave out credentials and private conversation data.
+See [examples/agent.toml](examples/agent.toml) and [examples/providers.toml](examples/providers.toml) for full configuration options.

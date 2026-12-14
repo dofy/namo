@@ -1,18 +1,10 @@
-node_modules/
-dist/
-config.local.json
-.env*
+/target
+*.local.toml
 *.local.json
-data/
-*.log
+feishu-creds.json
+.env
+.env.*
 .DS_Store
-work/
-output/playwright/
-output/namo-reminder-auth.png
-output/lark-send-auth.png
-.playwright-mcp/
-.playwright-cli/
-
-# Compatibility links for locally relocated development artifacts
-/work
-/output
+*.db
+*.db-shm
+*.db-wal
