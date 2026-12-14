@@ -1,0 +1,24 @@
+# ~/.namo/providers.toml — Open declarative provider registry
+# Add ANY CLI, PTY/ACP agent, or HTTP endpoint without modifying Namo's code.
+
+[providers.opencode]
+protocol = "pty"
+command = "opencode"
+args = ["run", "{prompt}"]
+
+[providers.gemini]
+protocol = "oneshot"
+command = "gemini"
+args = ["-p", "{prompt}"]
+
+[providers.claude-fast]
+extends = "claude"
+model = "claude-sonnet-4-5"
+extra_args = ["--permission-mode", "bypassPermissions"]
+
+# Example: custom local Ollama or OpenAI-compatible HTTP provider
+# [providers.local-llm]
+# protocol = "http"
+# url = "http://127.0.0.1:11434/v1/chat/completions"
+# model = "qwen2.5-coder:32b"
+# api_key_env = "OLLAMA_API_KEY"

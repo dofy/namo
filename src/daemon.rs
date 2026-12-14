@@ -1,0 +1,245 @@
+use anyhow::{Context, Result};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{RwLock, mpsc};
+use tracing::{error, info, warn};
+
+use crate::config::AgentBundle;
+use crate::db::Store;
+use crate::feishu::FeishuRuntime;
+use crate::feishu::api::FeishuApi;
+use crate::feishu::ws::run_ws_loop;
+use crate::triggers::run_trigger_poller;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Ping,
+    Ask { prompt: String, chat_id: Option<String> },
+    ReleaseQuarantine { id: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub ok: bool,
+    pub message: String,
+}
+
+pub async fn run_up(
+    agent_dir: &Path,
+    creds_override: Option<&Path>,
+    extra_allow_users: Vec<String>,
+) -> Result<()> {
+    let initial = AgentBundle::load(agent_dir)?;
+    let creds = initial.load_feishu_creds(creds_override)?;
+    let api_host = initial.feishu_api_host().to_string();
+    let store = Store::open(&initial.db_path)?;
+    let concurrency = initial.config.agent.concurrency;
+    let ipc_socket = initial.ipc_socket.clone();
+    let watch_dir = initial.dir.clone();
+
+    let access = &initial.config.access;
+    let user_count = access.allow_users.len() + extra_allow_users.len();
+    info!(
+        agent = %initial.config.agent.id,
+        engine = %initial.config.agent.engine,
+        allow_all = access.allow_all,
+        allow_users = user_count,
+        allow_chats = access.allow_chats.len(),
+        card_mode = %initial.config.feishu.as_ref().map(|f| f.card.mode.as_str()).unwrap_or("plain"),
+        card_theme = %initial.config.feishu.as_ref().map(|f| f.card.theme.as_str()).unwrap_or("auto"),
+        "namo up starting (single-process Rust runtime)"
+    );
+
+    let bundle_lock = Arc::new(RwLock::new(initial));
+    let api = FeishuApi::new(api_host.clone(), creds.clone());
+    let runtime = Arc::new(FeishuRuntime::new(
+        bundle_lock.clone(),
+        store.clone(),
+        api,
+        extra_allow_users,
+        concurrency,
+    ));
+    runtime.init_bot_identity().await;
+
+    // 1. Hot-reload watcher for agent.toml & agent.md
+    let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone());
+
+    // 2. Unix domain socket IPC server (`namo ask`, `namo inbox --release`)
+    let rt_ipc = runtime.clone();
+    let store_ipc = store.clone();
+    let sock_path = ipc_socket.clone();
+    tokio::spawn(async move {
+        if let Err(e) = serve_ipc(&sock_path, rt_ipc, store_ipc).await {
+            error!("IPC server error: {e}");
+        }
+    });
+
+    // 3. Durable wait + cron poller
+    tokio::spawn(run_trigger_poller(store.clone(), runtime.clone()));
+
+    // 4. Feishu WebSocket long-connection loop
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    tokio::spawn(run_ws_loop(api_host, creds, ev_tx));
+
+    let rt_ev = runtime.clone();
+    let dispatch_task = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            rt_ev.clone().handle_raw_event(ev).await;
+        }
+    });
+
+    // Wait for SIGINT / SIGTERM
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received SIGINT, shutting down namo");
+        }
+        _ = sigterm_wait() => {
+            info!("received SIGTERM, shutting down namo");
+        }
+        _ = dispatch_task => {}
+    }
+
+    let _ = std::fs::remove_file(&ipc_socket);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn sigterm_wait() {
+    use tokio::signal::unix::{SignalKind, signal};
+    if let Ok(mut sig) = signal(SignalKind::terminate()) {
+        sig.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn sigterm_wait() {
+    std::future::pending::<()>().await;
+}
+
+fn start_hot_reload_watcher(
+    dir: std::path::PathBuf,
+    bundle_lock: Arc<RwLock<AgentBundle>>,
+) -> Option<RecommendedWatcher> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(ev) = res {
+            let relevant = ev.paths.iter().any(|p| {
+                matches!(
+                    p.file_name().and_then(|s| s.to_str()),
+                    Some("agent.toml") | Some("agent.md")
+                )
+            });
+            if relevant {
+                let _ = tx.send(());
+            }
+        }
+    })
+    .ok()?;
+    if watcher.watch(&dir, RecursiveMode::NonRecursive).is_err() {
+        return None;
+    }
+    tokio::spawn(async move {
+        while rx.recv().await.is_some() {
+            // Brief debounce for atomic editor saves
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            while rx.try_recv().is_ok() {}
+            match AgentBundle::load(&dir) {
+                Ok(reloaded) => {
+                    *bundle_lock.write().await = reloaded;
+                    info!(dir = %dir.display(), "hot-reloaded agent.toml / agent.md");
+                }
+                Err(e) => warn!("hot-reload skipped (invalid config): {e}"),
+            }
+        }
+    });
+    Some(watcher)
+}
+
+async fn serve_ipc(socket_path: &Path, rt: Arc<FeishuRuntime>, store: Store) -> Result<()> {
+    let _ = std::fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("failed to bind IPC socket {}", socket_path.display()))?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let rt_c = rt.clone();
+        let store_c = store.clone();
+        tokio::spawn(async move {
+            let _ = handle_ipc_conn(stream, rt_c, store_c).await;
+        });
+    }
+}
+
+async fn handle_ipc_conn(
+    stream: UnixStream,
+    rt: Arc<FeishuRuntime>,
+    store: Store,
+) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let req: IpcRequest = serde_json::from_str(line.trim())?;
+
+    let resp = match req {
+        IpcRequest::Ping => IpcResponse {
+            ok: true,
+            message: "pong".into(),
+        },
+        IpcRequest::Ask { prompt, chat_id } => {
+            let target = chat_id.or_else(|| store.last_active_chat_id().ok().flatten());
+            if let Some(cid) = target {
+                tokio::spawn(async move {
+                    let _ = rt.dispatch_synthetic_prompt(cid, prompt).await;
+                });
+                IpcResponse {
+                    ok: true,
+                    message: "dispatched async prompt to running daemon".into(),
+                }
+            } else {
+                IpcResponse {
+                    ok: false,
+                    message: "no chat_id specified and no prior Feishu conversation recorded".into(),
+                }
+            }
+        }
+        IpcRequest::ReleaseQuarantine { id } => match store.release_quarantine(&id)? {
+            Some(rec) => {
+                tokio::spawn(async move {
+                    let _ = rt.dispatch_synthetic_prompt(rec.chat_id, rec.text).await;
+                });
+                IpcResponse {
+                    ok: true,
+                    message: format!("released quarantined message `{id}`"),
+                }
+            }
+            None => IpcResponse {
+                ok: false,
+                message: format!("quarantined message `{id}` not found"),
+            },
+        },
+    };
+    write_half
+        .write_all(format!("{}\n", serde_json::to_string(&resp)?).as_bytes())
+        .await?;
+    Ok(())
+}
+
+pub async fn send_ipc(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("daemon is not running (socket {})", socket_path.display()))?;
+    stream
+        .write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes())
+        .await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    Ok(serde_json::from_str(line.trim())?)
+}

@@ -1,0 +1,211 @@
+use anyhow::Result;
+use serde::Serialize;
+use std::path::Path;
+
+use crate::config::{AgentBundle, load_providers, resolve_agent_dir};
+use crate::daemon::{IpcRequest, send_ipc};
+use crate::db::Store;
+use crate::feishu::api::FeishuApi;
+use crate::secrets::EnvStore;
+
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub engines: Vec<EngineProbe>,
+    pub tools: Vec<EngineProbe>,
+    pub agent: Option<AgentProbe>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EngineProbe {
+    pub name: String,
+    pub ok: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentProbe {
+    pub id: String,
+    pub dir: String,
+    pub engine: String,
+    pub card_mode: String,
+    pub card_theme: String,
+    pub daemon_running: bool,
+    pub feishu_ok: Option<bool>,
+    pub feishu_bot_name: Option<String>,
+    pub env_vars: usize,
+    pub pending_waits: usize,
+    pub crons: usize,
+    pub quarantined: usize,
+}
+
+pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
+    let providers = load_providers().unwrap_or_default();
+    let mut engine_names = vec!["agy", "claude", "codex", "opencode", "gemini"]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for k in providers.providers.keys() {
+        if !engine_names.contains(k) {
+            engine_names.push(k.clone());
+        }
+    }
+
+    let engines: Vec<EngineProbe> = engine_names
+        .into_iter()
+        .map(|name| {
+            let cmd = providers
+                .providers
+                .get(&name)
+                .and_then(|p| p.command.clone())
+                .unwrap_or_else(|| name.clone());
+            match which::which(&cmd) {
+                Ok(p) => EngineProbe {
+                    name,
+                    ok: true,
+                    path: Some(p.display().to_string()),
+                },
+                Err(_) => EngineProbe {
+                    name,
+                    ok: false,
+                    path: None,
+                },
+            }
+        })
+        .collect();
+
+    let tools: Vec<EngineProbe> = ["git", "gh", "linear", "lark-cli"]
+        .into_iter()
+        .map(|t| match which::which(t) {
+            Ok(p) => EngineProbe {
+                name: t.to_string(),
+                ok: true,
+                path: Some(p.display().to_string()),
+            },
+            Err(_) => EngineProbe {
+                name: t.to_string(),
+                ok: false,
+                path: None,
+            },
+        })
+        .collect();
+
+    let agent = if let Ok(agent_dir) = resolve_agent_dir(dir)
+        && let Ok(bundle) = AgentBundle::load(&agent_dir)
+    {
+        let daemon_running = send_ipc(&bundle.ipc_socket, &IpcRequest::Ping)
+            .await
+            .map(|r| r.ok)
+            .unwrap_or(false);
+
+        let (feishu_ok, feishu_bot_name) = if let Ok(creds) = bundle.load_feishu_creds(None) {
+            let api = FeishuApi::new(bundle.feishu_api_host(), creds);
+            match api.get_bot_info().await {
+                Ok(info) => (
+                    Some(true),
+                    info.pointer("/bot/app_name")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                ),
+                Err(_) => (Some(false), None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let env_vars = EnvStore::open(&bundle.config.agent.id)
+            .and_then(|s| s.load_file())
+            .map(|f| f.entries.len())
+            .unwrap_or(0);
+        let (pending_waits, crons, quarantined) = Store::open(&bundle.db_path)
+            .map(|st| {
+                (
+                    st.list_waits(true).map(|v| v.len()).unwrap_or(0),
+                    st.list_crons().map(|v| v.len()).unwrap_or(0),
+                    st.list_quarantine(false).map(|v| v.len()).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+
+        let (card_mode, card_theme) = bundle
+            .config
+            .feishu
+            .as_ref()
+            .map(|f| (f.card.mode.clone(), f.card.theme.clone()))
+            .unwrap_or_else(|| ("none".into(), "auto".into()));
+
+        Some(AgentProbe {
+            id: bundle.config.agent.id,
+            dir: bundle.dir.display().to_string(),
+            engine: bundle.config.agent.engine,
+            card_mode,
+            card_theme,
+            daemon_running,
+            feishu_ok,
+            feishu_bot_name,
+            env_vars,
+            pending_waits,
+            crons,
+            quarantined,
+        })
+    } else {
+        None
+    };
+
+    let report = DoctorReport {
+        version: format!("namo {}", env!("CARGO_PKG_VERSION")),
+        engines,
+        tools,
+        agent,
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("{}", report.version);
+    println!("engines:");
+    for e in &report.engines {
+        let tag = if e.ok { "[ok]" } else { "[--]" };
+        println!(
+            "  {tag} {:<10} {}",
+            e.name,
+            e.path.as_deref().unwrap_or("not in PATH")
+        );
+    }
+    println!("tools:");
+    for t in &report.tools {
+        let tag = if t.ok { "[ok]" } else { "[--]" };
+        println!(
+            "  {tag} {:<10} {}",
+            t.name,
+            t.path.as_deref().unwrap_or("not in PATH")
+        );
+    }
+    if let Some(a) = &report.agent {
+        println!("agent:");
+        println!("  id:        {} ({})", a.id, a.dir);
+        println!("  engine:    {}", a.engine);
+        println!("  card:      mode={} theme={}", a.card_mode, a.card_theme);
+        println!(
+            "  daemon:    {}",
+            if a.daemon_running { "running" } else { "stopped" }
+        );
+        if let Some(ok) = a.feishu_ok {
+            println!(
+                "  feishu:    {}{}",
+                if ok { "connected" } else { "auth-error" },
+                a.feishu_bot_name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            );
+        }
+        println!(
+            "  state:     env={} waits={} crons={} quarantined={}",
+            a.env_vars, a.pending_waits, a.crons, a.quarantined
+        );
+    }
+    Ok(())
+}

@@ -4,37 +4,25 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
-  verify:
+  build:
     name: Build, test and package (${{ matrix.os }})
     strategy:
-      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3
-        with:
-          runtime: node@26
-          install: false
-          cache: true
-      - name: Install locked dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Build and test
-        run: pnpm test
-      - name: Verify distributable contents
-        run: node scripts/check-package.mjs
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Build release binary
+        run: cargo build --release
+      - name: Smoke check binary
+        run: ./target/release/namo version
