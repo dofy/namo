@@ -434,6 +434,12 @@ enum ServiceCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        // Restore standard Unix SIGPIPE behavior so piping into `head` / `grep -q` never panics.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
