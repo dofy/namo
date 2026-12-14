@@ -949,7 +949,7 @@ async fn cmd_card_preview(
         engine_name: bundle.config.agent.engine.clone(),
         model_name: bundle.config.agent.model.clone(),
         phase: CardPhase::Done,
-        body_markdown: "这是 **Namo v2.0 自适应飞书卡片** 预览：\n- 自动跟随飞书 Light / Dark 系统主题（无硬编码黑底）\n- 支持 `header_style`（banner / compact / minimal / none）、自定义语义色与步骤折叠".into(),
+        body_markdown: "这是 **Namo v2.0 自适应飞书卡片** 预览：\n- 自动跟随飞书 Light / Dark 系统主题\n- 支持 `header_style`（banner / compact / minimal / none）、自定义语义色与步骤折叠".into(),
         thinking_preview: None,
         steps: vec![engine::ToolStepInfo {
             name: "namo".into(),

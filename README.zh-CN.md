@@ -16,7 +16,7 @@
 
 - **纯 CLI + 配置文件（零 Web UI）**：一个目录（`agent.toml` + `agent.md` + `memory/`）就是一个 Agent，改完保存自动热重载，不断线、不重启。
 - **开放式多引擎底座**：内置 `agy`、`claude`、`codex` 流式驱动，同时通过 `~/.namo/providers.toml` 支持任意 `pty` / `oneshot` CLI（`opencode`、`gemini` 或任何命令）以及 OpenAI 兼容 `http` 模型。直接复用你本机原生环境与 Skills。
-- **自适应 Light/Dark 飞书 CardKit 2.0**：绝不写死黑色背景。默认 `theme = "auto"` 采用飞书 Card 2.0 原生表面 + `{ light_mode, dark_mode }` 双态语义 Token，自动跟随飞书浅色/深色模式，提供完整 `[feishu.card]` 自定义项。
+- **自适应 Light/Dark 飞书 CardKit 2.0**：默认 `theme = "auto"`，采用飞书 Card 2.0 原生表面与 `{ light_mode, dark_mode }` 双态语义 Token，自动跟随飞书浅色/深色模式，提供完整 `[feishu.card]` 自定义项。
 - **单进程全功能守护**：`namo up` 单个 ~7.4 MB 原生进程跑完纯 Rust 飞书长连接（`pbbp2` protobuf）、CardKit 流式渲染、附件自动下载、Unix IPC、配置热重载以及 SQLite 持久化 `wait` / `cron` 触发器。
 - **多 Agent 并行编排**：`namo run` 随时单次跨引擎调用；`namo spawn --worktree` 隔离分支 + 后台 PTY 并行开发。
 
