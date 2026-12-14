@@ -16,7 +16,7 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 - **Pure CLI + Config Files (Zero Web UI)**: One folder (`agent.toml` + `agent.md` + `memory/`) defines an agent. Save to hot-reload live without restarting WebSockets.
 - **Open Multi-Engine Harness**: First-class streaming for `agy`, `claude`, and `codex`, plus generic `pty` / `oneshot` CLIs (`opencode`, `gemini`, any binary) and OpenAI-compatible `http` endpoints via `~/.namo/providers.toml`. Reuses your native local environment and skills.
-- **Adaptive Light/Dark Feishu CardKit 2.0**: Never hardcodes black backgrounds. Default `theme = "auto"` uses Feishu Card 2.0's native surface + dual-mode `{ light_mode, dark_mode }` tokens, with full `[feishu.card]` customization.
+- **Adaptive Light/Dark Feishu CardKit 2.0**: Default `theme = "auto"` uses Feishu Card 2.0's native surface and dual-mode `{ light_mode, dark_mode }` tokens to seamlessly follow Feishu's Light and Dark modes, with full `[feishu.card]` customization.
 - **Single-Process Daemon**: `namo up` runs pure-Rust Feishu WebSocket (`pbbp2` protobuf), CardKit streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
 - **Multi-Agent Orchestration**: `namo run` for instant cross-engine calls; `namo spawn --worktree` for parallel isolated Git worktree + detached PTY coding sessions.
 
