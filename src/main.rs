@@ -9,19 +9,20 @@ mod secrets;
 mod service;
 mod spawn;
 mod triggers;
+mod ui;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 use crate::config::{AgentBundle, expand_tilde, load_providers, resolve_agent_dir};
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
-use crate::engine::{StreamEvent, TurnRequest};
+use crate::engine::TurnRequest;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{CardPhase, CardRenderState, build_card_json};
 use crate::memory::{lint_memory, load_memory_context, search_memory_files};
@@ -36,24 +37,30 @@ use crate::triggers::{create_cron, create_wait, parse_human_duration};
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new declarative agent bundle (agent.toml + agent.md + memory/)
+    /// Guided setup for a new agent bundle (auto-detects engines & Feishu credentials)
     Init {
-        /// Target directory (e.g. ~/namo-agents/mimi)
-        dir: PathBuf,
+        /// Target directory (defaults to ~/namo-agents/namo)
+        dir: Option<PathBuf>,
         /// Agent ID
         #[arg(long)]
         id: Option<String>,
-        /// Display name on Feishu cards
-        #[arg(long, default_value = "Namo")]
-        name: String,
-        /// Default engine (agy | claude | codex | opencode | gemini | custom)
-        #[arg(long, default_value = "agy")]
-        engine: String,
+        /// Display name on Feishu cards (defaults to Feishu bot name or "Namo")
+        #[arg(long)]
+        name: Option<String>,
+        /// Default engine (auto-detects installed engine if omitted)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Allowed Feishu open_id(s) (repeatable)
+        #[arg(long = "allow-user")]
+        allow_users: Vec<String>,
+        /// Skip interactive prompts and accept auto-detected defaults
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Run single-process daemon: Feishu WS + adaptive CardKit 2.0 + hot-reload + wait/cron poller
@@ -469,7 +476,10 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return ui::print_welcome().await;
+    };
+    match command {
         Commands::Version => {
             println!("namo {} (rust single-binary)", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -479,7 +489,19 @@ async fn main() -> Result<()> {
             id,
             name,
             engine,
-        } => cmd_init(&dir, id.as_deref(), &name, &engine),
+            allow_users,
+            yes,
+        } => {
+            ui::run_init(ui::InitOptions {
+                dir,
+                id,
+                name,
+                engine,
+                allow_users,
+                yes,
+            })
+            .await
+        }
         Commands::Up {
             dir,
             feishu,
@@ -664,75 +686,6 @@ async fn main() -> Result<()> {
     }
 }
 
-fn cmd_init(dir: &std::path::Path, id: Option<&str>, name: &str, engine: &str) -> Result<()> {
-    let target = expand_tilde(&dir.to_string_lossy());
-    std::fs::create_dir_all(target.join("memory"))?;
-    std::fs::create_dir_all(target.join("assets"))?;
-    let agent_id = id
-        .map(String::from)
-        .or_else(|| target.file_name().map(|s| s.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "namo-agent".into());
-
-    let toml_path = target.join("agent.toml");
-    if toml_path.exists() {
-        bail!("{} already exists", toml_path.display());
-    }
-    let toml = format!(
-        r#"[agent]
-id = "{agent_id}"
-display_name = "{name}"
-persona = "agent.md"
-engine = "{engine}"
-warm_session = true
-concurrency = 4
-memory_dir = "memory"
-
-[access]
-allow_users = []
-allow_chats = []
-allow_all = false
-require_mention_in_group = true
-quarantine_unknown = true
-
-[feishu]
-credentials = "~/.namo/feishu-creds.json"
-domain = "feishu"
-coalesce_ms = 1200
-download_attachments = true
-
-[feishu.card]
-mode = "streaming"
-# Adaptive Light/Dark theme — follows Feishu system appearance automatically!
-theme = "auto"
-accent = "blue"
-header_style = "compact"
-width_mode = "default"
-show_thinking = true
-show_tool_steps = true
-collapse_steps = true
-show_stats = true
-show_engine_badge = true
-streaming_interval_ms = 350
-"#
-    );
-    std::fs::write(&toml_path, toml)?;
-    let md_path = target.join("agent.md");
-    if !md_path.exists() {
-        std::fs::write(
-            &md_path,
-            format!(
-                "# {name}\n\nYou are {name}, a local AI assistant powered by Namo v2.\n\n\
-                 ## Guidelines\n- Reply concisely, conclusion first.\n\
-                 - Confirm before destructive operations.\n"
-            ),
-        )?;
-    }
-    println!("Initialized Namo v2 agent bundle at {}", target.display());
-    println!("  edit: {}", toml_path.display());
-    println!("  run:  namo up --dir {}", target.display());
-    Ok(())
-}
-
 async fn cmd_chat(
     dir: Option<&std::path::Path>,
     engine_override: Option<&str>,
@@ -767,40 +720,36 @@ async fn cmd_chat(
                 .or_else(|| bundle.config.agent.model.clone()),
             timeout_secs: bundle.config.agent.turn_timeout_secs,
         };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let h = tokio::spawn(async move {
-            let mut printed = false;
-            while let Some(ev) = rx.recv().await {
-                if let StreamEvent::TextDelta(t) = ev {
-                    print!("{t}");
-                    let _ = io::stdout().flush();
-                    printed = true;
-                }
-            }
-            printed
-        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let display_name = Some(bundle.config.agent.display_name.clone());
+        let eng_label = resolved.name.clone();
+        let h = tokio::spawn(async move { ui::render_terminal_turn(rx, display_name, eng_label).await });
         let summary = engine::run_turn(&resolved, req, tx).await?;
         let printed = h.await.unwrap_or(false);
         if !printed && !summary.text.is_empty() {
             println!("{}", summary.text);
-        } else {
-            println!();
         }
         return Ok(());
     }
 
     // Interactive REPL
-    println!(
-        "Namo chat ({} · engine={}) — type /quit to exit, /reset to clear session",
-        bundle.config.agent.display_name, resolved.name
+    let effective_model = model_override
+        .map(String::from)
+        .or_else(|| bundle.config.agent.model.clone())
+        .or_else(|| resolved.model.clone());
+    ui::print_chat_header(
+        &bundle.config.agent.display_name,
+        &resolved.name,
+        effective_model.as_deref(),
     );
     let mut session_id: Option<String> = None;
+    let mut turns: usize = 0;
     let stdin = io::stdin();
     loop {
-        print!("\n> ");
-        io::stdout().flush()?;
+        ui::print_chat_prompt()?;
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 {
+            println!();
             break;
         }
         let trimmed = line.trim();
@@ -810,9 +759,23 @@ async fn cmd_chat(
         if trimmed == "/quit" || trimmed == "/exit" {
             break;
         }
-        if trimmed == "/reset" {
+        if trimmed == "/help" {
+            ui::print_chat_info("Commands: /status · /reset · /quit");
+            continue;
+        }
+        if trimmed == "/status" {
+            ui::print_chat_info(&format!(
+                "engine={} · turns={} · workdir={}",
+                resolved.name,
+                turns,
+                bundle.effective_workdir().display()
+            ));
+            continue;
+        }
+        if trimmed == "/reset" || trimmed == "/new" {
             session_id = None;
-            println!("(session reset)");
+            turns = 0;
+            ui::print_chat_info("Session cleared — next message starts a fresh conversation.");
             continue;
         }
         let req = TurnRequest {
@@ -827,26 +790,24 @@ async fn cmd_chat(
                 .or_else(|| bundle.config.agent.model.clone()),
             timeout_secs: bundle.config.agent.turn_timeout_secs,
         };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let h = tokio::spawn(async move {
-            let mut printed = false;
-            while let Some(ev) = rx.recv().await {
-                if let StreamEvent::TextDelta(t) = ev {
-                    print!("{t}");
-                    let _ = io::stdout().flush();
-                    printed = true;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let display_name = Some(bundle.config.agent.display_name.clone());
+        let eng_label = resolved.name.clone();
+        let h = tokio::spawn(async move { ui::render_terminal_turn(rx, display_name, eng_label).await });
+        match engine::run_turn(&resolved, req, tx).await {
+            Ok(summary) => {
+                let printed = h.await.unwrap_or(false);
+                if !printed && !summary.text.is_empty() {
+                    println!("{}", summary.text);
                 }
+                session_id = summary.session_id;
+                turns += 1;
             }
-            printed
-        });
-        let summary = engine::run_turn(&resolved, req, tx).await?;
-        let printed = h.await.unwrap_or(false);
-        if !printed && !summary.text.is_empty() {
-            println!("{}", summary.text);
-        } else {
-            println!();
+            Err(e) => {
+                let _ = h.await;
+                ui::print_chat_error(&format!("{e}"));
+            }
         }
-        session_id = summary.session_id;
     }
     Ok(())
 }
@@ -878,24 +839,13 @@ async fn cmd_run(
         model_override: model_override.map(String::from),
         timeout_secs: 600,
     };
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let h = tokio::spawn(async move {
-        let mut printed = false;
-        while let Some(ev) = rx.recv().await {
-            if let StreamEvent::TextDelta(t) = ev {
-                print!("{t}");
-                let _ = io::stdout().flush();
-                printed = true;
-            }
-        }
-        printed
-    });
+    let (tx, rx) = mpsc::unbounded_channel();
+    let eng_label = resolved.name.clone();
+    let h = tokio::spawn(async move { ui::render_terminal_turn(rx, None, eng_label).await });
     let summary = engine::run_turn(&resolved, req, tx).await?;
     let printed = h.await.unwrap_or(false);
     if !printed && !summary.text.is_empty() {
         println!("{}", summary.text);
-    } else {
-        println!();
     }
     Ok(())
 }
