@@ -88,11 +88,58 @@ pub fn print_chat_header(display_name: &str, engine_name: &str, model: Option<&s
     );
 }
 
-pub fn print_chat_prompt() -> Result<()> {
-    let st = Style::detect();
-    print!("\n{} ", st.cyan("you ›"));
-    io::stdout().flush()?;
-    Ok(())
+pub enum ChatInput {
+    Line(String),
+    Interrupted,
+    Eof,
+}
+
+/// Interactive line editor for `namo chat` with full arrow-key navigation,
+/// CJK wide-char editing, and Up/Down command history (falls back to plain
+/// `stdin.read_line` when stdin is not a TTY).
+pub struct ChatEditor {
+    rl: Option<rustyline::DefaultEditor>,
+    prompt: String,
+}
+
+impl ChatEditor {
+    pub fn new() -> Self {
+        let st = Style::detect();
+        let prompt = format!("{} ", st.cyan("you ›"));
+        let rl = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            rustyline::DefaultEditor::new().ok()
+        } else {
+            None
+        };
+        Self { rl, prompt }
+    }
+
+    pub fn read_line(&mut self) -> Result<ChatInput> {
+        if let Some(rl) = &mut self.rl {
+            println!();
+            match rl.readline(&self.prompt) {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = rl.add_history_entry(trimmed);
+                    }
+                    Ok(ChatInput::Line(line))
+                }
+                Err(rustyline::error::ReadlineError::Interrupted) => Ok(ChatInput::Interrupted),
+                Err(rustyline::error::ReadlineError::Eof) => Ok(ChatInput::Eof),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            print!("\n{}", self.prompt);
+            io::stdout().flush()?;
+            let mut line = String::new();
+            if io::stdin().lock().read_line(&mut line)? == 0 {
+                println!();
+                return Ok(ChatInput::Eof);
+            }
+            Ok(ChatInput::Line(line))
+        }
+    }
 }
 
 pub fn print_chat_info(msg: &str) {

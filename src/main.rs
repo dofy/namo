@@ -15,7 +15,6 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::io::{self, BufRead};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -744,14 +743,16 @@ async fn cmd_chat(
     );
     let mut session_id: Option<String> = None;
     let mut turns: usize = 0;
-    let stdin = io::stdin();
+    let mut editor = ui::ChatEditor::new();
     loop {
-        ui::print_chat_prompt()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            println!();
-            break;
-        }
+        let line = match editor.read_line()? {
+            ui::ChatInput::Line(l) => l,
+            ui::ChatInput::Interrupted => {
+                ui::print_chat_info("(press Ctrl+D or type /quit to exit)");
+                continue;
+            }
+            ui::ChatInput::Eof => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
