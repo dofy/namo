@@ -171,12 +171,21 @@ protocol = "pty"              # stream-json | codex | pty | oneshot | http
 command = "opencode"
 args = ["run", "{prompt}"]
 
-[providers.local-ollama]
+[providers.gateway]
 protocol = "http"
-url = "http://127.0.0.1:11434/v1/chat/completions"
-model = "qwen2.5-coder:32b"
-api_key_env = "OLLAMA_API_KEY"
+url = "https://example.org/v1/chat/completions"
+model = "your-model"
+api_key_env = "GATEWAY_API_KEY"
+# stream_options = false       # 网关不支持用量参数时可取消注释，仍然保留流式输出
 ```
+
+同名内置引擎只覆盖 `model` 时会沿用内置协议。另起名称时用 `extends` 继承，例如上面的 `claude-fast`。如果直接指定 `command` 或 `args`，且省略 `protocol` 和 `extends`，即使名称与内置引擎相同，也会按普通 `oneshot` 命令执行。
+
+**HTTP 网关兼容性**
+
+- 替换示例中的地址和模型名后，用 `namo run gateway -- "你好"` 或 `namo chat --engine gateway` 调用。HTTP 引擎支持 SSE 流式输出和普通 JSON 响应。`namo doctor` 只检查地址配置，不发起模型请求。`namo spawn` 需要可在终端中运行的命令。
+- 默认请求携带 `stream: true` 和 `stream_options.include_usage: true`。如果网关返回 HTTP 400 或 422，且错误信息指向 `stream_options` 或 `include_usage`，Namo 会去掉 `stream_options`，保留流式输出，重试一次。其他错误及已开始的响应不会触发重试。
+- 已知网关不支持该参数，或拒绝请求时未说明参数名，可在对应的 Provider 下设置 `stream_options = false`，从第一次请求起就省略该字段。`extends` 会继承此设置。网关未返回用量时，Namo 不显示 Token 统计。
 
 ---
 

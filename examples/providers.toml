@@ -16,9 +16,10 @@ extends = "claude"
 model = "claude-sonnet-4-5"
 extra_args = ["--permission-mode", "bypassPermissions"]
 
-# Example: custom local Ollama or OpenAI-compatible HTTP provider
-# [providers.local-llm]
+# Example: OpenAI-compatible HTTP provider for namo run / namo chat
+# [providers.gateway]
 # protocol = "http"
-# url = "http://127.0.0.1:11434/v1/chat/completions"
-# model = "qwen2.5-coder:32b"
-# api_key_env = "OLLAMA_API_KEY"
+# url = "https://example.org/v1/chat/completions"
+# model = "your-model"
+# api_key_env = "GATEWAY_API_KEY"
+# stream_options = false  # Skip usage options on incompatible gateways, keep SSE streaming

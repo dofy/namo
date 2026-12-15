@@ -24,10 +24,18 @@ pub fn create_spawn(
     branch: Option<&str>,
     prompt: &str,
 ) -> Result<SpawnRecord> {
-    let store = open_global_spawn_store()?;
     let providers = load_providers().unwrap_or_default();
     let resolved = engine::resolve_engine(engine_name, &providers)?;
+    if resolved.protocol == EngineProtocol::Http {
+        bail!(
+            "engine `{}` uses HTTP inference and does not support PTY `namo spawn` (use `namo run {} -- \"...\"` or `namo chat --engine {}` instead)",
+            resolved.name,
+            resolved.name,
+            resolved.name
+        );
+    }
 
+    let store = open_global_spawn_store()?;
     let repo_abs = repo_dir
         .canonicalize()
         .with_context(|| format!("repo path does not exist: {}", repo_dir.display()))?;
