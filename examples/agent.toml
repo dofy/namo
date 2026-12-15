@@ -46,8 +46,8 @@ theme = "auto"
 accent = "orange"
 # Header layout style: "banner" | "compact" | "minimal" | "none"
 header_style = "compact"
-# Width mode: "default" (<=600px) | "compact" (400px) | "fill" (full width)
-width_mode = "default"
+# Width mode: "auto" (adapts to content) | "default" (<=600px) | "compact" (400px) | "fill" (full width)
+width_mode = "auto"
 # Optional per-state header templates (used when header_style = "banner")
 header_template_working = "orange"
 header_template_done = "green"
@@ -72,6 +72,10 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."
 # avatar_error = "img_v3_..."
-# Avatar display size in px (square, default 56; supports transparent PNG/GIF)
-# avatar_size = 56
+# Avatar sizing & scaling in compact header (supports transparent PNG/GIF and wide/non-square images)
+# avatar_size = 56          # base width in px (default 56, clamped 24..=200)
+# avatar_width = 112        # optional explicit width in px for wide images (auto-capped to 120px on compact cards)
+# avatar_height = 56        # optional explicit height in px (forces fixed WxH crop_center box)
+# avatar_scale = "fit"      # "fit" (default: proportional fit_horizontal, no cropping) | "crop" (fixed crop_center)
+# avatar_position = "left"  # "left" (default) | "right"
 # footer_note = "Powered by Namo v2"
