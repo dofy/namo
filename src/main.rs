@@ -12,7 +12,7 @@ mod triggers;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -237,12 +237,32 @@ enum Commands {
     SpawnWorker { id: String },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PreviewPhase {
+    Working,
+    Done,
+    Error,
+}
+
+impl From<PreviewPhase> for CardPhase {
+    fn from(value: PreviewPhase) -> Self {
+        match value {
+            PreviewPhase::Working => CardPhase::Working,
+            PreviewPhase::Done => CardPhase::Done,
+            PreviewPhase::Error => CardPhase::Error,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum CardCmd {
     /// Print adaptive Card 2.0 JSON (or send a live test card with --send)
     Preview {
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Card state to preview
+        #[arg(long, value_enum, default_value_t = PreviewPhase::Done)]
+        phase: PreviewPhase,
         #[arg(long)]
         send: bool,
         #[arg(long)]
@@ -508,10 +528,11 @@ async fn main() -> Result<()> {
         Commands::Card { action } => match action {
             CardCmd::Preview {
                 dir,
+                phase,
                 send,
                 chat,
                 open_id,
-            } => cmd_card_preview(dir.as_deref(), send, chat, open_id).await,
+            } => cmd_card_preview(dir.as_deref(), phase.into(), send, chat, open_id).await,
             CardCmd::UploadImage { path, dir } => {
                 let bundle = AgentBundle::load(&resolve_agent_dir(dir.as_deref())?)?;
                 let creds = bundle.load_feishu_creds(None)?;
@@ -933,6 +954,7 @@ async fn cmd_send(
 
 async fn cmd_card_preview(
     dir: Option<&std::path::Path>,
+    phase: CardPhase,
     send: bool,
     chat: Option<String>,
     open_id: Option<String>,
@@ -944,21 +966,38 @@ async fn cmd_card_preview(
         .as_ref()
         .map(|f| f.card.clone())
         .unwrap_or_default();
+    let (body_markdown, thinking_preview, step_done) = match phase {
+        CardPhase::Working => (
+            "正在分析请求并执行工具调用…".into(),
+            Some("正在检查飞书卡片主题与头像资源配置".into()),
+            false,
+        ),
+        CardPhase::Error => (
+            "**执行出错**\n\n```\n模拟错误预览：用于检查错误态头像与配色\n```".into(),
+            None,
+            false,
+        ),
+        CardPhase::Done => (
+            "这是 **Namo v2.0 自适应飞书卡片** 预览：\n- 自动跟随飞书 Light / Dark 系统主题\n- 支持 `header_style`（banner / compact / minimal / none）、透明头像、自定义语义色与步骤折叠".into(),
+            None,
+            true,
+        ),
+    };
     let st = CardRenderState {
         display_name: bundle.config.agent.display_name.clone(),
         engine_name: bundle.config.agent.engine.clone(),
         model_name: bundle.config.agent.model.clone(),
-        phase: CardPhase::Done,
-        body_markdown: "这是 **Namo v2.0 自适应飞书卡片** 预览：\n- 自动跟随飞书 Light / Dark 系统主题\n- 支持 `header_style`（banner / compact / minimal / none）、自定义语义色与步骤折叠".into(),
-        thinking_preview: None,
+        phase,
+        body_markdown,
+        thinking_preview,
         steps: vec![engine::ToolStepInfo {
             name: "namo".into(),
             summary: "adaptive light/dark card check".into(),
-            done: true,
-            duration_ms: Some(120),
+            done: step_done,
+            duration_ms: step_done.then_some(120),
         }],
         elapsed_ms: 1400,
-        tokens: Some(640),
+        tokens: (phase == CardPhase::Done).then_some(640),
     };
     let card_json = build_card_json(&cfg, &st, false);
     if send {

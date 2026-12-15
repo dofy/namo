@@ -104,6 +104,9 @@ pub async fn run_up(
         _ = dispatch_task => {}
     }
 
+    runtime.begin_shutdown();
+    runtime.wait_in_flight(std::time::Duration::from_secs(5)).await;
+
     let _ = std::fs::remove_file(&ipc_socket);
     Ok(())
 }

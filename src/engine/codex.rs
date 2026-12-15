@@ -22,6 +22,7 @@ pub async fn run_codex(
     );
 
     let mut cmd = Command::new(&engine.command);
+    cmd.kill_on_drop(true);
     cmd.current_dir(&req.workdir);
     cmd.arg("exec");
     if let Some(sid) = &req.session_id {

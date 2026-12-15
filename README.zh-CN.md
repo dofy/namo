@@ -30,6 +30,20 @@
 
 ## 安装与快速开始
 
+### Homebrew（推荐，macOS / Linux）
+
+```bash
+brew install dofy/tap/namo
+# 后续升级
+brew upgrade namo
+```
+
+### 预编译二进制
+
+前往 [GitHub Releases](https://github.com/dofy/namo/releases) 下载对应平台压缩包（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），解压后将 `namo` 放入 `PATH`。
+
+### 从源码编译
+
 需 Rust 1.85+。
 
 ```bash
@@ -117,8 +131,10 @@ max_steps_preview = 8
 show_stats = true
 show_engine_badge = true
 streaming_interval_ms = 350
-# avatar_working = "img_v3_..."  # 用 `namo card upload-image` 上传获取
+# avatar_working = "img_v3_..."  # 用 `namo card upload-image` 上传获取（支持透明 PNG/GIF）
 # avatar_done = "img_v3_..."
+# avatar_error = "img_v3_..."
+# avatar_size = 56               # 头像显示尺寸（px，默认 56，范围 24..=128）
 # footer_note = "Namo v2"
 
 # 可选：自定义浅色 / 深色双态 RGBA 配色
@@ -178,8 +194,8 @@ namo send "<markdown内容>" [--chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--
 ### 飞书卡片、加密环境变量与隔离箱
 
 ```bash
-# 打印自适应 Card 2.0 JSON，或加 --send 直接发送预览卡片到飞书
-namo card preview [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
+# 打印自适应 Card 2.0 JSON，或加 --send 直接发送指定状态预览卡片到飞书
+namo card preview [--phase working|done|error] [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
 
 # 使用当前 Bot 自身凭据上传头像/动图并输出 img_v3_...
 namo card upload-image <图片路径> [--dir <dir>]
@@ -207,7 +223,7 @@ namo wait file   --path /tmp/build.done --prompt "产物已生成"
 namo wait list [--all]
 namo wait cancel <wait-id>
 
-# 周期 5 字段定时任务（内置别名：@morning @weekdays @hourly @daily @weekly）
+# 周期 5 字段定时任务（按本机时区触发，内置别名：@morning @weekdays @hourly @daily @weekly）
 namo cron add "@morning" --prompt "生成今日日程与任务摘要" [--chat <oc_xxx>]
 namo cron add "*/30 * * * *" --prompt "巡检服务状态"
 namo cron list

@@ -30,6 +30,20 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 ## Install & Quick Start
 
+### Homebrew (Recommended, macOS & Linux)
+
+```bash
+brew install dofy/tap/namo
+# Upgrade later
+brew upgrade namo
+```
+
+### Pre-built Binaries
+
+Download the tarball for your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) from [GitHub Releases](https://github.com/dofy/namo/releases) and place `namo` on your `PATH`.
+
+### Build from Source
+
 Requires Rust 1.85+.
 
 ```bash
@@ -117,8 +131,10 @@ max_steps_preview = 8
 show_stats = true
 show_engine_badge = true
 streaming_interval_ms = 350
-# avatar_working = "img_v3_..."  # Upload via `namo card upload-image`
+# avatar_working = "img_v3_..."  # Upload via `namo card upload-image` (supports transparent PNG/GIF)
 # avatar_done = "img_v3_..."
+# avatar_error = "img_v3_..."
+# avatar_size = 56               # Display size in px (default 56; 24..=128)
 # footer_note = "Namo v2"
 
 # Optional custom Light/Dark RGBA overrides
@@ -178,8 +194,8 @@ namo send "<markdown>" [--chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <d
 ### Feishu Cards, Secrets & Quarantine
 
 ```bash
-# Print adaptive Card 2.0 JSON, or send a live preview card to Feishu
-namo card preview [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
+# Print adaptive Card 2.0 JSON, or send a live preview card (working | done | error)
+namo card preview [--phase working|done|error] [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
 
 # Upload an avatar/scene image with this bot's own credentials -> prints img_v3_...
 namo card upload-image <path/to/image.gif> [--dir <dir>]
@@ -207,7 +223,7 @@ namo wait file   --path /tmp/build.done --prompt "Build artifact ready"
 namo wait list [--all]
 namo wait cancel <wait-id>
 
-# Recurring 5-field cron jobs (aliases: @morning @weekdays @hourly @daily @weekly)
+# Recurring 5-field cron jobs in local timezone (aliases: @morning @weekdays @hourly @daily @weekly)
 namo cron add "@morning" --prompt "Send daily standup summary" [--chat <oc_xxx>]
 namo cron add "*/30 * * * *" --prompt "Check server health"
 namo cron list
