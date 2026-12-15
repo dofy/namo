@@ -26,6 +26,12 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 ![Feishu / Lark ⇄ Namo ⇄ Agent Communication & Decision Flow](assets/architecture-flow.png)
 
+## Feishu Card Preview
+
+Adaptive Light/Dark CardKit 2.0 cards with per-state transparent avatars (`working` / `done` / `error`), live thinking & collapsible tool steps, and graceful shutdown notices:
+
+![Namo Feishu CardKit 2.0 Typical States Preview](assets/feishu-cards-preview.png)
+
 ## Terminal UI Preview
 
 Run `namo` for a live status overview, or `namo chat` for interactive terminal chat with thinking previews, tool execution steps, syntax-highlighted code blocks, and full arrow-key / history editing:
