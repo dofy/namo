@@ -242,14 +242,27 @@ fn install_launchd(
     }
 
     let uid = current_uid();
-    let _ = Command::new("launchctl")
+    let bootout = Command::new("launchctl")
         .args(["bootout", &format!("gui/{uid}/{label}")])
         .status();
-    let boot = Command::new("launchctl")
-        .args(["bootstrap", &format!("gui/{uid}")])
-        .arg(&plist_path)
-        .status()?;
-    if !boot.success() {
+    if bootout.map(|s| s.success()).unwrap_or(false) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let mut booted = false;
+    for attempt in 0..3 {
+        let boot = Command::new("launchctl")
+            .args(["bootstrap", &format!("gui/{uid}")])
+            .arg(&plist_path)
+            .status()?;
+        if boot.success() {
+            booted = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    }
+    if !booted {
         bail!("launchctl bootstrap failed for `{label}`");
     }
     println!("Installed and started launchd service `{label}` -> {}", plist_path.display());

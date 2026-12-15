@@ -12,7 +12,7 @@ mod triggers;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -237,15 +237,32 @@ enum Commands {
     SpawnWorker { id: String },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PreviewPhase {
+    Working,
+    Done,
+    Error,
+}
+
+impl From<PreviewPhase> for CardPhase {
+    fn from(value: PreviewPhase) -> Self {
+        match value {
+            PreviewPhase::Working => CardPhase::Working,
+            PreviewPhase::Done => CardPhase::Done,
+            PreviewPhase::Error => CardPhase::Error,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum CardCmd {
     /// Print adaptive Card 2.0 JSON (or send a live test card with --send)
     Preview {
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Card state to preview: working | done | error
-        #[arg(long, default_value = "done")]
-        phase: String,
+        /// Card state to preview
+        #[arg(long, value_enum, default_value_t = PreviewPhase::Done)]
+        phase: PreviewPhase,
         #[arg(long)]
         send: bool,
         #[arg(long)]
@@ -515,7 +532,7 @@ async fn main() -> Result<()> {
                 send,
                 chat,
                 open_id,
-            } => cmd_card_preview(dir.as_deref(), &phase, send, chat, open_id).await,
+            } => cmd_card_preview(dir.as_deref(), phase.into(), send, chat, open_id).await,
             CardCmd::UploadImage { path, dir } => {
                 let bundle = AgentBundle::load(&resolve_agent_dir(dir.as_deref())?)?;
                 let creds = bundle.load_feishu_creds(None)?;
@@ -937,7 +954,7 @@ async fn cmd_send(
 
 async fn cmd_card_preview(
     dir: Option<&std::path::Path>,
-    phase_str: &str,
+    phase: CardPhase,
     send: bool,
     chat: Option<String>,
     open_id: Option<String>,
@@ -949,11 +966,6 @@ async fn cmd_card_preview(
         .as_ref()
         .map(|f| f.card.clone())
         .unwrap_or_default();
-    let phase = match phase_str.to_ascii_lowercase().as_str() {
-        "working" | "work" | "running" => CardPhase::Working,
-        "error" | "err" | "fail" => CardPhase::Error,
-        _ => CardPhase::Done,
-    };
     let (body_markdown, thinking_preview, step_done) = match phase {
         CardPhase::Working => (
             "正在分析请求并执行工具调用…".into(),

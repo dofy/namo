@@ -342,8 +342,8 @@ fn build_steps_panel(cfg: &CardConfig, st: &CardRenderState) -> Value {
         if s.summary.is_empty() {
             lines.push(format!("{icon} **{}**{dur}", s.name));
         } else {
-            let safe_summary = sanitize_inline_code(&s.summary);
-            lines.push(format!("{icon} **{}** `{safe_summary}`{dur}", s.name));
+            let formatted = format_inline_code(&s.summary);
+            lines.push(format!("{icon} **{}** {formatted}{dur}", s.name));
         }
     }
 
@@ -567,20 +567,56 @@ fn truncate_md(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_inline_code(s: &str) -> String {
+/// Formats text as a CommonMark inline code span without mutating any characters
+/// (such as shell backticks in ``echo `pwd` ``).
+fn format_inline_code(s: &str) -> String {
     let collapsed: String = s
         .chars()
         .map(|c| match c {
             '\n' | '\r' => ' ',
-            '`' => '\'',
             _ => c,
         })
         .collect();
-    truncate_md(collapsed.trim(), 120)
+    let trimmed = truncate_md(collapsed.trim(), 120);
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = trimmed.starts_with('`')
+        || trimmed.ends_with('`')
+        || (max_run > 0 && (trimmed.starts_with(' ') || trimmed.ends_with(' ')));
+    if needs_pad {
+        format!("{fence} {trimmed} {fence}")
+    } else {
+        format!("{fence}{trimmed}{fence}")
+    }
+}
+
+/// Strips real ATX heading prefix (`1..=6` `#` followed by space/tab or EOL)
+/// without stripping issue numbers like `#123`.
+fn strip_atx_heading(line: &str) -> &str {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &line[hashes..];
+        if rest.is_empty() {
+            return "";
+        }
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            return rest.trim_start();
+        }
+    }
+    line
 }
 
 /// Strips common Markdown markup so Feishu chat-list previews and push notifications
-/// display clean plain text instead of raw `**`, `` ` ``, `#`, or `[label](url)`.
+/// display clean plain text while preserving issue numbers (`#123`) and code identifiers (`__init__`).
 fn strip_markdown_for_summary(s: &str) -> String {
     let mut lines = Vec::new();
     for raw_line in s.lines() {
@@ -588,8 +624,7 @@ fn strip_markdown_for_summary(s: &str) -> String {
         if trimmed.is_empty() || trimmed.starts_with("```") {
             continue;
         }
-        // Strip leading heading markers / blockquote / list bullets
-        let mut line = trimmed.trim_start_matches('#').trim_start();
+        let mut line = strip_atx_heading(trimmed);
         if let Some(rest) = line.strip_prefix("> ") {
             line = rest.trim_start();
         }
@@ -604,11 +639,35 @@ fn strip_markdown_for_summary(s: &str) -> String {
 }
 
 fn strip_inline_markdown(s: &str) -> String {
-    // Convert markdown links `[label](url)` -> `label`
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // 1. Preserve literal contents inside inline code spans (`...` or ``...``)
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let fence = &s[i..i + ticks];
+            if let Some(rel_end) = s[i + ticks..].find(fence) {
+                let inner = &s[i + ticks..i + ticks + rel_end];
+                // CommonMark strips one matching leading+trailing space if non-empty
+                let clean_inner = if inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                    && inner.bytes().any(|b| b != b' ')
+                {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    inner
+                };
+                out.push_str(clean_inner);
+                i += ticks + rel_end + ticks;
+                continue;
+            }
+            out.push_str(fence);
+            i += ticks;
+            continue;
+        }
+        // 2. Convert markdown links `[label](url)` -> `label`
         if bytes[i] == b'['
             && let Some(close_br) = s[i + 1..].find(']')
         {
@@ -617,19 +676,44 @@ fn strip_inline_markdown(s: &str) -> String {
                 && bytes[after_br] == b'('
                 && let Some(close_par) = s[after_br + 1..].find(')')
             {
-                out.push_str(&s[i + 1..i + 1 + close_br]);
+                out.push_str(&strip_inline_markdown(&s[i + 1..i + 1 + close_br]));
                 i = after_br + 1 + close_par + 1;
                 continue;
             }
+        }
+        // 3. Strip `**` and `~~` emphasis markers outside code spans
+        if s[i..].starts_with("**") || s[i..].starts_with("~~") {
+            i += 2;
+            continue;
+        }
+        // 4. Strip `__...__` only when it looks like emphasis, NOT Python/code identifiers like `__init__`
+        if s[i..].starts_with("__") {
+            let prev_is_word = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_is_word
+                && let Some(rel_end) = s[i + 2..].find("__")
+            {
+                let inner = &s[i + 2..i + 2 + rel_end];
+                let after = i + 2 + rel_end + 2;
+                let next_is_word = after < bytes.len() && bytes[after].is_ascii_alphanumeric();
+                let looks_like_ident = !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !next_is_word && !inner.is_empty() && !looks_like_ident {
+                    out.push_str(&strip_inline_markdown(inner));
+                    i = after;
+                    continue;
+                }
+            }
+            out.push_str("__");
+            i += 2;
+            continue;
         }
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.replace("**", "")
-        .replace("__", "")
-        .replace("~~", "")
-        .replace('`', "")
+    out
 }
 
 #[cfg(test)]
@@ -755,5 +839,24 @@ mod tests {
         let card = build_card_json(&cfg, &st, false);
         assert_eq!(card["header"]["icon"]["tag"], "custom_icon");
         assert_eq!(card["header"]["icon"]["img_key"], "img_banner_done");
+    }
+
+    #[test]
+    fn summary_preserves_issue_numbers_and_code_identifiers() {
+        assert_eq!(
+            strip_markdown_for_summary("#123 修复 `__init__` 与 __main__"),
+            "#123 修复 __init__ 与 __main__"
+        );
+        assert_eq!(
+            strip_markdown_for_summary("## 发布说明\n- **重要** [文档](https://example.com) `__重要__` __中文强调__"),
+            "发布说明 重要 文档 __重要__ 中文强调"
+        );
+    }
+
+    #[test]
+    fn inline_code_preserves_backticks_without_mutating_command() {
+        assert_eq!(format_inline_code("ls -la"), "`ls -la`");
+        assert_eq!(format_inline_code("echo `pwd`"), "`` echo `pwd` ``");
+        assert_eq!(format_inline_code("`foo`"), "`` `foo` ``");
     }
 }

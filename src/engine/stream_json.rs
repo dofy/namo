@@ -21,6 +21,7 @@ pub async fn run_agy(
     );
 
     let mut cmd = Command::new(&engine.command);
+    cmd.kill_on_drop(true);
     cmd.current_dir(&req.workdir);
     cmd.arg("--dangerously-skip-permissions");
     cmd.arg("--output-format").arg("stream-json");
@@ -211,6 +212,7 @@ pub async fn run_claude(
 ) -> Result<TurnSummary> {
     let started = Instant::now();
     let mut cmd = Command::new(&engine.command);
+    cmd.kill_on_drop(true);
     cmd.current_dir(&req.workdir);
     cmd.arg("-p")
         .arg(&req.prompt)

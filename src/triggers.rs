@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration as ChronoDur, Utc};
+use chrono::{DateTime, Duration as ChronoDur, Local, Utc};
 use cron::Schedule;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -56,7 +56,7 @@ pub fn normalize_cron_expr(expr: &str) -> Result<String> {
     Ok(six_or_seven)
 }
 
-pub fn next_cron_utc(normalized_expr: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>> {
+pub fn next_cron_local(normalized_expr: &str, after: DateTime<Local>) -> Result<DateTime<Local>> {
     let sched = Schedule::from_str(normalized_expr)?;
     sched
         .after(&after)
@@ -93,8 +93,8 @@ pub fn create_cron(
     chat_id: Option<String>,
 ) -> Result<CronRecord> {
     let norm = normalize_cron_expr(expr)?;
-    let now = Utc::now();
-    let next = next_cron_utc(&norm, now)?;
+    let now_local = Local::now();
+    let next = next_cron_local(&norm, now_local)?;
     let rec = CronRecord {
         id: format!("c_{}", &uuid::Uuid::new_v4().to_string()[..8]),
         expr: norm,
@@ -103,7 +103,7 @@ pub fn create_cron(
         paused: false,
         last_run_at: None,
         next_run_at: next.to_rfc3339(),
-        created_at: now.to_rfc3339(),
+        created_at: now_local.to_rfc3339(),
     };
     store.insert_cron(&rec)?;
     Ok(rec)
@@ -174,9 +174,10 @@ pub async fn run_trigger_poller(store: Store, rt: Arc<FeishuRuntime>) {
                 if !due {
                     continue;
                 }
-                let next = next_cron_utc(&c.expr, now)
-                    .unwrap_or_else(|_| now + ChronoDur::hours(1));
-                let _ = store.update_cron_run(&c.id, &now.to_rfc3339(), &next.to_rfc3339());
+                let now_local = Local::now();
+                let next = next_cron_local(&c.expr, now_local)
+                    .unwrap_or_else(|_| now_local + ChronoDur::hours(1));
+                let _ = store.update_cron_run(&c.id, &now_local.to_rfc3339(), &next.to_rfc3339());
                 info!(cron_id = %c.id, expr = %c.expr, "cron job triggered");
 
                 let chat = c
@@ -287,11 +288,15 @@ mod tests {
 
     #[test]
     fn normalizes_5_field_and_alias_crons() {
+        use chrono::Timelike;
         let m = normalize_cron_expr("@morning").unwrap();
         assert_eq!(m, "0 0 9 * * *");
+        let next_m = next_cron_local(&m, Local::now()).unwrap();
+        assert_eq!(next_m.hour(), 9);
+        assert_eq!(next_m.minute(), 0);
         let w = normalize_cron_expr("*/5 * * * *").unwrap();
         assert_eq!(w, "0 */5 * * * *");
-        assert!(next_cron_utc(&w, Utc::now()).is_ok());
+        assert!(next_cron_local(&w, Local::now()).is_ok());
     }
 
     #[test]
