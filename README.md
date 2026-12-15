@@ -26,6 +26,12 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 ![Feishu / Lark ⇄ Namo ⇄ Agent Communication & Decision Flow](assets/architecture-flow.png)
 
+## Terminal UI Preview
+
+Run `namo` for a live status overview, or `namo chat` for interactive terminal chat with thinking previews, tool execution steps, syntax-highlighted code blocks, and full arrow-key / history editing:
+
+![Namo CLI Welcome & Interactive Chat Preview](assets/cli-chat-preview.png)
+
 ---
 
 ## Install & Quick Start
@@ -64,8 +70,9 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
 ### 2. Initialize, Check & Run
 
 ```bash
-namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy
-# Add your open_id to allow_users in ~/namo-agents/mimi/agent.toml
+namo init                                                 # guided setup (auto-detects engines & Feishu bot)
+# Or non-interactive one-liner:
+# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
 namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
 namo doctor --dir ~/namo-agents/mimi
 namo up --dir ~/namo-agents/mimi                          # foreground
@@ -172,13 +179,16 @@ api_key_env = "OLLAMA_API_KEY"
 ### Core Daemon & Chat
 
 ```bash
-# Scaffold a new agent bundle
-namo init <dir> [--id <id>] [--name "<display_name>"] [--engine <agy|claude|codex|...>]
+# Show welcome summary (detected engines, agent & daemon status)
+namo
+
+# Guided setup for a new agent bundle (auto-detects installed engines & Feishu creds)
+namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] [--allow-user <ou_xxx>]... [--yes]
 
 # Start single-process daemon (Feishu WS + CardKit + triggers + IPC + hot-reload)
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
 
-# Local terminal chat (omit prompt for interactive REPL; supports /reset, /quit)
+# Local terminal chat (live thinking/tool steps, code highlighting, arrow keys & history; /help /status /reset /quit)
 namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<single-shot prompt>"]
 
 # Single-shot cross-engine call (works anywhere, no agent bundle needed)

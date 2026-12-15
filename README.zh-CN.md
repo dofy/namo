@@ -26,6 +26,12 @@
 
 ![飞书 ⇄ Namo ⇄ Agent 通讯链路与内部业务决策全景图](assets/architecture-flow.zh-CN.png)
 
+## 终端交互预览
+
+无参数执行 `namo` 查看本机引擎与守护进程摘要；执行 `namo chat` 进入终端对话，实时展示思考过程、工具执行步骤、代码块语法高亮，并支持方向键光标编辑与历史记录翻查：
+
+![Namo CLI 欢迎屏与终端对话预览](assets/cli-chat-preview.png)
+
 ---
 
 ## 安装与快速开始
@@ -64,8 +70,9 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
 ### 2. 初始化、体检与启动
 
 ```bash
-namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy
-# 编辑 ~/namo-agents/mimi/agent.toml 填入 allow_users 白名单
+namo init                                                 # 交互引导（自动探测引擎与飞书凭据）
+# 也支持非交互一键初始化：
+# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
 namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
 namo doctor --dir ~/namo-agents/mimi
 namo up --dir ~/namo-agents/mimi                          # 前台运行
@@ -172,13 +179,16 @@ api_key_env = "OLLAMA_API_KEY"
 ### 守护进程与对话
 
 ```bash
-# 初始化 Agent 配置目录
-namo init <dir> [--id <id>] [--name "<展示名>"] [--engine <agy|claude|codex|...>]
+# 查看无参数欢迎摘要（探测引擎、Agent 与守护进程状态）
+namo
+
+# 交互式初始化 Agent 配置目录（自动探测已装引擎与飞书凭据，加 --yes 跳过交互）
+namo init [<dir>] [--id <id>] [--name "<展示名>"] [--engine <引擎>] [--allow-user <ou_xxx>]... [--yes]
 
 # 启动单进程守护（飞书 WS + CardKit 流式卡片 + 触发器 + IPC + 热重载）
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
 
-# 本地终端对话（不传 prompt 进入交互 REPL，支持 /reset、/quit）
+# 本地终端对话（实时思考/步骤展示、代码高亮、方向键编辑与历史；支持 /help /status /reset /quit）
 namo chat [--dir <dir>] [--engine <引擎>] [--model <模型>] ["<单次提问>"]
 
 # 单次跨引擎调用（任意目录直接运行，不依赖 agent.toml）
