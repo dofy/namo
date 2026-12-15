@@ -22,6 +22,12 @@
 
 ---
 
+## 架构与消息通讯流程
+
+![飞书 ⇄ Namo ⇄ Agent 通讯链路与内部业务决策全景图](assets/architecture-flow.zh-CN.png)
+
+---
+
 ## 安装与快速开始
 
 需 Rust 1.85+。

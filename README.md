@@ -22,6 +22,12 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 ---
 
+## Architecture & Message Flow
+
+![Feishu / Lark ⇄ Namo ⇄ Agent Communication & Decision Flow](assets/architecture-flow.png)
+
+---
+
 ## Install & Quick Start
 
 Requires Rust 1.85+.
