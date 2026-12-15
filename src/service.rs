@@ -20,6 +20,7 @@ pub fn detect_stable_path() -> String {
         format!("{home}/.orbstack/bin"),
         "/opt/homebrew/bin".to_string(),
         "/opt/homebrew/sbin".to_string(),
+        "/home/linuxbrew/.linuxbrew/bin".to_string(),
         "/usr/local/bin".to_string(),
         "/usr/bin".to_string(),
         "/bin".to_string(),
@@ -37,7 +38,7 @@ pub fn detect_stable_path() -> String {
 
 pub fn install_service(agent_dir: &Path, allow_users: &[String]) -> Result<()> {
     let bundle = AgentBundle::load(agent_dir)?;
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = resolve_service_exe(&std::env::current_exe()?)?;
     let logs_dir = namo_home()?.join("logs");
     fs::create_dir_all(&logs_dir)?;
 
@@ -312,4 +313,86 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Resolve the executable path written into launchd/systemd units.
+///
+/// For Homebrew installs (`<prefix>/Cellar/<formula>/<ver>/bin/<bin>`), prefer the
+/// version-independent `<prefix>/opt/<formula>/bin/<bin>` (or `<prefix>/bin/<bin>`)
+/// symlink so `brew upgrade && brew cleanup` never breaks the registered service.
+fn resolve_service_exe(exe: &Path) -> Result<PathBuf> {
+    let canonical = exe.canonicalize()?;
+    for candidate in homebrew_stable_candidates(&canonical) {
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(canonical)
+}
+
+fn homebrew_stable_candidates(canonical: &Path) -> Vec<PathBuf> {
+    let comps: Vec<_> = canonical.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if comp.as_os_str() == "Cellar" && idx + 4 < comps.len() {
+            let formula = comps[idx + 1].as_os_str();
+            let bin_dir = comps[idx + 3].as_os_str();
+            let bin_name = comps[idx + 4].as_os_str();
+            if bin_dir == "bin" && idx + 5 == comps.len() {
+                let mut prefix = PathBuf::new();
+                for c in &comps[..idx] {
+                    prefix.push(c.as_os_str());
+                }
+                return vec![
+                    prefix.join("opt").join(formula).join("bin").join(bin_name),
+                    prefix.join("bin").join(bin_name),
+                ];
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn homebrew_candidates_apple_silicon() {
+        let p = Path::new("/opt/homebrew/Cellar/namo/2.0.0/bin/namo");
+        let c = homebrew_stable_candidates(p);
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/opt/homebrew/opt/namo/bin/namo"),
+                PathBuf::from("/opt/homebrew/bin/namo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn homebrew_candidates_intel_and_linuxbrew() {
+        let intel = Path::new("/usr/local/Cellar/namo/2.0.1/bin/namo");
+        assert_eq!(
+            homebrew_stable_candidates(intel),
+            vec![
+                PathBuf::from("/usr/local/opt/namo/bin/namo"),
+                PathBuf::from("/usr/local/bin/namo"),
+            ]
+        );
+
+        let linux = Path::new("/home/linuxbrew/.linuxbrew/Cellar/namo/2.0.1/bin/namo");
+        assert_eq!(
+            homebrew_stable_candidates(linux),
+            vec![
+                PathBuf::from("/home/linuxbrew/.linuxbrew/opt/namo/bin/namo"),
+                PathBuf::from("/home/linuxbrew/.linuxbrew/bin/namo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn homebrew_candidates_non_cellar_returns_empty() {
+        let local = Path::new("/Users/seven/.local/bin/namo");
+        assert!(homebrew_stable_candidates(local).is_empty());
+    }
 }

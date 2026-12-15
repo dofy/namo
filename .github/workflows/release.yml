@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Smoke check native binary
+        if: runner.os != 'macOS' || matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: '"./target/${{ matrix.target }}/release/namo" version'
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="dist/namo-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp "target/${TARGET}/release/namo" "${STAGE}/namo"
+          cp LICENSE README.md README.zh-CN.md "${STAGE}/"
+          chmod +x "${STAGE}/namo"
+          tar -czf "dist/namo-${TAG}-${TARGET}.tar.gz" -C dist "namo-${TAG}-${TARGET}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "namo-${TAG}-${TARGET}.tar.gz" > "namo-${TAG}-${TARGET}.tar.gz.sha256"
+            else
+              shasum -a 256 "namo-${TAG}-${TARGET}.tar.gz" > "namo-${TAG}-${TARGET}.tar.gz.sha256"
+            fi
+          )
+          rm -rf "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: namo-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  publish:
+    name: Publish GitHub Release & Homebrew Tap
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        shell: bash
+        run: |
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --title "Namo ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew tap (dofy/homebrew-tap)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: dofy/homebrew-tap
+        shell: bash
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          REPO="${{ github.repository }}"
+
+          sha_of() {
+            awk -v f="namo-${TAG}-$1.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt
+          }
+
+          SHA_MAC_ARM="$(sha_of aarch64-apple-darwin)"
+          SHA_MAC_X64="$(sha_of x86_64-apple-darwin)"
+          SHA_LIN_X64="$(sha_of x86_64-unknown-linux-gnu)"
+          SHA_LIN_ARM="$(sha_of aarch64-unknown-linux-gnu)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+
+          cat > tap/Formula/namo.rb <<EOF
+          class Namo < Formula
+            desc "Ultra-lean Rust single-binary local AI assistant runtime & Feishu/Lark daemon"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/namo-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/${TAG}/namo-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/namo-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              end
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/${TAG}/namo-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "namo"
+            end
+
+            test do
+              assert_match "namo", shell_output("#{bin}/namo version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/namo.rb
+          if git diff --cached --quiet; then
+            echo "Formula/namo.rb is already up to date."
+          else
+            git commit -m "namo ${VERSION}"
+            git push origin HEAD
+          fi
