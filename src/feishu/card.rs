@@ -34,12 +34,13 @@ pub struct CardRenderState {
 /// - Supports `header_style`: `"banner"` | `"compact"` | `"minimal"` | `"none"`.
 pub fn build_card_json(cfg: &CardConfig, st: &CardRenderState, streaming_mode: bool) -> Value {
     let color_tokens = build_adaptive_color_tokens(cfg);
+    let resolved_width = resolve_width_mode(cfg, st);
     let mut elements: Vec<Value> = Vec::new();
 
     // 1. Top status area (for "compact" or "minimal"; "banner" uses top-level `header`)
     match cfg.header_style.as_str() {
         "compact" => {
-            elements.push(build_compact_header_block(cfg, st));
+            elements.push(build_compact_header_block(cfg, st, resolved_width));
             elements.push(json!({ "tag": "hr", "margin": "4px 0px 8px 0px" }));
         }
         "minimal" => {
@@ -74,12 +75,7 @@ pub fn build_card_json(cfg: &CardConfig, st: &CardRenderState, streaming_mode: b
         st.body_markdown.clone()
     };
 
-    elements.push(json!({
-        "tag": "markdown",
-        "element_id": BODY_ELEMENT_ID,
-        "content": body_text,
-        "text_size": "body"
-    }));
+    elements.extend(build_body_elements(&body_text, streaming_mode));
 
     // 4. Optional collapsible execution steps panel
     if cfg.show_tool_steps && !st.steps.is_empty() {
@@ -107,7 +103,7 @@ pub fn build_card_json(cfg: &CardConfig, st: &CardRenderState, streaming_mode: b
 
     let mut config_obj = json!({
         "update_multi": true,
-        "width_mode": normalize_width_mode(&cfg.width_mode),
+        "width_mode": resolved_width,
         "enable_forward": true,
         "streaming_mode": streaming_mode,
         "summary": { "content": summary_text },
@@ -206,7 +202,11 @@ fn resolve_avatar_key(cfg: &CardConfig, phase: CardPhase) -> Option<&str> {
     }
 }
 
-fn build_compact_header_block(cfg: &CardConfig, st: &CardRenderState) -> Value {
+fn build_compact_header_block(
+    cfg: &CardConfig,
+    st: &CardRenderState,
+    resolved_width: &str,
+) -> Value {
     let avatar_key = resolve_avatar_key(cfg, st.phase);
 
     let (status_label, _) = status_badge(st);
@@ -247,38 +247,92 @@ fn build_compact_header_block(cfg: &CardConfig, st: &CardRenderState) -> Value {
         )
     };
 
-    let mut columns = Vec::new();
-    if let Some(img_key) = avatar_key {
-        let sz = cfg.avatar_size.clamp(24, 128);
-        columns.push(json!({
-            "tag": "column",
-            "width": "auto",
-            "vertical_align": "center",
-            "padding": "4px 0px 4px 8px",
-            "elements": [{
-                "tag": "img",
-                "img_key": img_key,
-                "alt": { "tag": "plain_text", "content": st.display_name },
-                "scale_type": "crop_center",
-                "size": format!("{sz}px {sz}px"),
-                "corner_radius": "8px",
-                "transparent": true,
-                "preview": false
-            }]
-        }));
-    }
-    columns.push(json!({
+    let avatar_on_right = cfg.avatar_position.eq_ignore_ascii_case("right");
+    let text_col = json!({
         "tag": "column",
         "width": "weighted",
         "weight": 1,
         "vertical_align": "center",
-        "padding": "6px 10px 6px 10px",
+        "padding": if avatar_key.is_some() && avatar_on_right {
+            "6px 6px 6px 10px"
+        } else {
+            "6px 10px 6px 10px"
+        },
         "elements": [{
             "tag": "markdown",
             "content": left_md,
             "text_size": "caption"
         }]
-    }));
+    });
+
+    let avatar_col = avatar_key.map(|img_key| {
+        let max_w = if resolved_width == "compact" { 120 } else { 200 };
+        let eff_w = cfg.avatar_width.unwrap_or(cfg.avatar_size).clamp(24, max_w);
+        let use_crop =
+            cfg.avatar_scale.eq_ignore_ascii_case("crop") || cfg.avatar_height.is_some();
+
+        let (col_width, img) = if use_crop {
+            let eff_h = cfg.avatar_height.unwrap_or(cfg.avatar_size).clamp(24, 128);
+            (
+                "auto".to_string(),
+                json!({
+                    "tag": "img",
+                    "img_key": img_key,
+                    "alt": { "tag": "plain_text", "content": st.display_name },
+                    "scale_type": "crop_center",
+                    "size": format!("{eff_w}px {eff_h}px"),
+                    "corner_radius": "8px",
+                    "transparent": true,
+                    "preview": false
+                }),
+            )
+        } else {
+            // `fit_horizontal` inside a fixed-width column preserves the image's natural
+            // aspect ratio without cropping (square, 16:9 wide banners, etc.).
+            // +8px compensates for the single-side 8px horizontal column padding.
+            (
+                format!("{}px", eff_w + 8),
+                json!({
+                    "tag": "img",
+                    "img_key": img_key,
+                    "alt": { "tag": "plain_text", "content": st.display_name },
+                    "scale_type": "fit_horizontal",
+                    "corner_radius": "8px",
+                    "transparent": true,
+                    "preview": false
+                }),
+            )
+        };
+
+        let mut col = json!({
+            "tag": "column",
+            "width": col_width,
+            "vertical_align": "center",
+            "padding": if avatar_on_right {
+                "4px 8px 4px 0px"
+            } else {
+                "4px 0px 4px 8px"
+            },
+            "elements": [img]
+        });
+        if avatar_on_right {
+            col["horizontal_align"] = json!("right");
+        }
+        col
+    });
+
+    let mut columns = Vec::new();
+    if avatar_on_right {
+        columns.push(text_col);
+        if let Some(av) = avatar_col {
+            columns.push(av);
+        }
+    } else {
+        if let Some(av) = avatar_col {
+            columns.push(av);
+        }
+        columns.push(text_col);
+    }
 
     json!({
         "tag": "column_set",
@@ -512,12 +566,366 @@ fn status_badge(st: &CardRenderState) -> (&'static str, &'static str) {
     }
 }
 
-fn normalize_width_mode(w: &str) -> &'static str {
-    match w {
+pub fn resolve_width_mode(cfg: &CardConfig, st: &CardRenderState) -> &'static str {
+    match cfg.width_mode.as_str() {
         "compact" => "compact",
         "fill" => "fill",
+        "auto" => auto_width_mode(cfg, st),
         _ => "default",
     }
+}
+
+fn display_units(s: &str) -> usize {
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// Content-adaptive card width for `width_mode = "auto"`:
+/// - `"fill"` for wide content (Markdown tables, wide/multi-line code blocks, long reports)
+/// - `"compact"` (400px) for short finished/error replies without expanded steps
+/// - `"default"` (<=600px) for medium replies and in-progress streaming
+fn auto_width_mode(cfg: &CardConfig, st: &CardRenderState) -> &'static str {
+    let body = st.body_markdown.trim();
+    if has_markdown_table(body) || has_wide_code_block(body) {
+        return "fill";
+    }
+    let visual_len = display_units(body);
+    let total_lines = body.lines().count();
+    if visual_len >= 700 || total_lines >= 14 {
+        return "fill";
+    }
+    let non_empty_lines = body.lines().filter(|l| !l.trim().is_empty()).count();
+    let steps_expanded = cfg.show_tool_steps
+        && !st.steps.is_empty()
+        && (!cfg.collapse_steps || st.phase == CardPhase::Working);
+    if st.phase != CardPhase::Working
+        && !body.contains("```")
+        && visual_len <= 120
+        && non_empty_lines <= 3
+        && !steps_expanded
+    {
+        return "compact";
+    }
+    "default"
+}
+
+struct ParsedTable {
+    headers: Vec<String>,
+    alignments: Vec<&'static str>,
+    rows: Vec<Vec<String>>,
+}
+
+const MAX_NATIVE_TABLES: usize = 5;
+
+fn build_body_elements(body_text: &str, streaming_mode: bool) -> Vec<Value> {
+    if streaming_mode || !has_markdown_table(body_text) {
+        return vec![json!({
+            "tag": "markdown",
+            "element_id": BODY_ELEMENT_ID,
+            "content": body_text,
+            "text_size": "body"
+        })];
+    }
+
+    let lines: Vec<&str> = body_text.lines().collect();
+    let mut elements: Vec<Value> = Vec::new();
+    let mut md_buf: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut native_tables = 0usize;
+    let mut emitted_body_id = false;
+    let mut i = 0usize;
+
+    let flush_md = |buf: &mut Vec<&str>, els: &mut Vec<Value>, emitted_id: &mut bool| {
+        let text = buf.join("\n");
+        buf.clear();
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut obj = json!({
+            "tag": "markdown",
+            "content": text,
+            "text_size": "body"
+        });
+        if !*emitted_id {
+            obj["element_id"] = json!(BODY_ELEMENT_ID);
+            *emitted_id = true;
+        }
+        els.push(obj);
+    };
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            md_buf.push(lines[i]);
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && native_tables < MAX_NATIVE_TABLES
+            && i + 1 < lines.len()
+            && let Some((table, next_idx)) = try_parse_markdown_table(&lines, i)
+        {
+            flush_md(&mut md_buf, &mut elements, &mut emitted_body_id);
+            elements.push(build_native_table_element(&table));
+            native_tables += 1;
+            i = next_idx;
+            continue;
+        }
+        md_buf.push(lines[i]);
+        i += 1;
+    }
+    flush_md(&mut md_buf, &mut elements, &mut emitted_body_id);
+
+    if elements.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "element_id": BODY_ELEMENT_ID,
+            "content": body_text,
+            "text_size": "body"
+        }));
+    }
+    elements
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let mut t = line.trim();
+    if let Some(rest) = t.strip_prefix('|') {
+        t = rest;
+    }
+    if t.ends_with('|') && !t.ends_with("\\|") {
+        t = &t[..t.len() - 1];
+    }
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cur.push('|');
+        } else if ch == '|' {
+            cells.push(normalize_table_cell(&cur));
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(normalize_table_cell(&cur));
+    cells
+}
+
+fn normalize_table_cell(raw: &str) -> String {
+    raw.trim()
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR>", "\n")
+}
+
+fn parse_table_alignments(line: &str) -> Option<Vec<&'static str>> {
+    let t = line.trim();
+    if !t.contains('|') || !t.contains('-') {
+        return None;
+    }
+    let stripped = t.strip_prefix('|').unwrap_or(t);
+    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
+    let cells: Vec<&str> = stripped.split('|').map(str::trim).collect();
+    if cells.len() < 2 {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for c in cells {
+        if c.is_empty() || !c.contains('-') || !c.bytes().all(|b| matches!(b, b'-' | b':')) {
+            return None;
+        }
+        let left = c.starts_with(':');
+        let right = c.ends_with(':');
+        aligns.push(match (left, right) {
+            (true, true) => "center",
+            (false, true) => "right",
+            _ => "left",
+        });
+    }
+    Some(aligns)
+}
+
+fn try_parse_markdown_table(lines: &[&str], start: usize) -> Option<(ParsedTable, usize)> {
+    let header_line = lines[start].trim();
+    if !header_line.contains('|') {
+        return None;
+    }
+    let alignments = parse_table_alignments(lines[start + 1])?;
+    let mut headers = split_table_cells(header_line);
+    let col_count = alignments.len();
+    if headers.len() != col_count || col_count < 2 {
+        return None;
+    }
+    for h in &mut headers {
+        *h = strip_inline_markdown(h);
+    }
+
+    let mut rows = Vec::new();
+    let mut idx = start + 2;
+    while idx < lines.len() {
+        let row_trimmed = lines[idx].trim();
+        if row_trimmed.is_empty()
+            || !row_trimmed.contains('|')
+            || row_trimmed.starts_with("```")
+            || row_trimmed.starts_with("~~~")
+        {
+            break;
+        }
+        let mut cells = split_table_cells(row_trimmed);
+        cells.resize(col_count, String::new());
+        rows.push(cells);
+        idx += 1;
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((
+        ParsedTable {
+            headers,
+            alignments,
+            rows,
+        },
+        idx,
+    ))
+}
+
+fn compute_column_widths(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
+    let n = headers.len();
+    if n > 5 {
+        return vec!["auto".to_string(); n];
+    }
+    let mut weights = Vec::with_capacity(n);
+    for (col, hdr) in headers.iter().enumerate() {
+        let hdr_w = display_units(hdr) + 2;
+        let max_cell_w = rows
+            .iter()
+            .map(|r| {
+                r.get(col)
+                    .map(|c| {
+                        c.lines()
+                            .map(|l| display_units(&strip_inline_markdown(l)))
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        weights.push(hdr_w.max(max_cell_w).clamp(4, 56));
+    }
+
+    let min_pct: usize = match n {
+        2 => 15,
+        3 => 12,
+        4 => 11,
+        _ => 10,
+    };
+    let rem = 100usize.saturating_sub(n * min_pct);
+    let total_w: usize = weights.iter().sum::<usize>().max(1);
+    let mut pcts: Vec<usize> = weights
+        .iter()
+        .map(|&w| min_pct + (w * rem) / total_w)
+        .collect();
+
+    let sum: usize = pcts.iter().sum();
+    if sum < 100
+        && let Some((max_i, _)) = weights.iter().enumerate().max_by_key(|&(_, w)| w)
+    {
+        pcts[max_i] += 100 - sum;
+    }
+    pcts.into_iter().map(|p| format!("{p}%")).collect()
+}
+
+fn build_native_table_element(t: &ParsedTable) -> Value {
+    let widths = compute_column_widths(&t.headers, &t.rows);
+    let columns: Vec<Value> = t
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(idx, hdr)| {
+            json!({
+                "name": format!("c{idx}"),
+                "display_name": hdr,
+                "data_type": "lark_md",
+                "horizontal_align": t.alignments[idx],
+                "width": widths[idx]
+            })
+        })
+        .collect();
+
+    let rows: Vec<Value> = t
+        .rows
+        .iter()
+        .map(|r| {
+            let mut obj = serde_json::Map::with_capacity(r.len());
+            for (idx, cell) in r.iter().enumerate() {
+                obj.insert(format!("c{idx}"), Value::String(cell.clone()));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    json!({
+        "tag": "table",
+        "page_size": t.rows.len().clamp(1, 10),
+        "row_height": "auto",
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "bold": true,
+            "lines": 1
+        },
+        "columns": columns,
+        "rows": rows
+    })
+}
+
+fn is_table_separator_row(line: &str) -> bool {
+    parse_table_alignments(line).is_some()
+}
+
+fn has_markdown_table(s: &str) -> bool {
+    let mut in_fence = false;
+    let mut prev_has_pipe = false;
+    for line in s.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            prev_has_pipe = false;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if prev_has_pipe && is_table_separator_row(t) {
+            return true;
+        }
+        prev_has_pipe = t.contains('|');
+    }
+    false
+}
+
+fn has_wide_code_block(s: &str) -> bool {
+    let mut in_fence = false;
+    let mut code_lines = 0usize;
+    for line in s.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            code_lines = 0;
+            continue;
+        }
+        if in_fence {
+            code_lines += 1;
+            if code_lines >= 5 || display_units(line) >= 56 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn normalize_template(t: &str) -> &'static str {
@@ -779,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_avatar_uses_transparent_sized_crop_center_and_fallback() {
+    fn compact_avatar_uses_transparent_fit_horizontal_and_crop_modes() {
         let cfg = CardConfig {
             header_style: "compact".into(),
             avatar_working: Some("img_work".into()),
@@ -799,12 +1207,29 @@ mod tests {
             tokens: None,
         };
         let card = build_card_json(&cfg, &st, true);
-        let img = &card["body"]["elements"][0]["columns"][0]["elements"][0];
+        let col = &card["body"]["elements"][0]["columns"][0];
+        let img = &col["elements"][0];
+        // Default "fit" mode preserves aspect ratio with fit_horizontal + fixed column width (+8px pad)
+        assert_eq!(col["width"], "72px");
         assert_eq!(img["img_key"], "img_work");
         assert_eq!(img["transparent"], true);
-        assert_eq!(img["scale_type"], "crop_center");
-        assert_eq!(img["size"], "64px 64px");
+        assert_eq!(img["scale_type"], "fit_horizontal");
+        assert!(img.get("size").is_none());
         assert_eq!(img["corner_radius"], "8px");
+
+        // Explicit crop mode (or avatar_height) uses crop_center with WxH size
+        let crop_cfg = CardConfig {
+            avatar_scale: "crop".into(),
+            avatar_width: Some(112),
+            avatar_height: Some(56),
+            ..cfg.clone()
+        };
+        let crop_card = build_card_json(&crop_cfg, &st, true);
+        let crop_col = &crop_card["body"]["elements"][0]["columns"][0];
+        let crop_img = &crop_col["elements"][0];
+        assert_eq!(crop_col["width"], "auto");
+        assert_eq!(crop_img["scale_type"], "crop_center");
+        assert_eq!(crop_img["size"], "112px 56px");
 
         // Error without avatar_error falls back cleanly to avatar_done
         st.phase = CardPhase::Error;
@@ -858,5 +1283,159 @@ mod tests {
         assert_eq!(format_inline_code("ls -la"), "`ls -la`");
         assert_eq!(format_inline_code("echo `pwd`"), "`` echo `pwd` ``");
         assert_eq!(format_inline_code("`foo`"), "`` `foo` ``");
+    }
+
+    #[test]
+    fn avatar_position_right_places_text_left_and_avatar_right() {
+        let cfg = CardConfig {
+            header_style: "compact".into(),
+            width_mode: "auto".into(),
+            avatar_done: Some("img_right".into()),
+            avatar_position: "right".into(),
+            avatar_width: Some(160),
+            ..Default::default()
+        };
+        let st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: "收到！".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 800,
+            tokens: None,
+        };
+        let card = build_card_json(&cfg, &st, false);
+        assert_eq!(card["config"]["width_mode"], "compact");
+        let header = &card["body"]["elements"][0];
+        assert_eq!(header["flex_mode"], "none");
+        let cols = header["columns"].as_array().unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0]["width"], "weighted");
+        assert_eq!(cols[0]["elements"][0]["tag"], "markdown");
+        // Compact card caps wide avatar at 120px (+8px pad = 128px) so header text stays spacious
+        assert_eq!(cols[1]["width"], "128px");
+        assert_eq!(cols[1]["horizontal_align"], "right");
+        assert_eq!(cols[1]["elements"][0]["tag"], "img");
+        assert_eq!(cols[1]["elements"][0]["img_key"], "img_right");
+        assert_eq!(cols[1]["elements"][0]["scale_type"], "fit_horizontal");
+    }
+
+    #[test]
+    fn auto_width_mode_adapts_to_short_medium_and_wide_content() {
+        let cfg = CardConfig {
+            width_mode: "auto".into(),
+            ..Default::default()
+        };
+        let base = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: "嗨，Seven 🦊 今天想一起搞定什么？".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 900,
+            tokens: None,
+        };
+        // Short finished reply -> compact (400px)
+        assert_eq!(build_card_json(&cfg, &base, false)["config"]["width_mode"], "compact");
+
+        // In-progress working reply -> default (avoid jarring resize from tiny box)
+        let mut working = base.clone();
+        working.phase = CardPhase::Working;
+        assert_eq!(build_card_json(&cfg, &working, true)["config"]["width_mode"], "default");
+
+        // Medium explanation -> default
+        let mut medium = base.clone();
+        medium.body_markdown = "这是一段中等长度的回复说明，包含若干要点和上下文解释，超过 120 个字符但还没有到长文档或宽表格的程度，因此应该采用 default 宽度（最大 600px）以保持舒适的阅读行宽，不至于太窄也不至于铺满整个宽屏聊天窗口。".into();
+        assert_eq!(build_card_json(&cfg, &medium, false)["config"]["width_mode"], "default");
+
+        // Markdown table (standard, short-dash, and outer-pipe-free GFM) -> fill
+        let mut table = base.clone();
+        table.body_markdown = "| 平台 | 状态 |\n|---|---|\n| X | 已发 |".into();
+        assert_eq!(build_card_json(&cfg, &table, false)["config"]["width_mode"], "fill");
+        table.body_markdown = "| A | B |\n| - | :-: |\n| 1 | 2 |".into();
+        assert_eq!(build_card_json(&cfg, &table, false)["config"]["width_mode"], "fill");
+        table.body_markdown = "Col A | Col B\n--- | ---\n1 | 2".into();
+        assert_eq!(build_card_json(&cfg, &table, false)["config"]["width_mode"], "fill");
+
+        // Wide code block & multi-line streaming code block -> fill
+        let mut code = base.clone();
+        code.body_markdown = "```rust\nlet long_line = \"this line exceeds fifty-two characters easily for fill mode\";\n```".into();
+        assert_eq!(build_card_json(&cfg, &code, false)["config"]["width_mode"], "fill");
+        code.phase = CardPhase::Working;
+        code.body_markdown = "```rust\na()\nb()\nc()\nd()\ne()".into();
+        assert_eq!(build_card_json(&cfg, &code, true)["config"]["width_mode"], "fill");
+    }
+
+    #[test]
+    fn finished_markdown_tables_convert_to_adaptive_native_feishu_tables() {
+        let cfg = CardConfig {
+            width_mode: "auto".into(),
+            header_style: "none".into(),
+            show_stats: false,
+            ..Default::default()
+        };
+        let md = "前文说明：\n\n| ID | 状态 | 详细说明 |\n| :--: | ---: | --- |\n| #1 | OK | 这是一段非常长的详细说明，用来验证宽列会拿到更大百分比，并且 [文档](https://example.com/very/long/url) 按显示文字计宽 |\n| #2 | Done | 支持 `a \\| b` 转义和<br>换行 |\n\n后文总结。";
+        let st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: md.into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 0,
+            tokens: None,
+        };
+
+        // Streaming keeps a single markdown body element for CardKit typewriter updates
+        let streaming = build_card_json(&cfg, &st, true);
+        let s_els = streaming["body"]["elements"].as_array().unwrap();
+        assert_eq!(s_els.len(), 1);
+        assert_eq!(s_els[0]["tag"], "markdown");
+        assert_eq!(s_els[0]["element_id"], BODY_ELEMENT_ID);
+
+        // Finished splits into markdown -> native table -> markdown
+        let card = build_card_json(&cfg, &st, false);
+        assert_eq!(card["config"]["width_mode"], "fill");
+        let els = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 3);
+        assert_eq!(els[0]["tag"], "markdown");
+        assert_eq!(els[1]["tag"], "table");
+        assert_eq!(els[2]["tag"], "markdown");
+
+        let tbl = &els[1];
+        assert_eq!(tbl["row_height"], "auto");
+        let cols = tbl["columns"].as_array().unwrap();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0]["horizontal_align"], "center");
+        assert_eq!(cols[1]["horizontal_align"], "right");
+        assert_eq!(cols[2]["horizontal_align"], "left");
+
+        let pcts: Vec<usize> = cols
+            .iter()
+            .map(|c| c["width"].as_str().unwrap().trim_end_matches('%').parse().unwrap())
+            .collect();
+        assert_eq!(pcts.iter().sum::<usize>(), 100);
+        assert!(pcts[2] > pcts[0] * 2, "wide column should get >2x narrow column: {pcts:?}");
+
+        let rows = tbl["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["c2"], "支持 `a | b` 转义和\n换行");
+    }
+
+    #[test]
+    fn wide_six_column_tables_use_auto_width_and_fences_stay_markdown() {
+        let md = "```md\n| A | B |\n|---|---|\n| 1 | 2 |\n```\n\n| C1 | C2 | C3 | C4 | C5 | C6 |\n|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 |";
+        let els = build_body_elements(md, false);
+        assert_eq!(els.len(), 2);
+        assert_eq!(els[0]["tag"], "markdown");
+        assert_eq!(els[1]["tag"], "table");
+        for col in els[1]["columns"].as_array().unwrap() {
+            assert_eq!(col["width"], "auto");
+        }
     }
 }

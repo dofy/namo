@@ -319,6 +319,7 @@ impl FeishuRuntime {
         let mut last_flush = Instant::now();
         let mut dirty_text = false;
         let mut dirty_struct = false;
+        let mut last_width_mode = card::resolve_width_mode(&card_cfg, &render_state);
         let mut interrupted_by_shutdown = false;
 
         loop {
@@ -378,6 +379,11 @@ impl FeishuRuntime {
                 }
             }
             if last_flush.elapsed() >= throttle && (dirty_text || dirty_struct) {
+                let next_width_mode = card::resolve_width_mode(&card_cfg, &render_state);
+                if next_width_mode != last_width_mode {
+                    dirty_struct = true;
+                    last_width_mode = next_width_mode;
+                }
                 handle
                     .update(&self.api, &card_cfg, &render_state, dirty_struct)
                     .await;

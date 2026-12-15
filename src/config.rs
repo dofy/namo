@@ -91,7 +91,7 @@ pub struct CardConfig {
     /// "banner" | "compact" | "minimal" | "none"
     #[serde(default = "default_header_style")]
     pub header_style: String,
-    /// "default" | "compact" | "fill"
+    /// "auto" (adapts to content) | "default" (<=600px) | "compact" (400px) | "fill"
     #[serde(default = "default_width_mode")]
     pub width_mode: String,
     #[serde(default)]
@@ -124,9 +124,21 @@ pub struct CardConfig {
     pub avatar_stopped: Option<String>,
     #[serde(default)]
     pub avatar_error: Option<String>,
-    /// Avatar display size in px (square, default 56; clamped to 24..=128)
+    /// Base avatar display size in px (default 56; clamped to 24..=200)
     #[serde(default = "default_avatar_size")]
     pub avatar_size: u32,
+    /// Optional explicit avatar width in px (overrides `avatar_size` width for wide images)
+    #[serde(default)]
+    pub avatar_width: Option<u32>,
+    /// Optional explicit avatar height in px (forces fixed `WxH` `crop_center` box when set)
+    #[serde(default)]
+    pub avatar_height: Option<u32>,
+    /// Avatar scaling mode in compact header: "fit" (default: proportional `fit_horizontal`, no cropping) | "crop" (fixed `crop_center`)
+    #[serde(default = "default_avatar_scale")]
+    pub avatar_scale: String,
+    /// Avatar placement in compact header: "left" (default) | "right"
+    #[serde(default = "default_avatar_position")]
+    pub avatar_position: String,
     #[serde(default)]
     pub scene_working: Option<String>,
     #[serde(default)]
@@ -161,6 +173,10 @@ impl Default for CardConfig {
             avatar_stopped: None,
             avatar_error: None,
             avatar_size: default_avatar_size(),
+            avatar_width: None,
+            avatar_height: None,
+            avatar_scale: default_avatar_scale(),
+            avatar_position: default_avatar_position(),
             scene_working: None,
             scene_done: None,
             scene_idle: None,
@@ -436,6 +452,12 @@ fn default_streaming_interval_ms() -> u64 {
 }
 fn default_avatar_size() -> u32 {
     56
+}
+fn default_avatar_scale() -> String {
+    "fit".to_string()
+}
+fn default_avatar_position() -> String {
+    "left".to_string()
 }
 
 #[cfg(test)]
