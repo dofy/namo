@@ -7,6 +7,24 @@ use tokio::sync::mpsc;
 
 use super::{ResolvedEngine, StreamEvent, TurnRequest, TurnSummary};
 
+fn build_http_client(endpoint: &str) -> reqwest::Client {
+    let is_loopback = url::Url::parse(endpoint).ok().is_some_and(|u| {
+        u.host().is_some_and(|host| match host {
+            url::Host::Domain(d) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        })
+    });
+    if is_loopback {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        reqwest::Client::new()
+    }
+}
+
 fn resolve_env_value(
     key: &str,
     engine: &ResolvedEngine,
@@ -68,7 +86,7 @@ async fn run_http_request(
         model: Some(model.clone()),
     });
 
-    let client = reqwest::Client::new();
+    let client = build_http_client(url);
     let mut stream_options = engine.stream_options;
     let mut resp = loop {
         let mut payload = json!({ "model": model, "messages": messages, "stream": true });
@@ -91,18 +109,25 @@ async fn run_http_request(
 
         // Retry a rejected optional field once, before consuming any completion.
         // A timeout or a failed stream may already have incurred a charge.
+        let body = response.text().await.ok();
         if stream_options
             && matches!(
                 status,
                 StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
             )
-            && let Ok(body) = response.text().await
-            && rejects_stream_options(&body)
+            && body.as_deref().is_some_and(rejects_stream_options)
         {
             stream_options = false;
             continue;
         }
-        // Gateway errors can echo the request, including sensitive fields.
+        // Gateway errors can echo the request, including sensitive fields; only surface short safe error codes.
+        if let Some(tag) = body
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .and_then(|v| safe_error_tag(&v))
+        {
+            bail!("HTTP provider returned {status} ({tag})");
+        }
         bail!("HTTP provider returned {status}");
     };
 
@@ -120,11 +145,22 @@ async fn run_http_request(
 
     if content_type.contains("text/event-stream") {
         let mut line_buf: Vec<u8> = Vec::new();
+        let mut fallback_buf = String::new();
+        const MAX_FALLBACK_BYTES: usize = 64 * 1024;
         while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
             for &b in chunk.iter() {
                 if b == b'\n' {
                     let line = String::from_utf8_lossy(&line_buf);
+                    let saw_before = state.saw_sse_data;
                     process_sse_line(&line, &mut state, tx)?;
+                    if state.saw_sse_data {
+                        if !saw_before {
+                            fallback_buf.clear();
+                        }
+                    } else if fallback_buf.len() < MAX_FALLBACK_BYTES {
+                        fallback_buf.push_str(&line);
+                        fallback_buf.push('\n');
+                    }
                     line_buf.clear();
                     if state.done {
                         break;
@@ -140,11 +176,21 @@ async fn run_http_request(
         if !line_buf.is_empty() && !state.done {
             let line = String::from_utf8_lossy(&line_buf);
             process_sse_line(&line, &mut state, tx)?;
+            if !state.saw_sse_data && fallback_buf.len() < MAX_FALLBACK_BYTES {
+                fallback_buf.push_str(&line);
+            }
+        }
+        if !state.saw_sse_data {
+            let trimmed = fallback_buf.trim();
+            if trimmed.starts_with('{')
+                && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+            {
+                process_json_body(&body, &mut state, tx)?;
+            }
         }
     } else {
         let body_text = resp.text().await.map_err(reqwest::Error::without_url)?;
-        let trimmed = body_text.trim_start();
-        if trimmed.starts_with("data:") {
+        if looks_like_sse(&body_text) {
             for line in body_text.lines() {
                 process_sse_line(line, &mut state, tx)?;
                 if state.done {
@@ -201,12 +247,66 @@ fn rejects_stream_options(body: &str) -> bool {
     }
 }
 
+fn looks_like_sse(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    body.lines()
+        .any(|line| line.trim_end_matches('\r').trim_start().starts_with("data:"))
+}
+
+fn safe_error_tag(body: &Value) -> Option<String> {
+    fn is_safe_code(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    let err = body.get("error").unwrap_or(body);
+    let err_type = err
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_code(s));
+    let err_code = err.get("code").and_then(|v| match v {
+        Value::String(s) if is_safe_code(s) => Some(s.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    match (err_type, err_code) {
+        (Some(t), Some(c)) if t != c => Some(format!("{t}/{c}")),
+        (Some(t), _) => Some(t.to_string()),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+fn extract_reasoning(obj: &Value, require_non_whitespace: bool) -> Option<&str> {
+    let keep = |s: &&str| {
+        if require_non_whitespace {
+            !s.trim().is_empty()
+        } else {
+            !s.is_empty()
+        }
+    };
+    obj.get("reasoning")
+        .and_then(Value::as_str)
+        .filter(keep)
+        .or_else(|| {
+            obj.get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(keep)
+        })
+}
+
 #[derive(Default)]
 struct HttpStreamState {
     text: String,
     thinking_buf: String,
     model: Option<String>,
     tokens: Option<u64>,
+    saw_sse_data: bool,
     done: bool,
 }
 
@@ -236,7 +336,7 @@ fn extract_usage_tokens(usage: &Value) -> Option<u64> {
     if prompt.is_none() && completion.is_none() {
         return None;
     }
-    Some(prompt.unwrap_or(0) + completion.unwrap_or(0))
+    Some(prompt.unwrap_or(0).saturating_add(completion.unwrap_or(0)))
 }
 
 fn process_sse_line(
@@ -248,6 +348,7 @@ fn process_sse_line(
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(());
     };
+    state.saw_sse_data = true;
     let payload = data.trim();
     if payload.is_empty() {
         return Ok(());
@@ -259,6 +360,9 @@ fn process_sse_line(
     }
     let v: Value = serde_json::from_str(payload).context("invalid HTTP stream data")?;
     if v.get("error").is_some_and(|e| !e.is_null()) {
+        if let Some(tag) = safe_error_tag(&v) {
+            bail!("HTTP provider reported a streaming error ({tag})");
+        }
         bail!("HTTP provider reported a streaming error");
     }
 
@@ -275,12 +379,7 @@ fn process_sse_line(
     }
 
     if let Some(delta) = v.pointer("/choices/0/delta") {
-        if let Some(reasoning) = delta
-            .get("reasoning")
-            .or_else(|| delta.get("reasoning_content"))
-            .and_then(|x| x.as_str())
-            && !reasoning.is_empty()
-        {
+        if let Some(reasoning) = extract_reasoning(delta, false) {
             state.thinking_buf.push_str(reasoning);
             flush_thinking(&mut state.thinking_buf, false, tx);
         }
@@ -301,6 +400,9 @@ fn process_json_body(
     tx: &mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<()> {
     if body.get("error").is_some_and(|e| !e.is_null()) {
+        if let Some(tag) = safe_error_tag(body) {
+            bail!("HTTP provider reported an error in the JSON response ({tag})");
+        }
         bail!("HTTP provider reported an error in the JSON response");
     }
     if let Some(m) = body.get("model").and_then(|x| x.as_str())
@@ -308,22 +410,16 @@ fn process_json_body(
     {
         state.model = Some(m.to_string());
     }
-    if let Some(reasoning) = body
-        .pointer("/choices/0/message/reasoning")
-        .or_else(|| body.pointer("/choices/0/message/reasoning_content"))
-        .and_then(|x| x.as_str())
-        && !reasoning.trim().is_empty()
-    {
-        let _ = tx.send(StreamEvent::Thinking(reasoning.to_string()));
-    }
-    if let Some(content) = body
-        .pointer("/choices/0/message/content")
-        .and_then(|x| x.as_str())
-    {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            state.text = trimmed.to_string();
-            let _ = tx.send(StreamEvent::TextDelta(trimmed.to_string()));
+    if let Some(message) = body.pointer("/choices/0/message") {
+        if let Some(reasoning) = extract_reasoning(message, true) {
+            let _ = tx.send(StreamEvent::Thinking(reasoning.to_string()));
+        }
+        if let Some(content) = message.get("content").and_then(|x| x.as_str()) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                state.text = trimmed.to_string();
+                let _ = tx.send(StreamEvent::TextDelta(trimmed.to_string()));
+            }
         }
     }
     if let Some(u) = body.get("usage")
@@ -355,6 +451,24 @@ mod tests {
     async fn mock_turn(
         config: &str,
         replies: &[(u16, &str)],
+    ) -> (Result<TurnSummary>, Vec<Value>, Vec<StreamEvent>) {
+        let with_mimes: Vec<(u16, &str, &str)> = replies
+            .iter()
+            .map(|&(status, body)| {
+                let mime = if body.starts_with("data:") {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                (status, mime, body)
+            })
+            .collect();
+        mock_turn_with_mime(config, &with_mimes).await
+    }
+
+    async fn mock_turn_with_mime(
+        config: &str,
+        replies: &[(u16, &str, &str)],
     ) -> (Result<TurnSummary>, Vec<Value>, Vec<StreamEvent>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -405,9 +519,8 @@ extends = "gateway"
                     }
                     let mut buf = vec![0; len.unwrap()];
                     reader.read_exact(&mut buf).await.unwrap();
-                    let (status, body) = replies[requests.len()];
+                    let (status, mime, body) = replies[requests.len()];
                     requests.push(serde_json::from_slice(&buf).unwrap());
-                    let mime = if body.starts_with("data:") { "text/event-stream" } else { "application/json" };
                     let response = format!(
                         "HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -587,5 +700,92 @@ extends = "gateway"
         let ev2 = rx.try_recv().unwrap();
         assert!(matches!(ev1, StreamEvent::Thinking(ref s) if s == "Thinking step"));
         assert!(matches!(ev2, StreamEvent::TextDelta(ref s) if s == "OK"));
+    }
+
+    #[test]
+    fn falls_back_to_reasoning_content_when_reasoning_is_null_or_empty() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = HttpStreamState::default();
+        for line in [
+            r#"data: {"choices":[{"delta":{"reasoning":null,"reasoning_content":"Step 1\n"}}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning":"","reasoning_content":"Step 2"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Done"}}]}"#,
+            "data: [DONE]",
+        ] {
+            process_sse_line(line, &mut state, &tx).unwrap();
+        }
+        let mut thinking = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let StreamEvent::Thinking(t) = ev {
+                thinking.push(t);
+            }
+        }
+        assert_eq!(thinking, vec!["Step 1", "Step 2"]);
+        assert_eq!(state.text, "Done");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut json_state = HttpStreamState::default();
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "reasoning": null,
+                    "reasoning_content": "JSON thought",
+                    "content": "OK"
+                }
+            }]
+        });
+        process_json_body(&body, &mut json_state, &tx).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Thinking(ref s) if s == "JSON thought"));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ws_state = HttpStreamState::default();
+        let ws_body = json!({
+            "choices": [{
+                "message": {
+                    "reasoning": "   ",
+                    "reasoning_content": "Trimmed fallback",
+                    "content": "OK"
+                }
+            }]
+        });
+        process_json_body(&ws_body, &mut ws_state, &tx).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Thinking(ref s) if s == "Trimmed fallback"));
+    }
+
+    #[tokio::test]
+    async fn handles_mislabeled_sse_comments_and_event_stream_json_errors() {
+        let sse_with_comment =
+            ": OPENROUTER PROCESSING\n\nevent: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
+        let (result, _, _) =
+            mock_turn_with_mime("", &[(200, "text/plain", sse_with_comment)]).await;
+        assert_eq!(result.unwrap().text, "OK");
+
+        let bare_json_error =
+            r#"{"error":{"type":"server_error","code":"upstream_failed","message":"secret body"}}"#;
+        let (result, _, events) =
+            mock_turn_with_mime("", &[(200, "text/event-stream", bare_json_error)]).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("server_error/upstream_failed"));
+        assert!(!err.contains("secret body"));
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Init { .. }, StreamEvent::Error(_)]
+        ));
+    }
+
+    #[test]
+    fn safe_error_tag_and_usage_overflow_are_bounded() {
+        assert_eq!(
+            safe_error_tag(&json!({"error":{"type":"invalid_request_error","code":"model_not_found","message":"secret"}})).as_deref(),
+            Some("invalid_request_error/model_not_found")
+        );
+        assert_eq!(
+            safe_error_tag(&json!({"error":{"type":"contains spaces","code":"https://secret/path"}})),
+            None
+        );
+        assert_eq!(
+            extract_usage_tokens(&json!({"prompt_tokens": u64::MAX, "completion_tokens": 5})),
+            Some(u64::MAX)
+        );
     }
 }

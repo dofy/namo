@@ -105,11 +105,11 @@ fn resolve_provider_spec(
     } else if spec.protocol.is_none()
         && spec.command.is_none()
         && spec.args.is_empty()
-        && is_named_builtin(name)
+        && let Some(builtin) = named_builtin_engine(name)
     {
         // A custom command or argument template may reuse a built-in name.
         // Never inject a built-in CLI's permission flags into that command.
-        builtin_engine(name)?
+        builtin
     } else {
         let protocol = parse_protocol(spec.protocol.as_deref().unwrap_or("oneshot"))?;
         ResolvedEngine {
@@ -165,16 +165,9 @@ fn parse_protocol(s: &str) -> Result<EngineProtocol> {
     }
 }
 
-fn is_named_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "agy" | "antigravity" | "claude" | "claude-code" | "codex" | "opencode" | "gemini"
-    )
-}
-
-pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
+fn named_builtin_engine(name: &str) -> Option<ResolvedEngine> {
     match name {
-        "agy" | "antigravity" => Ok(ResolvedEngine {
+        "agy" | "antigravity" => Some(ResolvedEngine {
             name: "agy".into(),
             protocol: EngineProtocol::AgyStreamJson,
             command: "agy".into(),
@@ -186,7 +179,7 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             stream_options: true,
             env: HashMap::new(),
         }),
-        "claude" | "claude-code" => Ok(ResolvedEngine {
+        "claude" | "claude-code" => Some(ResolvedEngine {
             name: "claude".into(),
             protocol: EngineProtocol::ClaudeStreamJson,
             command: "claude".into(),
@@ -198,7 +191,7 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             stream_options: true,
             env: HashMap::new(),
         }),
-        "codex" => Ok(ResolvedEngine {
+        "codex" => Some(ResolvedEngine {
             name: "codex".into(),
             protocol: EngineProtocol::CodexJson,
             command: "codex".into(),
@@ -210,7 +203,7 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             stream_options: true,
             env: HashMap::new(),
         }),
-        "opencode" => Ok(ResolvedEngine {
+        "opencode" => Some(ResolvedEngine {
             name: "opencode".into(),
             protocol: EngineProtocol::Oneshot,
             command: "opencode".into(),
@@ -222,7 +215,7 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             stream_options: true,
             env: HashMap::new(),
         }),
-        "gemini" => Ok(ResolvedEngine {
+        "gemini" => Some(ResolvedEngine {
             name: "gemini".into(),
             protocol: EngineProtocol::Oneshot,
             command: "gemini".into(),
@@ -234,27 +227,32 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             stream_options: true,
             env: HashMap::new(),
         }),
-        other => {
-            // Open fallback: allow running ANY locally installed binary directly as oneshot CLI
-            if which::which(other).is_ok() {
-                Ok(ResolvedEngine {
-                    name: other.to_string(),
-                    protocol: EngineProtocol::Oneshot,
-                    command: other.to_string(),
-                    args: vec!["{prompt}".into()],
-                    extra_args: Vec::new(),
-                    model: None,
-                    url: None,
-                    api_key_env: None,
-                    stream_options: true,
-                    env: HashMap::new(),
-                })
-            } else {
-                bail!(
-                    "unknown engine `{other}` (not built-in, not in ~/.namo/providers.toml, and not in PATH)"
-                )
-            }
-        }
+        _ => None,
+    }
+}
+
+pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
+    if let Some(engine) = named_builtin_engine(name) {
+        return Ok(engine);
+    }
+    // Open fallback: allow running ANY locally installed binary directly as oneshot CLI
+    if which::which(name).is_ok() {
+        Ok(ResolvedEngine {
+            name: name.to_string(),
+            protocol: EngineProtocol::Oneshot,
+            command: name.to_string(),
+            args: vec!["{prompt}".into()],
+            extra_args: Vec::new(),
+            model: None,
+            url: None,
+            api_key_env: None,
+            stream_options: true,
+            env: HashMap::new(),
+        })
+    } else {
+        bail!(
+            "unknown engine `{name}` (not built-in, not in ~/.namo/providers.toml, and not in PATH)"
+        )
     }
 }
 
