@@ -39,7 +39,7 @@ pub struct AgentProbe {
     pub quarantined: usize,
 }
 
-pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
+pub fn probe_engines() -> Vec<EngineProbe> {
     let providers = load_providers().unwrap_or_default();
     let mut engine_names = vec!["agy", "claude", "codex", "opencode", "gemini"]
         .into_iter()
@@ -51,7 +51,7 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
         }
     }
 
-    let engines: Vec<EngineProbe> = engine_names
+    engine_names
         .into_iter()
         .map(|name| {
             let cmd = providers
@@ -72,7 +72,11 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
                 },
             }
         })
-        .collect();
+        .collect()
+}
+
+pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
+    let engines = probe_engines();
 
     let tools: Vec<EngineProbe> = ["git", "gh", "linear", "lark-cli"]
         .into_iter()
