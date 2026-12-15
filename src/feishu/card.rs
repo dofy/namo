@@ -94,7 +94,8 @@ pub fn build_card_json(cfg: &CardConfig, st: &CardRenderState, streaming_mode: b
     let summary_text = match st.phase {
         CardPhase::Working => format!("{} 正在处理…", st.display_name),
         CardPhase::Done => {
-            let plain = truncate_md(st.body_markdown.trim(), 60);
+            let cleaned = strip_markdown_for_summary(&st.body_markdown);
+            let plain = truncate_md(&cleaned, 60);
             if plain.is_empty() {
                 format!("{} 已回复", st.display_name)
             } else {
@@ -180,18 +181,33 @@ fn build_banner_header(cfg: &CardConfig, st: &CardRenderState) -> Value {
     if !subtitle.is_empty() {
         hdr["subtitle"] = json!({ "tag": "plain_text", "content": subtitle });
     }
+    if let Some(img_key) = resolve_avatar_key(cfg, st.phase) {
+        hdr["icon"] = json!({
+            "tag": "custom_icon",
+            "img_key": img_key
+        });
+    }
     hdr
 }
 
+fn non_empty_opt(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn resolve_avatar_key(cfg: &CardConfig, phase: CardPhase) -> Option<&str> {
+    let working = non_empty_opt(cfg.avatar_working.as_deref());
+    let done = non_empty_opt(cfg.avatar_done.as_deref());
+    let stopped = non_empty_opt(cfg.avatar_stopped.as_deref());
+    let error = non_empty_opt(cfg.avatar_error.as_deref());
+    match phase {
+        CardPhase::Working => working.or(done),
+        CardPhase::Done => done.or(working),
+        CardPhase::Error => error.or(stopped).or(done).or(working),
+    }
+}
+
 fn build_compact_header_block(cfg: &CardConfig, st: &CardRenderState) -> Value {
-    let avatar_key = match st.phase {
-        CardPhase::Working => cfg.avatar_working.as_deref(),
-        CardPhase::Done => cfg.avatar_done.as_deref(),
-        CardPhase::Error => cfg
-            .avatar_error
-            .as_deref()
-            .or(cfg.avatar_stopped.as_deref()),
-    };
+    let avatar_key = resolve_avatar_key(cfg, st.phase);
 
     let (status_label, _) = status_badge(st);
     let status_color = match st.phase {
@@ -233,16 +249,20 @@ fn build_compact_header_block(cfg: &CardConfig, st: &CardRenderState) -> Value {
 
     let mut columns = Vec::new();
     if let Some(img_key) = avatar_key {
+        let sz = cfg.avatar_size.clamp(24, 128);
         columns.push(json!({
             "tag": "column",
             "width": "auto",
             "vertical_align": "center",
-            "padding": "6px 0px 6px 8px",
+            "padding": "4px 0px 4px 8px",
             "elements": [{
                 "tag": "img",
                 "img_key": img_key,
                 "alt": { "tag": "plain_text", "content": st.display_name },
-                "scale_type": "fit_horizontal",
+                "scale_type": "crop_center",
+                "size": format!("{sz}px {sz}px"),
+                "corner_radius": "8px",
+                "transparent": true,
                 "preview": false
             }]
         }));
@@ -322,7 +342,8 @@ fn build_steps_panel(cfg: &CardConfig, st: &CardRenderState) -> Value {
         if s.summary.is_empty() {
             lines.push(format!("{icon} **{}**{dur}", s.name));
         } else {
-            lines.push(format!("{icon} **{}** `{}`{dur}", s.name, s.summary));
+            let safe_summary = sanitize_inline_code(&s.summary);
+            lines.push(format!("{icon} **{}** `{safe_summary}`{dur}", s.name));
         }
     }
 
@@ -546,6 +567,71 @@ fn truncate_md(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn sanitize_inline_code(s: &str) -> String {
+    let collapsed: String = s
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' => ' ',
+            '`' => '\'',
+            _ => c,
+        })
+        .collect();
+    truncate_md(collapsed.trim(), 120)
+}
+
+/// Strips common Markdown markup so Feishu chat-list previews and push notifications
+/// display clean plain text instead of raw `**`, `` ` ``, `#`, or `[label](url)`.
+fn strip_markdown_for_summary(s: &str) -> String {
+    let mut lines = Vec::new();
+    for raw_line in s.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        // Strip leading heading markers / blockquote / list bullets
+        let mut line = trimmed.trim_start_matches('#').trim_start();
+        if let Some(rest) = line.strip_prefix("> ") {
+            line = rest.trim_start();
+        }
+        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            line = rest.trim_start();
+        }
+        if !line.is_empty() {
+            lines.push(strip_inline_markdown(line));
+        }
+    }
+    lines.join(" ")
+}
+
+fn strip_inline_markdown(s: &str) -> String {
+    // Convert markdown links `[label](url)` -> `label`
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_br) = s[i + 1..].find(']')
+        {
+            let after_br = i + 1 + close_br + 1;
+            if after_br < bytes.len()
+                && bytes[after_br] == b'('
+                && let Some(close_par) = s[after_br + 1..].find(')')
+            {
+                out.push_str(&s[i + 1..i + 1 + close_br]);
+                i = after_br + 1 + close_par + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +692,68 @@ mod tests {
         };
         let card = build_card_json(&cfg, &st, false);
         assert_eq!(card["header"]["template"], "turquoise");
+    }
+
+    #[test]
+    fn compact_avatar_uses_transparent_sized_crop_center_and_fallback() {
+        let cfg = CardConfig {
+            header_style: "compact".into(),
+            avatar_working: Some("img_work".into()),
+            avatar_done: Some("img_done".into()),
+            avatar_size: 64,
+            ..Default::default()
+        };
+        let mut st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Working,
+            body_markdown: "**Hello** `world` [docs](https://example.com)".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 0,
+            tokens: None,
+        };
+        let card = build_card_json(&cfg, &st, true);
+        let img = &card["body"]["elements"][0]["columns"][0]["elements"][0];
+        assert_eq!(img["img_key"], "img_work");
+        assert_eq!(img["transparent"], true);
+        assert_eq!(img["scale_type"], "crop_center");
+        assert_eq!(img["size"], "64px 64px");
+        assert_eq!(img["corner_radius"], "8px");
+
+        // Error without avatar_error falls back cleanly to avatar_done
+        st.phase = CardPhase::Error;
+        let err_card = build_card_json(&cfg, &st, false);
+        let err_img = &err_card["body"]["elements"][0]["columns"][0]["elements"][0];
+        assert_eq!(err_img["img_key"], "img_done");
+
+        // Done summary strips markdown markup
+        st.phase = CardPhase::Done;
+        let done_card = build_card_json(&cfg, &st, false);
+        assert_eq!(done_card["config"]["summary"]["content"], "Hello world docs");
+    }
+
+    #[test]
+    fn banner_header_attaches_custom_icon_when_avatar_configured() {
+        let cfg = CardConfig {
+            header_style: "banner".into(),
+            avatar_done: Some("img_banner_done".into()),
+            ..Default::default()
+        };
+        let st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: "ok".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 500,
+            tokens: None,
+        };
+        let card = build_card_json(&cfg, &st, false);
+        assert_eq!(card["header"]["icon"]["tag"], "custom_icon");
+        assert_eq!(card["header"]["icon"]["img_key"], "img_banner_done");
     }
 }

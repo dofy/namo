@@ -72,4 +72,6 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."
 # avatar_error = "img_v3_..."
+# Avatar display size in px (square, default 56; supports transparent PNG/GIF)
+# avatar_size = 56
 # footer_note = "Powered by Namo v2"

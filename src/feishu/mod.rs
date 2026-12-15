@@ -667,16 +667,27 @@ impl CardDelivery {
     ) {
         match self {
             Self::CardKit { card_id, seq } => {
-                *seq += 1;
                 let final_card = build_card_json(cfg, st, false);
-                let _ = api.update_cardkit_card(card_id, &final_card, *seq).await;
                 *seq += 1;
-                let _ = api.set_cardkit_streaming(card_id, false, *seq).await;
+                if let Err(e) = api.update_cardkit_card(card_id, &final_card, *seq).await {
+                    warn!(card_id = %card_id, "final CardKit update failed ({e}), retrying once");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    *seq += 1;
+                    if let Err(e2) = api.update_cardkit_card(card_id, &final_card, *seq).await {
+                        warn!(card_id = %card_id, "final CardKit update retry failed: {e2}");
+                    }
+                }
+                *seq += 1;
+                if let Err(e) = api.set_cardkit_streaming(card_id, false, *seq).await {
+                    warn!(card_id = %card_id, "failed to disable CardKit streaming mode: {e}");
+                }
             }
             Self::Patch { message_id } => {
                 let final_card = build_card_json(cfg, st, false);
-                if let Ok(c) = serde_json::to_string(&final_card) {
-                    let _ = api.patch_message(message_id, &c).await;
+                if let Ok(c) = serde_json::to_string(&final_card)
+                    && let Err(e) = api.patch_message(message_id, &c).await
+                {
+                    warn!(message_id = %message_id, "final interactive card patch failed: {e}");
                 }
             }
             Self::Plain => {

@@ -124,6 +124,9 @@ pub struct CardConfig {
     pub avatar_stopped: Option<String>,
     #[serde(default)]
     pub avatar_error: Option<String>,
+    /// Avatar display size in px (square, default 56; clamped to 24..=128)
+    #[serde(default = "default_avatar_size")]
+    pub avatar_size: u32,
     #[serde(default)]
     pub scene_working: Option<String>,
     #[serde(default)]
@@ -157,6 +160,7 @@ impl Default for CardConfig {
             avatar_done: None,
             avatar_stopped: None,
             avatar_error: None,
+            avatar_size: default_avatar_size(),
             scene_working: None,
             scene_done: None,
             scene_idle: None,
@@ -429,6 +433,9 @@ fn default_max_steps_preview() -> usize {
 }
 fn default_streaming_interval_ms() -> u64 {
     350
+}
+fn default_avatar_size() -> u32 {
+    56
 }
 
 #[cfg(test)]
