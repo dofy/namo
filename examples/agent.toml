@@ -16,6 +16,8 @@ warm_session = true
 extra_args = []
 # Max concurrent turns across different chats
 concurrency = 4
+# Max seconds per turn before timeout
+turn_timeout_secs = 600
 # Memory directory (relative to agent dir, pure Markdown files)
 memory_dir = "memory"
 
@@ -61,13 +63,7 @@ show_stats = true
 show_engine_badge = true
 # Streaming update throttle (ms)
 streaming_interval_ms = 350
-# Optional custom adaptive dual-mode colors (override default semantic palette)
-# [feishu.card.colors]
-# accent_light = "rgba(234, 118, 12, 1)"
-# accent_dark  = "rgba(255, 168, 52, 1)"
-# surface_light = "rgba(248, 249, 250, 1)"
-# surface_dark  = "rgba(255, 255, 255, 0.05)"
-# Optional custom avatar / scene image keys (uploaded via this bot's credentials)
+# Optional custom per-state avatar image keys (uploaded via `namo card upload-image`)
 # avatar_working = "img_v3_..."
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."
@@ -79,3 +75,14 @@ streaming_interval_ms = 350
 # avatar_scale = "fit"      # "fit" (default: proportional fit_horizontal, no cropping) | "crop" (fixed crop_center)
 # avatar_position = "left"  # "left" (default) | "right"
 # footer_note = "Powered by Namo v2"
+
+# Optional custom adaptive dual-mode colors (override default semantic palette; keep after `[feishu.card]` keys)
+# [feishu.card.colors]
+# accent_light    = "rgba(234, 118, 12, 1)"
+# accent_dark     = "rgba(255, 168, 52, 1)"
+# accent_bg_light = "rgba(234, 118, 12, 0.10)"
+# accent_bg_dark  = "rgba(255, 168, 52, 0.16)"
+# surface_light   = "rgba(248, 249, 250, 1)"
+# surface_dark    = "rgba(255, 255, 255, 0.05)"
+# muted_light     = "rgba(100, 110, 125, 1)"
+# muted_dark      = "rgba(158, 168, 182, 1)"
