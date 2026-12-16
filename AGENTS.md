@@ -19,7 +19,7 @@ cargo build --release
   - `stream_json.rs`: `agy` & `claude` stream-json NDJSON drivers
   - `codex.rs`: `codex exec --json` driver
   - `pty_acp.rs`: Generic PTY / oneshot CLI drivers (`opencode`, `gemini`, custom CLIs)
-  - `custom.rs`: OpenAI-compatible HTTP provider
+  - `custom.rs`: OpenAI-compatible HTTP provider with SSE and JSON response handling
 - `src/feishu/` — Pure-Rust Feishu Long Connection (`ws.rs` protobuf `pbbp2.Frame`), CardKit 2.0 / IM API (`api.rs`), adaptive Light/Dark configurable cards (`card.rs`), and channel runtime (`mod.rs`).
 - `src/triggers.rs` — Durable `wait` (timer, gh-ci, gh-run, http, file) and 5-field `cron` poller.
 - `src/spawn.rs` — Multi-agent orchestration (`spawn` with Git worktree + detached PTY, `ls`, `attach`, `steer`, `diff`, `pr`, `rm`).

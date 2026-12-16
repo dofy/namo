@@ -32,6 +32,7 @@ pub struct ResolvedEngine {
     pub model: Option<String>,
     pub url: Option<String>,
     pub api_key_env: Option<String>,
+    pub stream_options: bool,
     pub env: HashMap<String, String>,
 }
 
@@ -101,6 +102,14 @@ fn resolve_provider_spec(
         } else {
             builtin_engine(parent)?
         }
+    } else if spec.protocol.is_none()
+        && spec.command.is_none()
+        && spec.args.is_empty()
+        && let Some(builtin) = named_builtin_engine(name)
+    {
+        // A custom command or argument template may reuse a built-in name.
+        // Never inject a built-in CLI's permission flags into that command.
+        builtin
     } else {
         let protocol = parse_protocol(spec.protocol.as_deref().unwrap_or("oneshot"))?;
         ResolvedEngine {
@@ -112,6 +121,7 @@ fn resolve_provider_spec(
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }
     };
@@ -136,6 +146,9 @@ fn resolve_provider_spec(
     if let Some(k) = &spec.api_key_env {
         base.api_key_env = Some(k.clone());
     }
+    if let Some(enabled) = spec.stream_options {
+        base.stream_options = enabled;
+    }
     base.env.extend(spec.env.clone());
     Ok(base)
 }
@@ -152,9 +165,9 @@ fn parse_protocol(s: &str) -> Result<EngineProtocol> {
     }
 }
 
-pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
+fn named_builtin_engine(name: &str) -> Option<ResolvedEngine> {
     match name {
-        "agy" | "antigravity" => Ok(ResolvedEngine {
+        "agy" | "antigravity" => Some(ResolvedEngine {
             name: "agy".into(),
             protocol: EngineProtocol::AgyStreamJson,
             command: "agy".into(),
@@ -163,9 +176,10 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }),
-        "claude" | "claude-code" => Ok(ResolvedEngine {
+        "claude" | "claude-code" => Some(ResolvedEngine {
             name: "claude".into(),
             protocol: EngineProtocol::ClaudeStreamJson,
             command: "claude".into(),
@@ -174,9 +188,10 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }),
-        "codex" => Ok(ResolvedEngine {
+        "codex" => Some(ResolvedEngine {
             name: "codex".into(),
             protocol: EngineProtocol::CodexJson,
             command: "codex".into(),
@@ -185,9 +200,10 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }),
-        "opencode" => Ok(ResolvedEngine {
+        "opencode" => Some(ResolvedEngine {
             name: "opencode".into(),
             protocol: EngineProtocol::Oneshot,
             command: "opencode".into(),
@@ -196,9 +212,10 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }),
-        "gemini" => Ok(ResolvedEngine {
+        "gemini" => Some(ResolvedEngine {
             name: "gemini".into(),
             protocol: EngineProtocol::Oneshot,
             command: "gemini".into(),
@@ -207,28 +224,35 @@ pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
             model: None,
             url: None,
             api_key_env: None,
+            stream_options: true,
             env: HashMap::new(),
         }),
-        other => {
-            // Open fallback: allow running ANY locally installed binary directly as oneshot CLI
-            if which::which(other).is_ok() {
-                Ok(ResolvedEngine {
-                    name: other.to_string(),
-                    protocol: EngineProtocol::Oneshot,
-                    command: other.to_string(),
-                    args: vec!["{prompt}".into()],
-                    extra_args: Vec::new(),
-                    model: None,
-                    url: None,
-                    api_key_env: None,
-                    env: HashMap::new(),
-                })
-            } else {
-                bail!(
-                    "unknown engine `{other}` (not built-in, not in ~/.namo/providers.toml, and not in PATH)"
-                )
-            }
-        }
+        _ => None,
+    }
+}
+
+pub fn builtin_engine(name: &str) -> Result<ResolvedEngine> {
+    if let Some(engine) = named_builtin_engine(name) {
+        return Ok(engine);
+    }
+    // Open fallback: allow running ANY locally installed binary directly as oneshot CLI
+    if which::which(name).is_ok() {
+        Ok(ResolvedEngine {
+            name: name.to_string(),
+            protocol: EngineProtocol::Oneshot,
+            command: name.to_string(),
+            args: vec!["{prompt}".into()],
+            extra_args: Vec::new(),
+            model: None,
+            url: None,
+            api_key_env: None,
+            stream_options: true,
+            env: HashMap::new(),
+        })
+    } else {
+        bail!(
+            "unknown engine `{name}` (not built-in, not in ~/.namo/providers.toml, and not in PATH)"
+        )
     }
 }
 
@@ -269,5 +293,62 @@ pub fn compose_prompt(system_prompt: Option<&str>, user_prompt: &str, has_sessio
             format!("<system_instructions>\n{}\n</system_instructions>\n\n{}", sys.trim(), user_prompt)
         }
         _ => user_prompt.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_override_inherits_builtin_protocol_when_omitted() {
+        let providers: ProvidersFile = toml::from_str(
+            r#"
+[providers.claude]
+model = "test-model"
+
+[providers.fast]
+extends = "claude"
+
+[providers.opencode]
+protocol = "pty"
+command = "opencode"
+args = ["run", "{prompt}"]
+
+[providers.custom]
+command = "custom-cli"
+"#,
+        )
+        .unwrap();
+
+        let fast = resolve_engine("fast", &providers).unwrap();
+        assert_eq!(fast.protocol, EngineProtocol::ClaudeStreamJson);
+        assert_eq!(fast.command, "claude");
+        assert_eq!(fast.model.as_deref(), Some("test-model"));
+
+        let opencode = resolve_engine("opencode", &providers).unwrap();
+        assert_eq!(opencode.protocol, EngineProtocol::Pty);
+        let custom = resolve_engine("custom", &providers).unwrap();
+        assert_eq!(custom.protocol, EngineProtocol::Oneshot);
+    }
+
+    #[test]
+    fn custom_invocations_named_like_builtins_stay_oneshot() {
+        let providers: ProvidersFile = toml::from_str(
+            r#"
+[providers.codex]
+command = "custom-agent"
+
+[providers.agy]
+args = ["custom", "{prompt}"]
+"#,
+        )
+        .unwrap();
+        let custom = resolve_engine("codex", &providers).unwrap();
+        assert_eq!(custom.protocol, EngineProtocol::Oneshot);
+        assert_eq!(custom.command, "custom-agent");
+        let templated = resolve_engine("agy", &providers).unwrap();
+        assert_eq!(templated.protocol, EngineProtocol::Oneshot);
+        assert_eq!(templated.args, ["custom", "{prompt}"]);
     }
 }

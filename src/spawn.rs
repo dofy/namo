@@ -8,13 +8,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::thread;
 
-use crate::config::{load_providers, namo_home};
+use crate::config::{ProvidersFile, load_providers, namo_home};
 use crate::db::{SpawnRecord, Store};
 use crate::engine::{self, EngineProtocol};
 
 pub fn open_global_spawn_store() -> Result<Store> {
     let db = namo_home()?.join("spawns.db");
     Store::open(&db)
+}
+
+fn resolve_spawn_engine(
+    engine_name: &str,
+    providers: &ProvidersFile,
+) -> Result<engine::ResolvedEngine> {
+    let resolved = engine::resolve_engine(engine_name, providers)?;
+    if resolved.protocol == EngineProtocol::Http {
+        bail!(
+            "engine `{}` uses HTTP inference and does not support PTY `namo spawn` (use `namo run {} -- \"...\"` or `namo chat --engine {}` instead)",
+            resolved.name,
+            resolved.name,
+            resolved.name
+        );
+    }
+    Ok(resolved)
 }
 
 pub fn create_spawn(
@@ -24,19 +40,31 @@ pub fn create_spawn(
     branch: Option<&str>,
     prompt: &str,
 ) -> Result<SpawnRecord> {
-    let store = open_global_spawn_store()?;
     let providers = load_providers().unwrap_or_default();
-    let resolved = engine::resolve_engine(engine_name, &providers)?;
+    let home = namo_home()?;
+    create_spawn_in_home(engine_name, repo_dir, use_worktree, branch, prompt, &providers, &home)
+}
 
+fn create_spawn_in_home(
+    engine_name: &str,
+    repo_dir: &Path,
+    use_worktree: bool,
+    branch: Option<&str>,
+    prompt: &str,
+    providers: &ProvidersFile,
+    home: &Path,
+) -> Result<SpawnRecord> {
+    let resolved = resolve_spawn_engine(engine_name, providers)?;
+    let store = Store::open(&home.join("spawns.db"))?;
     let repo_abs = repo_dir
         .canonicalize()
         .with_context(|| format!("repo path does not exist: {}", repo_dir.display()))?;
     let id = format!("s_{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let spawn_dir = namo_home()?.join("spawns").join(&id);
+    let spawn_dir = home.join("spawns").join(&id);
     fs::create_dir_all(&spawn_dir)?;
 
     let (worktree_dir, effective_branch) = if use_worktree {
-        let wt_root = namo_home()?.join("worktrees");
+        let wt_root = home.join("worktrees");
         fs::create_dir_all(&wt_root)?;
         let wt_path = wt_root.join(&id);
         let br = branch
@@ -93,7 +121,7 @@ pub fn run_spawn_worker(id: &str) -> Result<()> {
         .get_spawn(id)?
         .with_context(|| format!("spawn session `{id}` not found"))?;
     let providers = load_providers().unwrap_or_default();
-    let resolved = engine::resolve_engine(&rec.engine, &providers)?;
+    let resolved = resolve_spawn_engine(&rec.engine, &providers)?;
     let workdir = rec
         .worktree_dir
         .as_deref()
@@ -428,5 +456,48 @@ fn pid_is_alive(pid: i64) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_http_providers_before_creating_local_state() {
+        let providers: ProvidersFile = toml::from_str(
+            r#"
+[providers.gateway]
+protocol = "http"
+url = "https://example.org/v1/chat/completions"
+model = "test-model"
+
+[providers.alias]
+extends = "gateway"
+"#,
+        )
+        .unwrap();
+        let tmp_home = tempfile::tempdir().unwrap();
+        let tmp_repo = tempfile::tempdir().unwrap();
+
+        for name in ["gateway", "alias"] {
+            let err = create_spawn_in_home(
+                name,
+                tmp_repo.path(),
+                true,
+                None,
+                "hello",
+                &providers,
+                tmp_home.path(),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("does not support PTY `namo spawn`"));
+            assert!(msg.contains(&format!("namo run {name}")));
+        }
+
+        assert!(!tmp_home.path().join("spawns.db").exists());
+        assert!(!tmp_home.path().join("spawns").exists());
+        assert!(!tmp_home.path().join("worktrees").exists());
     }
 }

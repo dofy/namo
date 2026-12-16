@@ -230,6 +230,9 @@ pub struct ProviderSpec {
     pub url: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// HTTP only. Set to false to omit stream_options while keeping streaming enabled.
+    #[serde(default)]
+    pub stream_options: Option<bool>,
     #[serde(default)]
     pub env: HashMap<String, String>,
 }

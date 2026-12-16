@@ -2,9 +2,10 @@ use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
 
-use crate::config::{AgentBundle, load_providers, resolve_agent_dir};
+use crate::config::{AgentBundle, ProvidersFile, load_providers, resolve_agent_dir};
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
+use crate::engine::{self, EngineProtocol};
 use crate::feishu::api::FeishuApi;
 use crate::secrets::EnvStore;
 
@@ -41,6 +42,10 @@ pub struct AgentProbe {
 
 pub fn probe_engines() -> Vec<EngineProbe> {
     let providers = load_providers().unwrap_or_default();
+    probe_engines_with_providers(&providers)
+}
+
+fn probe_engines_with_providers(providers: &ProvidersFile) -> Vec<EngineProbe> {
     let mut engine_names = vec!["agy", "claude", "codex", "opencode", "gemini"]
         .into_iter()
         .map(String::from)
@@ -53,26 +58,40 @@ pub fn probe_engines() -> Vec<EngineProbe> {
 
     engine_names
         .into_iter()
-        .map(|name| {
-            let cmd = providers
-                .providers
-                .get(&name)
-                .and_then(|p| p.command.clone())
-                .unwrap_or_else(|| name.clone());
-            match which::which(&cmd) {
-                Ok(p) => EngineProbe {
-                    name,
-                    ok: true,
-                    path: Some(p.display().to_string()),
-                },
-                Err(_) => EngineProbe {
-                    name,
-                    ok: false,
-                    path: None,
-                },
-            }
-        })
+        .map(|name| probe_single_engine(&name, providers))
         .collect()
+}
+
+fn probe_single_engine(name: &str, providers: &ProvidersFile) -> EngineProbe {
+    let mut probe = EngineProbe {
+        name: name.to_string(),
+        ok: false,
+        path: None,
+    };
+    let Ok(resolved) = engine::resolve_engine(name, providers) else {
+        probe.path = Some("invalid provider configuration".into());
+        return probe;
+    };
+    if resolved.protocol == EngineProtocol::Http {
+        // Check configuration only. Never print credentials, paths or query strings.
+        let endpoint = resolved
+            .url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok());
+        if let Some(url) = endpoint.filter(|u| matches!(u.scheme(), "http" | "https")) {
+            probe.ok = true;
+            probe.path = Some(format!(
+                "{} (configured)",
+                url.origin().ascii_serialization()
+            ));
+        } else {
+            probe.path = Some("missing or invalid HTTP URL".into());
+        }
+    } else if let Ok(path) = which::which(&resolved.command) {
+        probe.ok = true;
+        probe.path = Some(path.display().to_string());
+    }
+    probe
 }
 
 pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
@@ -212,4 +231,38 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_resolved_http_providers_without_exposing_private_url_parts() {
+        let providers: ProvidersFile = toml::from_str(
+            r#"
+[providers.gateway]
+protocol = "http"
+url = "https://example.org/private/v1/chat/completions?trace=1"
+model = "test-model"
+
+[providers.alias]
+extends = "gateway"
+
+[providers.invalid]
+protocol = "http"
+url = "file:///tmp/invalid"
+"#,
+        )
+        .unwrap();
+
+        let probes = probe_engines_with_providers(&providers);
+        let alias = probes.iter().find(|p| p.name == "alias").unwrap();
+        assert!(alias.ok);
+        assert_eq!(
+            alias.path.as_deref(),
+            Some("https://example.org (configured)")
+        );
+        assert!(!probes.iter().find(|p| p.name == "invalid").unwrap().ok);
+    }
 }

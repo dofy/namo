@@ -171,12 +171,21 @@ protocol = "pty"              # stream-json | codex | pty | oneshot | http
 command = "opencode"
 args = ["run", "{prompt}"]
 
-[providers.local-ollama]
+[providers.gateway]
 protocol = "http"
-url = "http://127.0.0.1:11434/v1/chat/completions"
-model = "qwen2.5-coder:32b"
-api_key_env = "OLLAMA_API_KEY"
+url = "https://example.org/v1/chat/completions"
+model = "your-model"
+api_key_env = "GATEWAY_API_KEY"
+# stream_options = false       # Omit usage options while keeping streaming enabled
 ```
+
+Overriding only the `model` of a built-in engine preserves its protocol. Use `extends` for an alias such as `claude-fast` above. A provider with an explicit `command` or `args` and no `protocol` or `extends` still runs as a generic `oneshot` command, even if its name matches a built-in engine.
+
+**HTTP gateway compatibility**
+
+- Replace the example URL and model, then use `namo run gateway -- "hello"` or `namo chat --engine gateway`. HTTP providers support streaming SSE and regular JSON responses. `namo doctor` checks the endpoint configuration without sending a model request. `namo spawn` requires a terminal command.
+- By default, Namo sends `stream: true` and `stream_options.include_usage: true`. If the gateway returns HTTP 400 or 422 and its error identifies `stream_options` or `include_usage`, Namo retries once without `stream_options`, keeping streaming enabled. Other errors and failures after streaming begins do not trigger a retry.
+- Set `stream_options = false` on a provider to omit the field from the first request. This avoids the failed attempt on known incompatible gateways and works with gateways that omit the parameter name from errors. Aliases inherit this setting via `extends`. Token counts are unavailable if the gateway omits usage data.
 
 ---
 
