@@ -16,7 +16,7 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 - **Pure CLI + Config Files (Zero Web UI)**: One folder (`agent.toml` + `agent.md` + `memory/`) defines an agent. Save to hot-reload live without restarting WebSockets.
 - **Open Multi-Engine Harness**: First-class streaming for `agy`, `claude`, and `codex`, plus generic `pty` / `oneshot` CLIs (`opencode`, `gemini`, any binary) and OpenAI-compatible `http` endpoints via `~/.namo/providers.toml`. Reuses your native local environment and skills.
-- **Adaptive Light/Dark Feishu CardKit 2.0**: Default `theme = "auto"` uses Feishu Card 2.0's native surface and dual-mode `{ light_mode, dark_mode }` tokens to seamlessly follow Feishu's Light and Dark modes, with full `[feishu.card]` customization.
+- **Adaptive Light/Dark Feishu CardKit 2.0**: Default `theme = "auto"` follows Feishu Light/Dark modes seamlessly, with content-adaptive card width (`width_mode = "auto"`), automatic Markdown-to-native Feishu `table` column-width adaptation, and flexible `[feishu.card]` avatar & color customization.
 - **Single-Process Daemon**: `namo up` runs pure-Rust Feishu WebSocket (`pbbp2` protobuf), CardKit streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
 - **Multi-Agent Orchestration**: `namo run` for instant cross-engine calls; `namo spawn --worktree` for parallel isolated Git worktree + detached PTY coding sessions.
 
@@ -28,7 +28,7 @@ Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine 
 
 ## Feishu Card Preview
 
-Adaptive Light/Dark CardKit 2.0 cards with per-state transparent avatars (`working` / `done` / `error`), live thinking & collapsible tool steps, and graceful shutdown notices:
+Adaptive Light/Dark CardKit 2.0 cards with per-state transparent PNG/GIF avatars (`left` or `right`, square or 16:9 proportional scaling), content-adaptive card & native table widths, live thinking & collapsible tool steps, and graceful shutdown notices:
 
 ![Namo Feishu CardKit 2.0 Typical States Preview](assets/feishu-cards-preview.en.png)
 
@@ -111,6 +111,7 @@ persona = "agent.md"
 engine = "agy"                # agy | claude | codex | opencode | gemini | custom provider
 # model = "kaon/claude-opus-5-5"
 # workdir = "~/Works/Seven"
+# extra_args = []             # Extra CLI flags forwarded to the engine
 concurrency = 4
 turn_timeout_secs = 600
 memory_dir = "memory"
@@ -133,7 +134,7 @@ mode = "streaming"            # streaming (CardKit 2.0) | patch | plain
 theme = "auto"                # auto (adapts to Feishu Light/Dark!) | light | dark
 accent = "orange"             # blue|indigo|purple|violet|turquoise|green|orange|yellow|red|carmine|grey|wathet
 header_style = "compact"      # banner | compact | minimal | none
-width_mode = "default"        # default (<=600px) | compact (400px) | fill
+width_mode = "auto"           # auto (adapts to content) | default (<=600px, code default) | compact (400px) | fill
 header_template_working = "orange"
 header_template_done = "green"
 header_template_error = "red"
@@ -146,17 +147,32 @@ show_engine_badge = true
 streaming_interval_ms = 350
 # avatar_working = "img_v3_..."  # Upload via `namo card upload-image` (supports transparent PNG/GIF)
 # avatar_done = "img_v3_..."
+# avatar_stopped = "img_v3_..."  # Fallback avatar when avatar_error is unset
 # avatar_error = "img_v3_..."
-# avatar_size = 56               # Display size in px (default 56; 24..=128)
+# avatar_size = 56               # Base width in px (default 56; clamped to 24..=200)
+# avatar_width = 112             # Optional explicit width for wide/16:9 images (capped at 120px on compact cards)
+# avatar_height = 56             # Optional explicit height (forces fixed WxH crop_center box)
+# avatar_scale = "fit"           # fit (default: proportional fit_horizontal, no cropping) | crop (fixed crop_center)
+# avatar_position = "left"       # left (default) | right (stays single-row on narrow/mobile cards)
 # footer_note = "Namo v2"
 
-# Optional custom Light/Dark RGBA overrides
+# Optional custom Light/Dark RGBA overrides (must stay after all `[feishu.card]` keys)
 # [feishu.card.colors]
-# accent_light  = "rgba(234, 118, 12, 1)"
-# accent_dark   = "rgba(255, 168, 52, 1)"
-# surface_light = "rgba(31, 35, 41, 0.04)"
-# surface_dark  = "rgba(255, 255, 255, 0.06)"
+# accent_light    = "rgba(234, 118, 12, 1)"
+# accent_dark     = "rgba(255, 168, 52, 1)"
+# accent_bg_light = "rgba(234, 118, 12, 0.10)"
+# accent_bg_dark  = "rgba(255, 168, 52, 0.16)"
+# surface_light   = "rgba(31, 35, 41, 0.04)"
+# surface_dark    = "rgba(255, 255, 255, 0.06)"
+# muted_light     = "rgba(100, 110, 125, 1)"
+# muted_dark      = "rgba(158, 168, 182, 1)"
 ```
+
+**Adaptive Card Width & Native Tables**
+
+- `width_mode = "auto"` picks `compact` (400px) for short finished replies, `default` (≤600px) for medium replies and streaming start, and `fill` (full width) for Markdown tables, wide/multi-line code blocks, or long reports (widening mid-stream as soon as wide content appears).
+- On finished cards, Markdown tables are automatically converted into native Feishu Card 2.0 `table` components (up to 5 per card): 2–5 column tables receive content-proportional percentage widths (`row_height: "auto"`, `lark_md` formatting, alignment preserved), and 6+ column tables use `width: "auto"` for smooth horizontal scrolling.
+- `avatar_scale = "fit"` (default) uses `fit_horizontal` inside a fixed-width column so square and wide (e.g. 16:9) animated GIFs/PNGs scale proportionally without cropping; `avatar_position = "right"` keeps a single-row header (`flex_mode: "none"`) even on 400px/mobile cards.
 
 ### 3. Open Provider Registry (`~/.namo/providers.toml`)
 Add any CLI, PTY agent, or OpenAI-compatible HTTP model without modifying code ([examples/providers.toml](examples/providers.toml)):
@@ -165,6 +181,8 @@ Add any CLI, PTY agent, or OpenAI-compatible HTTP model without modifying code (
 [providers.claude-fast]
 extends = "claude"
 model = "claude-sonnet-4-5"
+# extra_args = ["--permission-mode", "bypassPermissions"]
+# env = { ANTHROPIC_BASE_URL = "https://..." }
 
 [providers.opencode]
 protocol = "pty"              # stream-json | codex | pty | oneshot | http

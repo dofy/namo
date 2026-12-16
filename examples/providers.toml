@@ -15,6 +15,7 @@ args = ["-p", "{prompt}"]
 extends = "claude"
 model = "claude-sonnet-4-5"
 extra_args = ["--permission-mode", "bypassPermissions"]
+# env = { ANTHROPIC_BASE_URL = "https://..." }
 
 # Example: OpenAI-compatible HTTP provider for namo run / namo chat
 # [providers.gateway]

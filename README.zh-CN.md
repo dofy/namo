@@ -16,7 +16,7 @@
 
 - **纯 CLI + 配置文件（零 Web UI）**：一个目录（`agent.toml` + `agent.md` + `memory/`）就是一个 Agent，改完保存自动热重载，不断线、不重启。
 - **开放式多引擎底座**：内置 `agy`、`claude`、`codex` 流式驱动，同时通过 `~/.namo/providers.toml` 支持任意 `pty` / `oneshot` CLI（`opencode`、`gemini` 或任何命令）以及 OpenAI 兼容 `http` 模型。直接复用你本机原生环境与 Skills。
-- **自适应 Light/Dark 飞书 CardKit 2.0**：默认 `theme = "auto"`，采用飞书 Card 2.0 原生表面与 `{ light_mode, dark_mode }` 双态语义 Token，自动跟随飞书浅色/深色模式，提供完整 `[feishu.card]` 自定义项。
+- **自适应 Light/Dark 飞书 CardKit 2.0**：默认 `theme = "auto"` 自动跟随飞书浅色/深色模式，支持按内容特征自适应卡片宽度（`width_mode = "auto"`）、Markdown 表格自动转原生自适应列宽 `table` 组件，以及完整的 `[feishu.card]` 头像布局与双态配色自定义。
 - **单进程全功能守护**：`namo up` 单个 ~7.4 MB 原生进程跑完纯 Rust 飞书长连接（`pbbp2` protobuf）、CardKit 流式渲染、附件自动下载、Unix IPC、配置热重载以及 SQLite 持久化 `wait` / `cron` 触发器。
 - **多 Agent 并行编排**：`namo run` 随时单次跨引擎调用；`namo spawn --worktree` 隔离分支 + 后台 PTY 并行开发。
 
@@ -28,7 +28,7 @@
 
 ## 飞书卡片预览
 
-自适应浅色/深色 CardKit 2.0 卡片：支持按状态切换透明 PNG/GIF 头像（处理中 / 已完成 / 出错）、实时思考摘要、可折叠执行步骤面板与优雅重启中断提示：
+自适应浅色/深色 CardKit 2.0 卡片：支持按状态切换透明 PNG/GIF 头像（左右位置可调、支持方图与 16:9 横图等比缩放不裁剪）、按内容自适应卡片与原生表格列宽、实时思考摘要、可折叠执行步骤面板与优雅重启中断提示：
 
 ![Namo 飞书卡片典型状态预览](assets/feishu-cards-preview.png)
 
@@ -111,6 +111,7 @@ persona = "agent.md"
 engine = "agy"                # agy | claude | codex | opencode | gemini | 自定义 provider
 # model = "kaon/claude-opus-5-5"
 # workdir = "~/Works/Seven"
+# extra_args = []             # 透传给底层引擎的额外 CLI 参数
 concurrency = 4
 turn_timeout_secs = 600
 memory_dir = "memory"
@@ -133,7 +134,7 @@ mode = "streaming"            # streaming（CardKit 2.0 流式）| patch | plain
 theme = "auto"                # auto（自动适配飞书浅色/深色）| light | dark
 accent = "orange"             # blue|indigo|purple|violet|turquoise|green|orange|yellow|red|carmine|grey|wathet
 header_style = "compact"      # banner | compact | minimal | none
-width_mode = "default"        # default（≤600px）| compact（400px）| fill（撑满）
+width_mode = "auto"           # auto（按内容自适应）| default（≤600px，未配时默认）| compact（400px）| fill（撑满）
 header_template_working = "orange"
 header_template_done = "green"
 header_template_error = "red"
@@ -146,17 +147,32 @@ show_engine_badge = true
 streaming_interval_ms = 350
 # avatar_working = "img_v3_..."  # 用 `namo card upload-image` 上传获取（支持透明 PNG/GIF）
 # avatar_done = "img_v3_..."
+# avatar_stopped = "img_v3_..."  # 未配置 avatar_error 时的回退头像
 # avatar_error = "img_v3_..."
-# avatar_size = 56               # 头像显示尺寸（px，默认 56，范围 24..=128）
+# avatar_size = 56               # 基础宽度（px，默认 56，范围 24..=200）
+# avatar_width = 112             # 可选：宽图/16:9 显式宽度（compact 窄卡片自动上限收敛到 120px）
+# avatar_height = 56             # 可选：显式高度（设置后自动按固定 WxH 使用 crop_center 裁剪）
+# avatar_scale = "fit"           # fit（默认：fit_horizontal 等比缩放不裁剪）| crop（固定尺寸居中裁剪）
+# avatar_position = "left"       # left（默认）| right（窄卡片/移动端保持同行不折行）
 # footer_note = "Namo v2"
 
-# 可选：自定义浅色 / 深色双态 RGBA 配色
+# 可选：自定义浅色 / 深色双态 RGBA 配色（需放在 `[feishu.card]` 所有字段之后）
 # [feishu.card.colors]
-# accent_light  = "rgba(234, 118, 12, 1)"
-# accent_dark   = "rgba(255, 168, 52, 1)"
-# surface_light = "rgba(31, 35, 41, 0.04)"
-# surface_dark  = "rgba(255, 255, 255, 0.06)"
+# accent_light    = "rgba(234, 118, 12, 1)"
+# accent_dark     = "rgba(255, 168, 52, 1)"
+# accent_bg_light = "rgba(234, 118, 12, 0.10)"
+# accent_bg_dark  = "rgba(255, 168, 52, 0.16)"
+# surface_light   = "rgba(31, 35, 41, 0.04)"
+# surface_dark    = "rgba(255, 255, 255, 0.06)"
+# muted_light     = "rgba(100, 110, 125, 1)"
+# muted_dark      = "rgba(158, 168, 182, 1)"
 ```
+
+**卡片宽度自适应与原生表格**
+
+- `width_mode = "auto"` 会根据内容特征自动选择宽度：简短已完成回复用 `compact`（400px），中等回复与流式初始用 `default`（≤600px），检测到 Markdown 表格、宽/多行代码块或长回复时自动切为 `fill` 全宽（流式过程中出现宽内容也会即时扩宽）。
+- 回复完成后，Markdown 表格会自动转换为飞书原生 Card 2.0 `table` 组件（单卡最多 5 个）：2–5 列表格按各列实际视觉宽度动态分配百分比列宽（`row_height: "auto"` 自动换行、保留 `lark_md` 与对齐方式），6 列及以上自动切 `width: "auto"` 支持横滑。
+- `avatar_scale = "fit"`（默认）通过固定列宽 + `fit_horizontal` 实现等比缩放不裁剪，无论是 1:1 头像还是 16:9 宽幅动图都清晰完整；配合 `avatar_position = "right"` 在 400px 窄卡与移动端下也能保持单行整齐排布。
 
 ### 3. 开放式引擎注册表（`~/.namo/providers.toml`）
 无需改源码即可扩展或接入任意 CLI、PTY 或 OpenAI 兼容 HTTP 模型（示例见 [examples/providers.toml](examples/providers.toml)）：
@@ -165,6 +181,8 @@ streaming_interval_ms = 350
 [providers.claude-fast]
 extends = "claude"
 model = "claude-sonnet-4-5"
+# extra_args = ["--permission-mode", "bypassPermissions"]
+# env = { ANTHROPIC_BASE_URL = "https://..." }
 
 [providers.opencode]
 protocol = "pty"              # stream-json | codex | pty | oneshot | http
