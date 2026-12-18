@@ -599,6 +599,7 @@ fn auto_width_mode(cfg: &CardConfig, st: &CardRenderState) -> &'static str {
         && (!cfg.collapse_steps || st.phase == CardPhase::Working);
     if st.phase != CardPhase::Working
         && !body.contains("```")
+        && !has_feishu_image(body)
         && visual_len <= 120
         && non_empty_lines <= 3
         && !steps_expanded
@@ -615,22 +616,423 @@ struct ParsedTable {
 }
 
 const MAX_NATIVE_TABLES: usize = 5;
+const MAX_NATIVE_IMAGES: usize = 10;
+
+/// Returns true when `target` looks like a valid Feishu `img_key` (e.g. `img_v3_...`).
+pub fn is_feishu_image_key(target: &str) -> bool {
+    let t = target.trim();
+    t.starts_with("img_")
+        && t.len() >= 8
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Parses a Markdown image `![alt](dest "optional title")` starting at byte offset `start`.
+/// Returns `(alt, destination, end_byte_offset)` if a complete image token is found on the same line.
+pub fn parse_markdown_image_at(s: &str, start: usize) -> Option<(String, String, usize)> {
+    let bytes = s.as_bytes();
+    if start + 1 >= bytes.len() || bytes[start] != b'!' || bytes[start + 1] != b'[' {
+        return None;
+    }
+    parse_markdown_link_at(s, start + 1)
+}
+
+/// Parses a Markdown link `[label](dest "optional title")` starting at byte offset `start` (`[`).
+/// Returns `(label, destination, end_byte_offset)` if a complete token is found on the same line.
+pub fn parse_markdown_link_at(s: &str, start: usize) -> Option<(String, String, usize)> {
+    let bytes = s.as_bytes();
+    if start + 3 >= bytes.len() || bytes[start] != b'[' {
+        return None;
+    }
+
+    // Parse `[label]` on the same line, allowing `\]` escapes and nested `[...]`.
+    let mut i = start + 1;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 {
+        return None;
+    }
+    let label = s[start + 1..i].to_string();
+    let paren_open = i + 1;
+    if paren_open >= bytes.len() || bytes[paren_open] != b'(' {
+        return None;
+    }
+
+    // Parse `(dest ...)` on the same line, preserving balanced nested parens like `photo(1).png`.
+    let mut j = paren_open + 1;
+    let mut paren_depth = 1usize;
+    let mut in_angle = false;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\n' | b'\r' => return None,
+            b'\\' if !in_angle && j + 1 < bytes.len() => j += 2,
+            b'<' if !in_angle && s[paren_open + 1..j].trim().is_empty() => {
+                in_angle = true;
+                j += 1;
+            }
+            b'>' if in_angle => {
+                in_angle = false;
+                j += 1;
+            }
+            b'(' if !in_angle => {
+                paren_depth += 1;
+                j += 1;
+            }
+            b')' if !in_angle => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+
+    let raw_inner = s[paren_open + 1..j].trim();
+    if raw_inner.is_empty() {
+        return None;
+    }
+    let dest = extract_markdown_image_destination(raw_inner)?;
+    Some((label, dest.to_string(), j + 1))
+}
+
+fn extract_markdown_image_destination(raw_inner: &str) -> Option<&str> {
+    if let Some(after_lt) = raw_inner.strip_prefix('<') {
+        let end_gt = after_lt.find('>')?;
+        let dest = after_lt[..end_gt].trim();
+        return (!dest.is_empty()).then_some(dest);
+    }
+
+    // Strip optional trailing Markdown title `"..."` or `'...'` separated by whitespace.
+    for quote in ['"', '\''] {
+        if let Some(without_end) = raw_inner.strip_suffix(quote)
+            && let Some(open_q) = without_end.rfind(quote)
+        {
+            let before = &without_end[..open_q];
+            if before.ends_with(|c: char| c.is_ascii_whitespace()) {
+                let dest = before.trim();
+                if !dest.is_empty() {
+                    return Some(dest);
+                }
+            }
+        }
+    }
+
+    let dest = raw_inner.trim();
+    (!dest.is_empty()).then_some(dest)
+}
+
+/// Formats a safe, non-failing Feishu Markdown fallback when an image target is not a valid
+/// Feishu `img_key` (e.g. remote URL, data URI during streaming, missing file, or upload failure).
+pub fn format_non_feishu_image_fallback(alt: &str, dest: &str) -> String {
+    let trimmed_dest = dest.trim();
+    let trimmed_alt = alt.trim();
+    if trimmed_dest.len() >= 11 && trimmed_dest[..11].eq_ignore_ascii_case("data:image/") {
+        return if trimmed_alt.is_empty() {
+            "🖼 图片".to_string()
+        } else {
+            format!("🖼 {trimmed_alt}")
+        };
+    }
+    if trimmed_dest.starts_with("http://") || trimmed_dest.starts_with("https://") {
+        let label = if trimmed_alt.is_empty() {
+            "图片链接".to_string()
+        } else {
+            format!("🖼 {trimmed_alt}")
+        };
+        return format!("[{label}]({trimmed_dest})");
+    }
+    if !trimmed_alt.is_empty() {
+        format!("🖼 {trimmed_alt}")
+    } else {
+        format!("🖼 {}", format_inline_code(trimmed_dest))
+    }
+}
+
+/// Rewrites every Markdown non-image link `[label](dest)` outside fenced code blocks and inline
+/// code spans. `standalone` is true when the link is the sole non-whitespace token on its line.
+pub fn rewrite_markdown_links<F>(md: &str, mut rewrite: F) -> String
+where
+    F: FnMut(&str, &str, bool) -> Option<String>,
+{
+    let mut out = String::with_capacity(md.len());
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut first = true;
+
+    for line in md.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(line);
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            in_fence = Some(fence);
+            out.push_str(line);
+            continue;
+        }
+
+        let trimmed_all = line.trim();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                let fence = &line[i..i + ticks];
+                if let Some(rel_end) = line[i + ticks..].find(fence) {
+                    let end = i + ticks + rel_end + ticks;
+                    out.push_str(&line[i..end]);
+                    i = end;
+                    continue;
+                }
+                out.push_str(fence);
+                i += ticks;
+                continue;
+            }
+
+            // Skip Markdown images `![alt](dest)` intact
+            if bytes[i] == b'!'
+                && let Some((_, _, end)) = parse_markdown_image_at(line, i)
+            {
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+
+            if bytes[i] == b'['
+                && let Some((label, dest, end)) = parse_markdown_link_at(line, i)
+            {
+                let standalone = &line[i..end] == trimmed_all;
+                if let Some(replacement) = rewrite(&label, &dest, standalone) {
+                    out.push_str(&replacement);
+                } else {
+                    out.push_str(&line[i..end]);
+                }
+                i = end;
+                continue;
+            }
+
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Rewrites every Markdown image outside fenced code blocks and inline code spans using `rewrite`.
+pub fn rewrite_markdown_images<F>(md: &str, mut rewrite: F) -> String
+where
+    F: FnMut(&str, &str) -> String,
+{
+    let mut out = String::with_capacity(md.len());
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut first = true;
+
+    for line in md.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(line);
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            in_fence = Some(fence);
+            out.push_str(line);
+            continue;
+        }
+
+        rewrite_line_markdown_images(line, &mut rewrite, &mut out);
+    }
+    out
+}
+
+fn rewrite_line_markdown_images<F>(line: &str, rewrite: &mut F, out: &mut String)
+where
+    F: FnMut(&str, &str) -> String,
+{
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Preserve inline code spans verbatim
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let fence = &line[i..i + ticks];
+            if let Some(rel_end) = line[i + ticks..].find(fence) {
+                let end = i + ticks + rel_end + ticks;
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(fence);
+            i += ticks;
+            continue;
+        }
+
+        if bytes[i] == b'!'
+            && let Some((alt, dest, end)) = parse_markdown_image_at(line, i)
+        {
+            out.push_str(&rewrite(&alt, &dest));
+            i = end;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn parse_opening_fence(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(trimmed: &str, fence_ch: u8, fence_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+/// Ensures Feishu CardKit 2.0 / `post` Markdown never contains non-`img_` image keys
+/// (which Feishu rejects with `code=200570` or renders as `<Image data error>`), and
+/// trims any unclosed streaming `![...](data:image/...` base64 tails.
+pub fn sanitize_card_markdown_for_feishu(md: &str) -> String {
+    let rewritten = rewrite_markdown_images(md, |alt, dest| {
+        if is_feishu_image_key(dest) {
+            format!("![{alt}]({dest})")
+        } else {
+            format_non_feishu_image_fallback(alt, dest)
+        }
+    });
+    if !rewritten.contains("](data:image/") {
+        return rewritten;
+    }
+    let mut out = String::with_capacity(rewritten.len());
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut first = true;
+    for line in rewritten.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let trimmed = line.trim_start();
+        if let Some((fc, fl)) = in_fence {
+            out.push_str(line);
+            if is_closing_fence(trimmed, fc, fl) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(f) = parse_opening_fence(trimmed) {
+            in_fence = Some(f);
+            out.push_str(line);
+            continue;
+        }
+        if let Some(pos) = line.find("![")
+            && let Some(rel) = line[pos..].find("](data:image/")
+            && !line[pos + rel..].contains(')')
+        {
+            out.push_str(&line[..pos]);
+            out.push_str("🖼 图片加载中…");
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn parse_standalone_feishu_image(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let (alt, dest, end) = parse_markdown_image_at(trimmed, 0)?;
+    if end == trimmed.len() && is_feishu_image_key(&dest) {
+        Some((alt, dest))
+    } else {
+        None
+    }
+}
+
+fn has_feishu_image(md: &str) -> bool {
+    let mut found = false;
+    let _ = rewrite_markdown_images(md, |_, dest| {
+        if is_feishu_image_key(dest) {
+            found = true;
+        }
+        String::new()
+    });
+    found
+}
+
+fn build_native_image_element(alt: &str, img_key: &str) -> Value {
+    json!({
+        "tag": "img",
+        "img_key": img_key,
+        "alt": { "tag": "plain_text", "content": alt.trim() },
+        "scale_type": "fit_horizontal",
+        "corner_radius": "8px",
+        "preview": true
+    })
+}
 
 fn build_body_elements(body_text: &str, streaming_mode: bool) -> Vec<Value> {
-    if streaming_mode || !has_markdown_table(body_text) {
+    let safe_body = sanitize_card_markdown_for_feishu(body_text);
+    if streaming_mode || (!has_markdown_table(&safe_body) && !has_standalone_feishu_image(&safe_body)) {
         return vec![json!({
             "tag": "markdown",
             "element_id": BODY_ELEMENT_ID,
-            "content": body_text,
+            "content": safe_body,
             "text_size": "body"
         })];
     }
 
-    let lines: Vec<&str> = body_text.lines().collect();
+    let lines: Vec<&str> = safe_body.lines().collect();
     let mut elements: Vec<Value> = Vec::new();
     let mut md_buf: Vec<&str> = Vec::new();
-    let mut in_fence = false;
+    let mut in_fence: Option<(u8, usize)> = None;
     let mut native_tables = 0usize;
+    let mut native_images = 0usize;
     let mut emitted_body_id = false;
     let mut i = 0usize;
 
@@ -653,15 +1055,22 @@ fn build_body_elements(body_text: &str, streaming_mode: bool) -> Vec<Value> {
     };
 
     while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        let trimmed = lines[i].trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            md_buf.push(lines[i]);
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            in_fence = Some(fence);
             md_buf.push(lines[i]);
             i += 1;
             continue;
         }
-        if !in_fence
-            && native_tables < MAX_NATIVE_TABLES
+        if native_tables < MAX_NATIVE_TABLES
             && i + 1 < lines.len()
             && let Some((table, next_idx)) = try_parse_markdown_table(&lines, i)
         {
@@ -669,6 +1078,15 @@ fn build_body_elements(body_text: &str, streaming_mode: bool) -> Vec<Value> {
             elements.push(build_native_table_element(&table));
             native_tables += 1;
             i = next_idx;
+            continue;
+        }
+        if native_images < MAX_NATIVE_IMAGES
+            && let Some((alt, img_key)) = parse_standalone_feishu_image(lines[i])
+        {
+            flush_md(&mut md_buf, &mut elements, &mut emitted_body_id);
+            elements.push(build_native_image_element(&alt, &img_key));
+            native_images += 1;
+            i += 1;
             continue;
         }
         md_buf.push(lines[i]);
@@ -680,11 +1098,32 @@ fn build_body_elements(body_text: &str, streaming_mode: bool) -> Vec<Value> {
         elements.push(json!({
             "tag": "markdown",
             "element_id": BODY_ELEMENT_ID,
-            "content": body_text,
+            "content": safe_body,
             "text_size": "body"
         }));
     }
     elements
+}
+
+fn has_standalone_feishu_image(s: &str) -> bool {
+    let mut in_fence: Option<(u8, usize)> = None;
+    for line in s.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            in_fence = Some(fence);
+            continue;
+        }
+        if parse_standalone_feishu_image(line).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_table_cells(line: &str) -> Vec<String> {
@@ -1075,7 +1514,21 @@ fn strip_inline_markdown(s: &str) -> String {
             i += ticks;
             continue;
         }
-        // 2. Convert markdown links `[label](url)` -> `label`
+        // 2. Convert markdown images `![alt](target)` -> `[图片] alt` (avoid stray `!` or raw keys)
+        if bytes[i] == b'!'
+            && let Some((alt, _, end)) = parse_markdown_image_at(s, i)
+        {
+            let clean_alt = strip_inline_markdown(alt.trim());
+            if clean_alt.is_empty() {
+                out.push_str("[图片]");
+            } else {
+                out.push_str("[图片] ");
+                out.push_str(&clean_alt);
+            }
+            i = end;
+            continue;
+        }
+        // 3. Convert markdown links `[label](url)` -> `label`
         if bytes[i] == b'['
             && let Some(close_br) = s[i + 1..].find(']')
         {
@@ -1437,5 +1890,101 @@ mod tests {
         for col in els[1]["columns"].as_array().unwrap() {
             assert_eq!(col["width"], "auto");
         }
+    }
+
+    #[test]
+    fn sanitizes_non_feishu_images_and_preserves_code_spans_and_fences() {
+        let md = concat!(
+            "本地图：![麦克风](/Users/seven/.codex/generated_images/a.png)\n",
+            "远程图：![官网](https://example.com/pic.png)\n",
+            "飞书图：![已上传](img_v3_0218g_abc123)\n",
+            "行内代码：`![示例](/tmp/a.png)`\n",
+            "```md\n",
+            "![代码块内](/tmp/b.png)\n",
+            "```"
+        );
+        let safe = sanitize_card_markdown_for_feishu(md);
+        assert!(safe.contains("本地图：🖼 麦克风"));
+        assert!(!safe.contains("![麦克风](/Users/seven"));
+        assert!(safe.contains("远程图：[🖼 官网](https://example.com/pic.png)"));
+        assert!(safe.contains("飞书图：![已上传](img_v3_0218g_abc123)"));
+        assert!(safe.contains("行内代码：`![示例](/tmp/a.png)`"));
+        assert!(safe.contains("```md\n![代码块内](/tmp/b.png)\n```"));
+    }
+
+    #[test]
+    fn standalone_feishu_image_renders_as_native_card_img_element() {
+        let cfg = CardConfig {
+            width_mode: "auto".into(),
+            header_style: "none".into(),
+            show_stats: false,
+            ..Default::default()
+        };
+        let st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: "🎙️ 村委会广播站\n\n![Mac mini 特别版](img_v3_0218g_ae2b3ff4)".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 1000,
+            tokens: None,
+        };
+
+        // Streaming keeps a single markdown element
+        let streaming = build_card_json(&cfg, &st, true);
+        assert_eq!(streaming["body"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(streaming["body"]["elements"][0]["tag"], "markdown");
+
+        // Final card splits text + native Feishu Card 2.0 `img` component and avoids cramped compact width
+        let card = build_card_json(&cfg, &st, false);
+        assert_eq!(card["config"]["width_mode"], "default");
+        let els = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 2);
+        assert_eq!(els[0]["tag"], "markdown");
+        assert_eq!(els[1]["tag"], "img");
+        assert_eq!(els[1]["img_key"], "img_v3_0218g_ae2b3ff4");
+        assert_eq!(els[1]["alt"]["content"], "Mac mini 特别版");
+        assert_eq!(els[1]["scale_type"], "fit_horizontal");
+        assert_eq!(els[1]["preview"], true);
+
+        // Summary strips image syntax cleanly without raw img_key or stray `!`
+        let summary = card["config"]["summary"]["content"].as_str().unwrap();
+        assert!(!summary.contains("img_v3_"));
+        assert!(!summary.contains('!'));
+        assert!(summary.contains("[图片] Mac mini 特别版"));
+    }
+
+    #[test]
+    fn parses_markdown_image_with_spaces_parens_and_titles() {
+        let s1 = "![a](/Users/seven/My Photos/mic (1).png)";
+        let (alt1, dest1, end1) = parse_markdown_image_at(s1, 0).unwrap();
+        assert_eq!(alt1, "a");
+        assert_eq!(dest1, "/Users/seven/My Photos/mic (1).png");
+        assert_eq!(end1, s1.len());
+
+        let s2 = "![b](</Users/seven/My Photos/mic.png> \"hover\")";
+        let (alt2, dest2, end2) = parse_markdown_image_at(s2, 0).unwrap();
+        assert_eq!(alt2, "b");
+        assert_eq!(dest2, "/Users/seven/My Photos/mic.png");
+        assert_eq!(end2, s2.len());
+
+        let s3 = "![c](/tmp/mic.png 'single title')";
+        let (alt3, dest3, end3) = parse_markdown_image_at(s3, 0).unwrap();
+        assert_eq!(alt3, "c");
+        assert_eq!(dest3, "/tmp/mic.png");
+        assert_eq!(end3, s3.len());
+    }
+
+    #[test]
+    fn sanitizes_complete_and_unclosed_data_uri_images_for_streaming() {
+        let complete = "结果：![](data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==)";
+        let safe = sanitize_card_markdown_for_feishu(complete);
+        assert_eq!(safe, "结果：🖼 图片");
+
+        let partial = "正在生成：![架构图](data:image/png;base64,iVBORw0KGgoAAAANS";
+        let safe_partial = sanitize_card_markdown_for_feishu(partial);
+        assert_eq!(safe_partial, "正在生成：🖼 图片加载中…");
     }
 }

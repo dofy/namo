@@ -103,6 +103,7 @@ pub async fn run_oneshot(
         tokens: None,
         duration_ms: started.elapsed().as_millis() as u64,
         steps: Vec::new(),
+        generated_images: Vec::new(),
     };
     let _ = tx.send(StreamEvent::Done(summary.clone()));
     Ok(summary)
@@ -200,6 +201,7 @@ pub async fn run_pty(
         tokens: None,
         duration_ms: started.elapsed().as_millis() as u64,
         steps: Vec::new(),
+        generated_images: Vec::new(),
     };
     let _ = tx.send(StreamEvent::Done(summary.clone()));
     Ok(summary)

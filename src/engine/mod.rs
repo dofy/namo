@@ -4,12 +4,31 @@ pub mod pty_acp;
 pub mod stream_json;
 
 use anyhow::{Result, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderSpec, ProvidersFile};
+
+/// Feishu's maximum uploadable image size (10 MiB).
+pub const MAX_OUTBOUND_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundImage {
+    /// Local image file produced on disk during a turn.
+    Path {
+        path: PathBuf,
+        alt: Option<String>,
+    },
+    /// In-memory encoded image bytes (e.g. HTTP multimodal response or MCP base64 image block).
+    Bytes {
+        filename: String,
+        bytes: Vec<u8>,
+        alt: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -56,6 +75,8 @@ pub struct TurnSummary {
     pub tokens: Option<u64>,
     pub duration_ms: u64,
     pub steps: Vec<ToolStepInfo>,
+    /// Local files or in-memory images produced during this turn across any engine.
+    pub generated_images: Vec<OutboundImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +315,119 @@ pub fn compose_prompt(system_prompt: Option<&str>, user_prompt: &str, has_sessio
         }
         _ => user_prompt.to_string(),
     }
+}
+
+pub fn is_supported_image_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+    )
+}
+
+pub fn image_ext_from_media_type(media_type: &str) -> Option<&'static str> {
+    let clean = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/tiff" => Some("tiff"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        _ => None,
+    }
+}
+
+pub fn image_ext_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        Some("tiff")
+    } else if bytes.starts_with(b"\0\0\x01\0") {
+        Some("ico")
+    } else {
+        None
+    }
+}
+
+pub fn decode_base64_image(
+    b64: &str,
+    media_type_hint: Option<&str>,
+    alt: Option<String>,
+) -> Option<OutboundImage> {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OUTBOUND_IMAGE_BYTES * 2 {
+        return None;
+    }
+    let decoded = if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        let compact: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD.decode(&compact).ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(trimmed).ok()?
+    };
+    if decoded.is_empty() || decoded.len() > MAX_OUTBOUND_IMAGE_BYTES {
+        return None;
+    }
+    let ext = image_ext_from_magic(&decoded)
+        .or_else(|| media_type_hint.and_then(image_ext_from_media_type))?;
+    Some(OutboundImage::Bytes {
+        filename: format!("image.{ext}"),
+        bytes: decoded,
+        alt,
+    })
+}
+
+pub fn decode_data_uri_image(uri: &str, alt: Option<String>) -> Option<OutboundImage> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 16 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let (meta, data) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let media_type = parts.next()?.trim();
+    image_ext_from_media_type(media_type)?;
+    if !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    decode_base64_image(data, Some(media_type), alt)
+}
+
+pub fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Lists direct-child image files in `dir`, sorted by `(mtime, filename)`.
+pub fn list_dir_images_sorted(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() && is_supported_image_extension(&path) {
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+            items.push((path, modified));
+        }
+    }
+    items.sort_by(|(pa, ma), (pb, mb)| ma.cmp(mb).then_with(|| pa.file_name().cmp(&pb.file_name())));
+    items.into_iter().map(|(p, _)| p).collect()
 }
 
 #[cfg(test)]
