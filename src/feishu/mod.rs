@@ -4,8 +4,8 @@ pub mod ws;
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -14,7 +14,11 @@ use tracing::{error, info, warn};
 
 use crate::config::{AgentBundle, CardConfig, load_providers};
 use crate::db::Store;
-use crate::engine::{self, StreamEvent, ToolStepInfo, TurnRequest};
+use crate::engine::{
+    self, MAX_OUTBOUND_IMAGE_BYTES, OutboundImage, StreamEvent, ToolStepInfo, TurnRequest,
+    canonical_or_self, decode_data_uri_image, image_ext_from_magic, is_supported_image_extension,
+    list_dir_images_sorted,
+};
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{BODY_ELEMENT_ID, CardPhase, CardRenderState, build_card_json};
 use crate::memory::load_memory_context;
@@ -255,11 +259,27 @@ impl FeishuRuntime {
             .filter(|s| s.engine == resolved_engine.name)
             .map(|s| s.session_id);
 
+        let is_real_msg = !msg.message_id.starts_with("namo_syn_");
+        let outbox_dir = bundle
+            .attachments_dir
+            .join("outbox")
+            .join(uuid::Uuid::new_v4().to_string());
+        let _outbox_guard = OutboxGuard::create(outbox_dir.clone());
+
         let mut env_vars = EnvStore::open(&bundle.config.agent.id)
             .and_then(|s| s.resolve_all())
             .unwrap_or_default();
         env_vars.insert("NAMO_CHAT_ID".into(), msg.chat_id.clone());
+        env_vars.insert("NAMO_CHAT_TYPE".into(), msg.chat_type.clone());
+        if is_real_msg {
+            env_vars.insert("NAMO_MESSAGE_ID".into(), msg.message_id.clone());
+        }
+        env_vars.insert("NAMO_SENDER_OPEN_ID".into(), msg.sender_open_id.clone());
         env_vars.insert("NAMO_AGENT_ID".into(), bundle.config.agent.id.clone());
+        env_vars.insert(
+            "NAMO_OUTBOX_DIR".into(),
+            outbox_dir.to_string_lossy().to_string(),
+        );
 
         let mut system_prompt = bundle.persona_text.clone();
         let mem = load_memory_context(&bundle.memory_dir);
@@ -267,6 +287,7 @@ impl FeishuRuntime {
             system_prompt.push_str("\n\n# Local Memory\n");
             system_prompt.push_str(&mem);
         }
+        system_prompt.push_str(&build_feishu_runtime_context(&msg, is_real_msg));
 
         let mut prompt = msg.text.clone();
         if !msg.attachments.is_empty() {
@@ -276,7 +297,6 @@ impl FeishuRuntime {
             }
         }
 
-        let is_real_msg = !msg.message_id.starts_with("namo_syn_");
         let reaction_id = if is_real_msg {
             self.api.add_reaction(&msg.message_id, "THINKING").await.ok().flatten()
         } else {
@@ -417,8 +437,19 @@ impl FeishuRuntime {
 
         match turn_handle.await {
             Ok(Ok(summary)) => {
+                let mut all_images = summary.generated_images.clone();
+                for path in list_dir_images_sorted(&outbox_dir) {
+                    all_images.push(OutboundImage::Path { path, alt: None });
+                }
+                let prepared_body = prepare_outbound_reply(
+                    &self.api,
+                    &summary.text,
+                    &all_images,
+                    &bundle.effective_workdir(),
+                )
+                .await;
                 render_state.phase = CardPhase::Done;
-                render_state.body_markdown = summary.text.clone();
+                render_state.body_markdown = prepared_body;
                 render_state.elapsed_ms = summary.duration_ms;
                 render_state.tokens = summary.tokens;
                 if let Some(sid) = &summary.session_id {
@@ -431,7 +462,7 @@ impl FeishuRuntime {
                     &msg.chat_id,
                     &bundle.config.agent.id,
                     "out",
-                    &summary.text,
+                    &render_state.body_markdown,
                 );
             }
             Ok(Err(e)) => {
@@ -727,8 +758,9 @@ impl CardDelivery {
                     let card = build_card_json(cfg, st, true);
                     let _ = api.update_cardkit_card(card_id, &card, *seq).await;
                 } else {
+                    let safe_body = card::sanitize_card_markdown_for_feishu(&st.body_markdown);
                     let _ = api
-                        .stream_cardkit_element(card_id, BODY_ELEMENT_ID, &st.body_markdown, *seq)
+                        .stream_cardkit_element(card_id, BODY_ELEMENT_ID, &safe_body, *seq)
                         .await;
                 }
             }
@@ -778,7 +810,8 @@ impl CardDelivery {
                     match api.update_cardkit_card(card_id, &compact_card, *seq).await {
                         Ok(()) => (tail.is_empty(), tail.to_string()),
                         Err(e) => {
-                            warn!(card_id = %card_id, "truncated CardKit update failed ({e}), falling back to plain post");
+                            warn!(card_id = %card_id, "truncated CardKit update failed ({e}), degrading card and falling back to plain post");
+                            degrade_cardkit_to_notice(api, card_id, seq, cfg, st).await;
                             (false, st.body_markdown.clone())
                         }
                     }
@@ -801,15 +834,7 @@ impl CardDelivery {
                                 card_id = %card_id,
                                 "final CardKit update failed after retry ({e2}), degrading card and delivering full reply as post"
                             );
-                            let mut notice_st = st.clone();
-                            notice_st.steps.clear();
-                            let (head, _) = split_markdown_head_tail(&st.body_markdown, 2_000);
-                            notice_st.body_markdown = format!(
-                                "{head}\n\n---\n*（卡片更新受限，完整回复已作为后续消息发送）*"
-                            );
-                            let notice_card = build_card_json(cfg, &notice_st, false);
-                            *seq += 1;
-                            let _ = api.update_cardkit_card(card_id, &notice_card, *seq).await;
+                            degrade_cardkit_to_notice(api, card_id, seq, cfg, st).await;
                             (false, st.body_markdown.clone())
                         }
                     }
@@ -854,9 +879,326 @@ impl CardDelivery {
     }
 }
 
+async fn degrade_cardkit_to_notice(
+    api: &FeishuApi,
+    card_id: &str,
+    seq: &mut i64,
+    cfg: &CardConfig,
+    st: &CardRenderState,
+) {
+    let mut notice_st = st.clone();
+    notice_st.steps.clear();
+    notice_st.thinking_preview = None;
+    notice_st.body_markdown = "*（卡片内容受限，完整回复已作为后续消息发送）*".to_string();
+    let notice_card = build_card_json(cfg, &notice_st, false);
+    *seq += 1;
+    if let Err(e) = api.update_cardkit_card(card_id, &notice_card, *seq).await {
+        warn!(card_id = %card_id, "degraded notice CardKit update failed: {e}");
+    }
+}
+
+fn build_feishu_runtime_context(msg: &InboundMessage, is_real_msg: bool) -> String {
+    let send_hint = if is_real_msg {
+        "`namo send --image <PATH> --reply-to \"$NAMO_MESSAGE_ID\"` (or `--chat \"$NAMO_CHAT_ID\"`)"
+    } else {
+        "`namo send --image <PATH> --chat \"$NAMO_CHAT_ID\"`"
+    };
+    format!(
+        "\n\n# Feishu Runtime Context\n\
+         - Current Feishu conversation: chat_type=`{}` (env: `$NAMO_CHAT_TYPE`, `$NAMO_CHAT_ID`, `$NAMO_SENDER_OPEN_ID`, `$NAMO_OUTBOX_DIR`{}).\n\
+         - Your final reply is automatically delivered back to THIS SAME conversation (replying to the triggering message in groups or DMs). Never redirect a group reply to a private chat unless explicitly asked.\n\
+         - Outbound images (all engines): include local image Markdown (`![alt](/abs/path.png)` or `[alt](file:///abs/path.png)`), base64 data URIs, save images to `$NAMO_OUTBOX_DIR`, or use built-in image generation — Namo automatically uploads them to Feishu and renders them inline in this conversation.\n\
+         - If you explicitly need to push an extra image or notification via CLI, use {send_hint}. Never read Feishu credential files directly or hand-craft Feishu HTTP API calls.",
+        msg.chat_type,
+        if is_real_msg { ", `$NAMO_MESSAGE_ID`" } else { "" }
+    )
+}
+
+/// Uploads local images (Markdown `![alt](path)`, `file://` image links, `$NAMO_OUTBOX_DIR`, and
+/// engine-captured files) plus in-memory images (Markdown `data:image/...;base64,...` and multimodal
+/// `OutboundImage::Bytes`), replacing them with Feishu `img_key`s. Invalid/missing/remote image
+/// targets degrade to safe non-failing Feishu Markdown so CardKit never fails with `code=200570`.
+pub async fn prepare_outbound_reply(
+    api: &FeishuApi,
+    markdown: &str,
+    generated_images: &[OutboundImage],
+    workdir: &Path,
+) -> String {
+    // 1. Collect candidate local file paths & inline data-URI images from markdown + generated_images
+    let mut path_candidates: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut data_uri_candidates: Vec<(String, Vec<u8>, String)> = Vec::new();
+    let mut seen_data_uris: HashSet<String> = HashSet::new();
+
+    let _ = card::rewrite_markdown_images(markdown, |alt, dest| {
+        if card::is_feishu_image_key(dest) || is_remote_url(dest) {
+            return String::new();
+        }
+        if let Some(OutboundImage::Bytes {
+            filename, bytes, ..
+        }) = decode_data_uri_image(dest, Some(alt.to_string()))
+        {
+            if seen_data_uris.insert(dest.to_string()) {
+                data_uri_candidates.push((dest.to_string(), bytes, filename));
+            }
+            return String::new();
+        }
+        if let Some(path) = resolve_local_image_path(dest, workdir)
+            && is_supported_feishu_image(&path)
+        {
+            let canon = canonical_or_self(&path);
+            if seen_paths.insert(canon) {
+                path_candidates.push(path);
+            }
+        }
+        String::new()
+    });
+
+    // Also inspect `[label](file:///.../image.png)` links commonly emitted by AGY / Claude Code
+    let _ = card::rewrite_markdown_links(markdown, |_, dest, _| {
+        if dest.trim().starts_with("file://")
+            && let Some(path) = resolve_local_image_path(dest, workdir)
+            && is_supported_feishu_image(&path)
+        {
+            let canon = canonical_or_self(&path);
+            if seen_paths.insert(canon) {
+                path_candidates.push(path);
+            }
+        }
+        None
+    });
+
+    for img in generated_images {
+        if let OutboundImage::Path { path, .. } = img
+            && is_supported_feishu_image(path)
+        {
+            let canon = canonical_or_self(path);
+            if seen_paths.insert(canon) {
+                path_candidates.push(path.clone());
+            }
+        }
+    }
+
+    // 2. Upload unique local image files once
+    let mut uploaded_paths: HashMap<PathBuf, String> = HashMap::new();
+    for path in path_candidates {
+        let canon = canonical_or_self(&path);
+        match api.upload_image(&path).await {
+            Ok(img_key) => {
+                uploaded_paths.insert(canon, img_key);
+            }
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    "failed to upload outbound image to Feishu: {e}"
+                );
+            }
+        }
+    }
+
+    // 3. Upload inline data-URI images and in-memory OutboundImage::Bytes once (deduped by bytes)
+    let mut uploaded_bytes: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut uploaded_data_uris: HashMap<String, String> = HashMap::new();
+    for (uri, bytes, filename) in data_uri_candidates {
+        if let Some((_, existing_key)) = uploaded_bytes.iter().find(|(b, _)| b == &bytes) {
+            uploaded_data_uris.insert(uri, existing_key.clone());
+            continue;
+        }
+        match api.upload_image_bytes(bytes.clone(), &filename).await {
+            Ok(img_key) => {
+                uploaded_bytes.push((bytes, img_key.clone()));
+                uploaded_data_uris.insert(uri, img_key);
+            }
+            Err(e) => {
+                warn!("failed to upload inline data-URI image to Feishu: {e}");
+            }
+        }
+    }
+
+    let mut embedded_bytes: Vec<Vec<u8>> = Vec::new();
+
+    // 4. Rewrite Markdown `![alt](dest)` tokens with uploaded img_keys or safe fallbacks
+    let mut embedded_canon: HashSet<PathBuf> = HashSet::new();
+    let rewritten_imgs = card::rewrite_markdown_images(markdown, |alt, dest| {
+        if card::is_feishu_image_key(dest) {
+            return format!("![{alt}]({dest})");
+        }
+        if let Some(img_key) = uploaded_data_uris.get(dest) {
+            if let Some(OutboundImage::Bytes { bytes, .. }) = decode_data_uri_image(dest, None)
+                && !embedded_bytes.contains(&bytes)
+            {
+                embedded_bytes.push(bytes);
+            }
+            return format!("![{alt}]({img_key})");
+        }
+        if !is_remote_url(dest)
+            && let Some(path) = resolve_local_image_path(dest, workdir)
+        {
+            let canon = canonical_or_self(&path);
+            if let Some(img_key) = uploaded_paths.get(&canon) {
+                embedded_canon.insert(canon);
+                return format!("![{alt}]({img_key})");
+            }
+        }
+        card::format_non_feishu_image_fallback(alt, dest)
+    });
+
+    // 5. Rewrite `[label](file:///.../image.png)` links into real Feishu images
+    let mut trailing_linked: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut out = card::rewrite_markdown_links(&rewritten_imgs, |label, dest, standalone| {
+        if !dest.trim().starts_with("file://") {
+            return None;
+        }
+        let path = resolve_local_image_path(dest, workdir)?;
+        let canon = canonical_or_self(&path);
+        let img_key = uploaded_paths.get(&canon)?;
+        let clean_label = label.trim();
+        let alt = if clean_label.is_empty() {
+            "生成图片".to_string()
+        } else {
+            clean_label.to_string()
+        };
+        if standalone {
+            embedded_canon.insert(canon);
+            Some(format!("![{alt}]({img_key})"))
+        } else {
+            trailing_linked.push((canon, alt, img_key.clone()));
+            Some(clean_label.to_string())
+        }
+    });
+
+    // 6. Append inline-linked local images & engine-generated images not yet embedded
+    for (canon, alt, img_key) in trailing_linked {
+        if embedded_canon.insert(canon) {
+            append_feishu_image_markdown(&mut out, &alt, &img_key);
+        }
+    }
+
+    for img in generated_images {
+        match img {
+            OutboundImage::Path { path, alt } => {
+                let canon = canonical_or_self(path);
+                if embedded_canon.contains(&canon) {
+                    continue;
+                }
+                if let Some(img_key) = uploaded_paths.get(&canon) {
+                    embedded_canon.insert(canon);
+                    let label = alt.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("生成图片");
+                    append_feishu_image_markdown(&mut out, label, img_key);
+                }
+            }
+            OutboundImage::Bytes {
+                filename,
+                bytes,
+                alt,
+            } => {
+                if bytes.is_empty() || bytes.len() > MAX_OUTBOUND_IMAGE_BYTES {
+                    continue;
+                }
+                if embedded_bytes.contains(bytes) {
+                    continue;
+                }
+                let img_key = if let Some((_, existing_key)) =
+                    uploaded_bytes.iter().find(|(b, _)| b == bytes)
+                {
+                    Some(existing_key.clone())
+                } else {
+                    match api.upload_image_bytes(bytes.clone(), filename).await {
+                        Ok(k) => {
+                            uploaded_bytes.push((bytes.clone(), k.clone()));
+                            Some(k)
+                        }
+                        Err(e) => {
+                            warn!("failed to upload in-memory generated image to Feishu: {e}");
+                            None
+                        }
+                    }
+                };
+                if let Some(key) = img_key {
+                    embedded_bytes.push(bytes.clone());
+                    let label = alt.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("生成图片");
+                    append_feishu_image_markdown(&mut out, label, &key);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn append_feishu_image_markdown(out: &mut String, alt: &str, img_key: &str) {
+    if !out.trim().is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("![{alt}]({img_key})"));
+}
+
+fn is_remote_url(dest: &str) -> bool {
+    let d = dest.trim();
+    d.starts_with("http://") || d.starts_with("https://")
+}
+
+fn resolve_local_image_path(dest: &str, workdir: &Path) -> Option<PathBuf> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        return url::Url::parse(trimmed).ok()?.to_file_path().ok();
+    }
+    if trimmed.starts_with("~/") {
+        return Some(crate::config::expand_tilde(trimmed));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        Some(workdir.join(p))
+    }
+}
+
+fn is_supported_feishu_image(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_OUTBOUND_IMAGE_BYTES as u64 {
+        return false;
+    }
+    if is_supported_image_extension(path) {
+        return true;
+    }
+    // Fallback to magic-byte sniffing for extensionless image files
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    let Ok(n) = std::io::Read::read(&mut f, &mut header) else {
+        return false;
+    };
+    image_ext_from_magic(&header[..n]).is_some()
+}
+
+struct OutboxGuard {
+    dir: PathBuf,
+}
+
+impl OutboxGuard {
+    fn create(dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        Self { dir }
+    }
+}
+
+impl Drop for OutboxGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 async fn send_chunked_post_reply(api: &FeishuApi, msg: &InboundMessage, text: &str) -> Result<()> {
     const MAX_POST_CHUNK_BYTES: usize = 10_000;
-    let chunks = split_utf8_chunks(text, MAX_POST_CHUNK_BYTES);
+    let safe_text = card::sanitize_card_markdown_for_feishu(text);
+    let chunks = split_utf8_chunks(&safe_text, MAX_POST_CHUNK_BYTES);
     for (idx, chunk) in chunks.iter().enumerate() {
         let content = serde_json::to_string(&json!({
             "zh_cn": { "content": [[{ "tag": "md", "text": chunk }]] }
@@ -988,6 +1330,7 @@ fn extract_post_text(v: &Value) -> String {
 mod tests {
     use super::*;
     use crate::config::FeishuCredentials;
+    use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1089,5 +1432,209 @@ mod tests {
         let partial = format_shutdown_interrupted_body("已经输出了一半");
         assert!(partial.starts_with("已经输出了一半\n\n---\n"));
         assert!(partial.contains("服务正在重启或停止"));
+    }
+
+    #[tokio::test]
+    async fn prepare_outbound_reply_uploads_local_markdown_and_generated_images_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_a = tmp.path().join("mic_a.png");
+        let img_b = tmp.path().join("mic_b.png");
+        let img_c = tmp.path().join("mic_c.png");
+        let img_d = tmp.path().join("mic_d.png");
+        let code_file = tmp.path().join("code.rs");
+        std::fs::write(&img_a, b"\x89PNG\r\n\x1a\nfake-a").unwrap();
+        std::fs::write(&img_b, b"\x89PNG\r\n\x1a\nfake-b").unwrap();
+        std::fs::write(&img_c, b"\x89PNG\r\n\x1a\nfake-c").unwrap();
+        std::fs::write(&img_d, b"\x89PNG\r\n\x1a\nfake-d").unwrap();
+        std::fs::write(&code_file, b"fn main() {}").unwrap();
+
+        let inline_png_bytes = b"\x89PNG\r\n\x1a\nfake-inline".to_vec();
+        let inline_b64 = base64::engine::general_purpose::STANDARD.encode(&inline_png_bytes);
+        let mem_only_bytes = b"\x89PNG\r\n\x1a\nfake-mem".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_count = Arc::new(AtomicUsize::new(0));
+        let upload_count_srv = upload_count.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/tenant_access_token/") {
+                    r#"{"code":0,"tenant_access_token":"tok_test","expire":7200}"#.to_string()
+                } else if first_line.starts_with("POST /open-apis/im/v1/images") {
+                    let idx = upload_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    format!(r#"{{"code":0,"data":{{"image_key":"img_v3_mock_{idx}"}}}}"#)
+                } else {
+                    r#"{"code":0}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api = FeishuApi::new(
+            format!("http://{addr}"),
+            FeishuCredentials {
+                app_id: "cli_test".into(),
+                app_secret: "sec_test".into(),
+                verification_token: None,
+            },
+        );
+
+        let url_c = url::Url::from_file_path(&img_c).unwrap();
+        let url_d = url::Url::from_file_path(&img_d).unwrap();
+        let url_code = url::Url::from_file_path(&code_file).unwrap();
+
+        let md = format!(
+            "说明\n\n\
+             ![麦A]({})\n\n\
+             已生成 [麦C]({url_c})，源码见 [code.rs]({url_code})。\n\n\
+             [独立图D]({url_d})\n\n\
+             ![内联图](data:image/png;base64,{inline_b64})\n\n\
+             ![缺失](/nonexistent/no_such_image.png)\n\n\
+             ![远端](https://example.com/a.png)\n\n\
+             `![代码内]({})`",
+            img_a.display(),
+            img_a.display()
+        );
+        let prepared = prepare_outbound_reply(
+            &api,
+            &md,
+            &[
+                OutboundImage::Path {
+                    path: img_a.clone(),
+                    alt: None,
+                },
+                OutboundImage::Path {
+                    path: img_b.clone(),
+                    alt: Some("外部生成B".into()),
+                },
+                // Same bytes as inline data URI -> must NOT upload or append twice
+                OutboundImage::Bytes {
+                    filename: "dup.png".into(),
+                    bytes: inline_png_bytes,
+                    alt: None,
+                },
+                OutboundImage::Bytes {
+                    filename: "mem.png".into(),
+                    bytes: mem_only_bytes,
+                    alt: Some("内存图".into()),
+                },
+            ],
+            tmp.path(),
+        )
+        .await;
+        srv.abort();
+
+        // 6 distinct uploads: img_a, img_c, img_d, img_b, inline_png_bytes, mem_only_bytes
+        assert_eq!(upload_count.load(Ordering::SeqCst), 6);
+        assert!(prepared.contains("![麦A](img_v3_mock_1)"));
+        assert_eq!(prepared.matches("img_v3_mock_1").count(), 1);
+        // Inline file:// image link replaced with clean label + appended as standalone image
+        assert!(prepared.contains("已生成 麦C，源码见 [code.rs](file://"));
+        assert!(prepared.contains("![麦C](img_v3_mock_2)"));
+        // Standalone file:// image link replaced in-place with markdown image
+        assert!(prepared.contains("![独立图D](img_v3_mock_3)"));
+        assert!(prepared.contains("![外部生成B](img_v3_mock_4)"));
+        assert!(prepared.contains("![内联图](img_v3_mock_5)"));
+        assert_eq!(prepared.matches("img_v3_mock_5").count(), 1);
+        assert!(prepared.contains("![内存图](img_v3_mock_6)"));
+        assert!(!prepared.contains("no_such_image.png"));
+        assert!(prepared.contains("🖼 缺失"));
+        assert!(prepared.contains("[🖼 远端](https://example.com/a.png)"));
+        assert!(prepared.contains(&format!("`![代码内]({})`", img_a.display())));
+    }
+
+    #[tokio::test]
+    async fn cardkit_degraded_notice_avoids_replaying_rejected_body_markdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let put_bodies_srv = put_bodies.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/tenant_access_token/") {
+                    r#"{"code":0,"tenant_access_token":"tok_test","expire":7200}"#
+                } else if first_line.starts_with("PUT /open-apis/cardkit/v1/cards/") {
+                    put_bodies_srv.lock().await.push(req.clone());
+                    if req.contains("REJECT_ME_PAYLOAD") {
+                        r#"{"code":200570,"msg":"card contains invalid content"}"#
+                    } else {
+                        r#"{"code":0}"#
+                    }
+                } else {
+                    r#"{"code":0,"data":{"message_id":"om_ok"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api = FeishuApi::new(
+            format!("http://{addr}"),
+            FeishuCredentials {
+                app_id: "cli_test".into(),
+                app_secret: "sec_test".into(),
+                verification_token: None,
+            },
+        );
+        let msg = InboundMessage {
+            message_id: "om_in_2".into(),
+            chat_id: "oc_group".into(),
+            chat_type: "group".into(),
+            sender_open_id: "ou_test".into(),
+            text: "图呢？".into(),
+            attachments: vec![],
+            mentions_bot: true,
+        };
+        let cfg = CardConfig::default();
+        let st = CardRenderState {
+            display_name: "Namo".into(),
+            engine_name: "codex".into(),
+            model_name: None,
+            phase: CardPhase::Done,
+            body_markdown: "REJECT_ME_PAYLOAD 正文".into(),
+            thinking_preview: None,
+            steps: vec![],
+            elapsed_ms: 1200,
+            tokens: None,
+        };
+        let mut delivery = CardDelivery::CardKit {
+            card_id: "card_456".into(),
+            seq: 1,
+        };
+        delivery.finish(&api, &msg, &cfg, &st).await.unwrap();
+        srv.abort();
+
+        let puts = put_bodies.lock().await;
+        // 1st attempt + 1 retry rejected, 3rd degraded notice card does NOT contain rejected body
+        assert_eq!(puts.len(), 3);
+        assert!(puts[0].contains("REJECT_ME_PAYLOAD"));
+        assert!(puts[1].contains("REJECT_ME_PAYLOAD"));
+        assert!(!puts[2].contains("REJECT_ME_PAYLOAD"));
+        assert!(puts[2].contains("完整回复已作为后续消息发送"));
     }
 }

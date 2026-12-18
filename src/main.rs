@@ -106,13 +106,20 @@ enum Commands {
         dir: Option<PathBuf>,
     },
 
-    /// Push a lightweight 0-token notification straight to Feishu
+    /// Push a lightweight 0-token notification or image straight to Feishu
     Send {
-        text: String,
+        /// Markdown text to send (optional when --image is provided)
+        text: Option<String>,
         #[arg(long)]
         chat: Option<String>,
         #[arg(long)]
         open_id: Option<String>,
+        /// Reply directly to an existing Feishu message_id (om_xxx)
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Local image file path (or existing Feishu img_xxx key) to upload and send
+        #[arg(long)]
+        image: Option<String>,
         /// Send using the agent's adaptive CardKit 2.0 card layout instead of markdown post
         #[arg(long)]
         card: bool,
@@ -543,9 +550,11 @@ async fn main() -> Result<()> {
             text,
             chat,
             open_id,
+            reply_to,
+            image,
             card,
             dir,
-        } => cmd_send(dir.as_deref(), chat, open_id, card, &text).await,
+        } => cmd_send(dir.as_deref(), chat, open_id, reply_to, image, card, text).await,
         Commands::Card { action } => match action {
             CardCmd::Preview {
                 dir,
@@ -855,51 +864,127 @@ async fn cmd_send(
     dir: Option<&std::path::Path>,
     chat: Option<String>,
     open_id: Option<String>,
+    reply_to: Option<String>,
+    image: Option<String>,
     as_card: bool,
-    text: &str,
+    text: Option<String>,
 ) -> Result<()> {
+    let text = text.filter(|t| !t.trim().is_empty());
+    let image = image.filter(|s| !s.trim().is_empty());
+    if text.is_none() && image.is_none() {
+        bail!("specify <TEXT> and/or --image <PATH_OR_IMG_KEY>");
+    }
+
     let bundle = AgentBundle::load(&resolve_agent_dir(dir)?)?;
     let creds = bundle.load_feishu_creds(None)?;
     let api = FeishuApi::new(bundle.feishu_api_host(), creds);
-    let (id_type, target) = if let Some(c) = chat {
-        ("chat_id", c)
-    } else if let Some(u) = open_id {
-        ("open_id", u)
+
+    let uploaded_img_key = if let Some(raw_img) = image {
+        let trimmed = raw_img.trim();
+        if crate::feishu::card::is_feishu_image_key(trimmed) {
+            Some(trimmed.to_string())
+        } else {
+            let path = expand_tilde(trimmed);
+            let key = api
+                .upload_image(&path)
+                .await
+                .with_context(|| format!("failed to upload image {}", path.display()))?;
+            Some(key)
+        }
+    } else {
+        None
+    };
+
+    enum SendTarget {
+        Reply(String),
+        Direct(&'static str, String),
+    }
+
+    let target = if let Some(mid) = reply_to.filter(|s| !s.trim().is_empty()) {
+        SendTarget::Reply(mid)
+    } else if let Some(c) = chat.filter(|s| !s.trim().is_empty()) {
+        SendTarget::Direct("chat_id", c)
+    } else if let Some(u) = open_id.filter(|s| !s.trim().is_empty()) {
+        SendTarget::Direct("open_id", u)
+    } else if let Ok(env_chat) = std::env::var("NAMO_CHAT_ID")
+        && !env_chat.trim().is_empty()
+    {
+        SendTarget::Direct("chat_id", env_chat)
     } else {
         let store = Store::open(&bundle.db_path)?;
         let last = store
             .last_active_chat_id()?
-            .context("specify --chat <oc_id> or --open-id <ou_id>")?;
-        ("chat_id", last)
+            .context("specify --reply-to <om_id>, --chat <oc_id>, or --open-id <ou_id>")?;
+        SendTarget::Direct("chat_id", last)
     };
 
-    let mid = if as_card {
-        let cfg = bundle
-            .config
-            .feishu
-            .as_ref()
-            .map(|f| f.card.clone())
-            .unwrap_or_default();
-        let st = CardRenderState {
-            display_name: bundle.config.agent.display_name.clone(),
-            engine_name: bundle.config.agent.engine.clone(),
-            model_name: bundle.config.agent.model.clone(),
-            phase: CardPhase::Done,
-            body_markdown: text.to_string(),
-            thinking_preview: None,
-            steps: Vec::new(),
-            elapsed_ms: 0,
-            tokens: None,
+    let send_payload = |msg_type: &'static str, content: String| {
+        let api = api.clone();
+        let target_ref = match &target {
+            SendTarget::Reply(mid) => (true, "", mid.clone()),
+            SendTarget::Direct(id_type, id) => (false, *id_type, id.clone()),
         };
-        let card_json = build_card_json(&cfg, &st, false);
-        api.send_message(id_type, &target, "interactive", &serde_json::to_string(&card_json)?)
-            .await?
-    } else {
-        let post = json!({ "zh_cn": { "content": [[{ "tag": "md", "text": text }]] } });
-        api.send_message(id_type, &target, "post", &serde_json::to_string(&post)?)
-            .await?
+        async move {
+            if target_ref.0 {
+                api.reply_message(&target_ref.2, msg_type, &content).await
+            } else {
+                api.send_message(target_ref.1, &target_ref.2, msg_type, &content)
+                    .await
+            }
+        }
     };
-    println!("sent message_id={mid}");
+
+    if let Some(raw_text) = text {
+        let base_dir = std::env::current_dir().unwrap_or_else(|_| bundle.effective_workdir());
+        let mut prepared =
+            crate::feishu::prepare_outbound_reply(&api, &raw_text, &[], &base_dir).await;
+
+        if as_card {
+            if let Some(key) = &uploaded_img_key {
+                if !prepared.trim().is_empty() {
+                    prepared.push_str("\n\n");
+                }
+                prepared.push_str(&format!("![图片]({key})"));
+            }
+            let cfg = bundle
+                .config
+                .feishu
+                .as_ref()
+                .map(|f| f.card.clone())
+                .unwrap_or_default();
+            let st = CardRenderState {
+                display_name: bundle.config.agent.display_name.clone(),
+                engine_name: bundle.config.agent.engine.clone(),
+                model_name: bundle.config.agent.model.clone(),
+                phase: CardPhase::Done,
+                body_markdown: prepared,
+                thinking_preview: None,
+                steps: Vec::new(),
+                elapsed_ms: 0,
+                tokens: None,
+            };
+            let card_json = build_card_json(&cfg, &st, false);
+            let mid = send_payload("interactive", serde_json::to_string(&card_json)?).await?;
+            println!("sent message_id={mid}");
+        } else {
+            let post = json!({ "zh_cn": { "content": [[{ "tag": "md", "text": prepared }]] } });
+            let mid = send_payload("post", serde_json::to_string(&post)?).await?;
+            println!("sent message_id={mid}");
+            if let Some(key) = &uploaded_img_key {
+                let img_mid = match &target {
+                    SendTarget::Reply(rmid) => api.reply_image(rmid, key).await?,
+                    SendTarget::Direct(id_type, id) => api.send_image(id_type, id, key).await?,
+                };
+                println!("sent image message_id={img_mid}");
+            }
+        }
+    } else if let Some(key) = &uploaded_img_key {
+        let img_mid = match &target {
+            SendTarget::Reply(rmid) => api.reply_image(rmid, key).await?,
+            SendTarget::Direct(id_type, id) => api.send_image(id_type, id, key).await?,
+        };
+        println!("sent message_id={img_mid}");
+    }
     Ok(())
 }
 

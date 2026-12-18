@@ -248,6 +248,23 @@ impl FeishuApi {
             .to_string())
     }
 
+    pub async fn send_image(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        image_key: &str,
+    ) -> Result<String> {
+        let content = serde_json::to_string(&json!({ "image_key": image_key }))?;
+        self.send_message(receive_id_type, receive_id, "image", &content)
+            .await
+    }
+
+    pub async fn reply_image(&self, reply_to_message_id: &str, image_key: &str) -> Result<String> {
+        let content = serde_json::to_string(&json!({ "image_key": image_key }))?;
+        self.reply_message(reply_to_message_id, "image", &content)
+            .await
+    }
+
     pub async fn patch_message(&self, message_id: &str, content_json: &str) -> Result<()> {
         let tok = self.tenant_token().await?;
         let url = format!("{}/open-apis/im/v1/messages/{message_id}", self.api_host);
@@ -322,17 +339,25 @@ impl FeishuApi {
     }
 
     pub async fn upload_image(&self, path: &Path) -> Result<String> {
-        let tok = self.tenant_token().await?;
-        let url = format!("{}/open-apis/im/v1/images", self.api_host);
         let bytes = tokio::fs::read(path).await?;
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("image.png")
-            .to_string();
+            .unwrap_or("image.png");
+        self.upload_image_bytes(bytes, filename).await
+    }
+
+    pub async fn upload_image_bytes(&self, bytes: Vec<u8>, filename: &str) -> Result<String> {
+        let tok = self.tenant_token().await?;
+        let url = format!("{}/open-apis/im/v1/images", self.api_host);
+        let safe_name = if filename.trim().is_empty() {
+            "image.png".to_string()
+        } else {
+            filename.to_string()
+        };
         let form = Form::new()
             .text("image_type", "message")
-            .part("image", Part::bytes(bytes).file_name(filename));
+            .part("image", Part::bytes(bytes).file_name(safe_name));
         let resp: Value = self
             .http
             .post(&url)

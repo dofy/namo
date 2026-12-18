@@ -230,8 +230,8 @@ namo run <引擎> [--model <模型>] [--dir <工作目录>] [--instance <env实�
 # 通过 Unix IPC 向运行中的 `namo up` 注入异步任务
 namo ask "<任务>" [--chat <oc_xxx>] [--dir <dir>]
 
-# 0-token 直接推消息到飞书（加 --card 用自适应 Card 2.0 发送）
-namo send "<markdown内容>" [--chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
+# 0-token 直接推消息或图片到飞书（加 --card 用自适应 Card 2.0 发送）
+namo send ["<markdown内容>"] [--image <路径|img_key>] [--reply-to <om_xxx> | --chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
 ```
 
 ### 飞书卡片、加密环境变量与隔离箱

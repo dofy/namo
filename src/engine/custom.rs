@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-use super::{ResolvedEngine, StreamEvent, TurnRequest, TurnSummary};
+use super::{
+    OutboundImage, ResolvedEngine, StreamEvent, TurnRequest, TurnSummary, decode_base64_image,
+    decode_data_uri_image,
+};
 
 fn build_http_client(endpoint: &str) -> reqwest::Client {
     let is_loopback = url::Url::parse(endpoint).ok().is_some_and(|u| {
@@ -213,6 +216,7 @@ async fn run_http_request(
         tokens: state.tokens,
         duration_ms: started.elapsed().as_millis() as u64,
         steps: Vec::new(),
+        generated_images: state.images,
     };
     let _ = tx.send(StreamEvent::Done(summary.clone()));
     Ok(summary)
@@ -306,6 +310,7 @@ struct HttpStreamState {
     thinking_buf: String,
     model: Option<String>,
     tokens: Option<u64>,
+    images: Vec<OutboundImage>,
     saw_sse_data: bool,
     done: bool,
 }
@@ -383,13 +388,7 @@ fn process_sse_line(
             state.thinking_buf.push_str(reasoning);
             flush_thinking(&mut state.thinking_buf, false, tx);
         }
-        if let Some(content) = delta.get("content").and_then(|x| x.as_str())
-            && !content.is_empty()
-        {
-            flush_thinking(&mut state.thinking_buf, true, tx);
-            state.text.push_str(content);
-            let _ = tx.send(StreamEvent::TextDelta(content.to_string()));
-        }
+        extract_http_content_and_images(delta, state, tx, true);
     }
     Ok(())
 }
@@ -414,11 +413,14 @@ fn process_json_body(
         if let Some(reasoning) = extract_reasoning(message, true) {
             let _ = tx.send(StreamEvent::Thinking(reasoning.to_string()));
         }
-        if let Some(content) = message.get("content").and_then(|x| x.as_str()) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                state.text = trimmed.to_string();
-                let _ = tx.send(StreamEvent::TextDelta(trimmed.to_string()));
+        extract_http_content_and_images(message, state, tx, false);
+    } else if let Some(data_arr) = body.get("data").and_then(|x| x.as_array()) {
+        // OpenAI Images API style `{ "data": [{ "b64_json": "..." }] }`
+        for item in data_arr {
+            if let Some(b64) = item.get("b64_json").and_then(|x| x.as_str())
+                && let Some(img) = decode_base64_image(b64, Some("image/png"), None)
+            {
+                push_unique_http_image(&mut state.images, img);
             }
         }
     }
@@ -428,6 +430,104 @@ fn process_json_body(
         state.tokens = Some(tok);
     }
     Ok(())
+}
+
+fn extract_http_content_and_images(
+    obj: &Value,
+    state: &mut HttpStreamState,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+    is_delta: bool,
+) {
+    match obj.get("content") {
+        Some(Value::String(content)) => {
+            if is_delta {
+                if !content.is_empty() {
+                    flush_thinking(&mut state.thinking_buf, true, tx);
+                    state.text.push_str(content);
+                    let _ = tx.send(StreamEvent::TextDelta(content.clone()));
+                }
+            } else {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    state.text = trimmed.to_string();
+                    let _ = tx.send(StreamEvent::TextDelta(trimmed.to_string()));
+                }
+            }
+        }
+        Some(Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                match part.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                    "text" | "output_text" => {
+                        if let Some(t) = part.get("text").and_then(|x| x.as_str())
+                            && !t.is_empty()
+                        {
+                            if is_delta {
+                                flush_thinking(&mut state.thinking_buf, true, tx);
+                                state.text.push_str(t);
+                                let _ = tx.send(StreamEvent::TextDelta(t.to_string()));
+                            } else {
+                                joined.push_str(t);
+                            }
+                        }
+                    }
+                    "image_url" | "image" | "output_image" => {
+                        if let Some(img) = extract_http_image_item(part) {
+                            push_unique_http_image(&mut state.images, img);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !is_delta {
+                let trimmed = joined.trim();
+                if !trimmed.is_empty() {
+                    state.text = trimmed.to_string();
+                    let _ = tx.send(StreamEvent::TextDelta(trimmed.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(images) = obj.get("images").and_then(|x| x.as_array()) {
+        for item in images {
+            if let Some(img) = extract_http_image_item(item) {
+                push_unique_http_image(&mut state.images, img);
+            }
+        }
+    }
+}
+
+fn extract_http_image_item(item: &Value) -> Option<OutboundImage> {
+    if let Some(url) = item
+        .pointer("/image_url/url")
+        .or_else(|| item.get("image_url"))
+        .or_else(|| item.get("url"))
+        .and_then(|x| x.as_str())
+        && let Some(img) = decode_data_uri_image(url, None)
+    {
+        return Some(img);
+    }
+    if let Some(b64) = item
+        .get("b64_json")
+        .or_else(|| item.get("data"))
+        .and_then(|x| x.as_str())
+    {
+        let media = item
+            .get("mime_type")
+            .or_else(|| item.get("media_type"))
+            .and_then(|x| x.as_str())
+            .or(Some("image/png"));
+        return decode_base64_image(b64, media, None);
+    }
+    None
+}
+
+fn push_unique_http_image(list: &mut Vec<OutboundImage>, img: OutboundImage) {
+    if !list.contains(&img) {
+        list.push(img);
+    }
 }
 
 #[cfg(test)]
@@ -787,5 +887,61 @@ extends = "gateway"
             extract_usage_tokens(&json!({"prompt_tokens": u64::MAX, "completion_tokens": 5})),
             Some(u64::MAX)
         );
+    }
+
+    #[test]
+    fn extracts_multimodal_images_from_sse_json_and_images_api() {
+        use base64::Engine as _;
+        let png = b"\x89PNG\r\n\x1a\nhttp-img".to_vec();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let data_uri = format!("data:image/png;base64,{b64}");
+
+        // 1. SSE delta.images (OpenRouter / Gemini-via-OpenAI format)
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut sse_state = HttpStreamState::default();
+        let sse_line = format!(
+            "data: {}",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "content": "画好了",
+                        "images": [{ "type": "image_url", "image_url": { "url": data_uri } }]
+                    }
+                }]
+            })
+        );
+        process_sse_line(&sse_line, &mut sse_state, &tx).unwrap();
+        assert_eq!(sse_state.text, "画好了");
+        assert_eq!(sse_state.images.len(), 1);
+        assert_eq!(
+            sse_state.images[0],
+            OutboundImage::Bytes {
+                filename: "image.png".into(),
+                bytes: png.clone(),
+                alt: None,
+            }
+        );
+
+        // 2. Non-streaming JSON array content parts
+        let mut json_state = HttpStreamState::default();
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "多模态输出" },
+                        { "type": "image_url", "image_url": { "url": data_uri } }
+                    ]
+                }
+            }]
+        });
+        process_json_body(&body, &mut json_state, &tx).unwrap();
+        assert_eq!(json_state.text, "多模态输出");
+        assert_eq!(json_state.images.len(), 1);
+
+        // 3. OpenAI Images API `{ "data": [{ "b64_json": "..." }] }`
+        let mut img_api_state = HttpStreamState::default();
+        let img_api_body = json!({ "data": [{ "b64_json": b64 }] });
+        process_json_body(&img_api_body, &mut img_api_state, &tx).unwrap();
+        assert_eq!(img_api_state.images.len(), 1);
     }
 }

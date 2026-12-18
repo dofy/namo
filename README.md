@@ -230,8 +230,8 @@ namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "
 # Inject an async task into the running `namo up` daemon via Unix IPC
 namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
 
-# Push a 0-token notification (or adaptive Card 2.0 with --card) directly to Feishu
-namo send "<markdown>" [--chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
+# Push a 0-token notification or image (or adaptive Card 2.0 with --card) directly to Feishu
+namo send ["<markdown>"] [--image <path|img_key>] [--reply-to <om_xxx> | --chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
 ```
 
 ### Feishu Cards, Secrets & Quarantine
