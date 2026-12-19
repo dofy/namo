@@ -234,6 +234,27 @@ impl OrcaRpcClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        self.call_inner(method, params, None, timeout).await
+    }
+
+    pub(crate) async fn call_with_orchestration_id(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        orchestration_request_id: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call_inner(method, params, Some(orchestration_request_id), timeout)
+            .await
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        orchestration_request_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let request_id = Uuid::new_v4().to_string();
         let mut payload = serde_json::Map::new();
         payload.insert("id".into(), Value::String(request_id.clone()));
@@ -241,6 +262,12 @@ impl OrcaRpcClient {
         payload.insert("method".into(), Value::String(method.to_string()));
         if let Some(p) = params {
             payload.insert("params".into(), p);
+        }
+        if let Some(orch_id) = orchestration_request_id {
+            payload.insert(
+                "orchestrationRequestId".into(),
+                Value::String(orch_id.to_string()),
+            );
         }
         let mut serialized = serde_json::to_string(&Value::Object(payload))?;
         serialized.push('\n');
@@ -905,6 +932,8 @@ pub struct OrcaProject {
 pub struct OrcaWorktree {
     pub id: String,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub repo_id: Option<String>,
     #[serde(default)]
     pub display_name: String,
@@ -1135,8 +1164,14 @@ pub(crate) async fn send_orca_agent_message(
     if now {
         params.insert("now".into(), Value::Bool(true));
     }
+    let orch_req_id = Uuid::new_v4().to_string();
     let val = client
-        .call("agent.send", Some(Value::Object(params)), RPC_TIMEOUT)
+        .call_with_orchestration_id(
+            "agent.send",
+            Some(Value::Object(params)),
+            &orch_req_id,
+            RPC_TIMEOUT,
+        )
         .await?;
     let status = val.get("status").and_then(Value::as_str).unwrap_or("");
     if status == "refused" {

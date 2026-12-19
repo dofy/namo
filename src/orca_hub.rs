@@ -81,6 +81,7 @@ struct CachedBotItem {
     agent: Option<String>,
     paused: bool,
     home_session_id: Option<String>,
+    all_chat_ids: Vec<(String, bool)>, // (orca_session_id, is_home)
 }
 
 #[derive(Default, Clone)]
@@ -748,20 +749,29 @@ impl OrcaHubRuntime {
         let mut items: Vec<CachedWorktreeItem> = worktrees
             .into_iter()
             .map(|w| {
-                let repo_prefix = w
-                    .repo_id
+                let project_name = w
+                    .project_id
                     .as_deref()
-                    .or_else(|| w.id.split("::").next())
-                    .unwrap_or("");
-                let project_name = project_map
-                    .get(repo_prefix)
-                    .copied()
+                    .and_then(|pid| project_map.get(pid).copied())
+                    .or_else(|| {
+                        w.repo_id
+                            .as_deref()
+                            .and_then(|rid| project_map.get(rid).copied())
+                    })
+                    .or_else(|| {
+                        w.id.split("::")
+                            .next()
+                            .and_then(|rid| project_map.get(rid).copied())
+                    })
                     .map(String::from)
                     .unwrap_or_else(|| {
-                        if !w.display_name.is_empty() {
+                        let base = path_basename(&w.path);
+                        if !base.is_empty() {
+                            base
+                        } else if !w.display_name.is_empty() {
                             w.display_name.clone()
                         } else {
-                            path_basename(&w.path)
+                            w.id.clone()
                         }
                     });
                 let chat_count = chat_counts.get(w.id.as_str()).copied().unwrap_or(0);
@@ -770,11 +780,17 @@ impl OrcaHubRuntime {
                 } else {
                     w.display_name
                 };
+                let branch = w
+                    .branch
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(w.branch.trim())
+                    .to_string();
                 CachedWorktreeItem {
                     id: w.id,
                     project_name,
                     display_name,
-                    branch: w.branch,
+                    branch,
                     path: w.path,
                     chat_count,
                 }
@@ -871,23 +887,27 @@ impl OrcaHubRuntime {
 
         let mut out = Vec::with_capacity(bots.len());
         for b in bots {
-            let home_session_id = list_orca_bot_chats(&client, &b.id, false)
+            let chats = list_orca_bot_chats(&client, &b.id, false)
                 .await
-                .ok()
-                .and_then(|chats| {
-                    chats
-                        .iter()
-                        .find(|c| c.home && !c.closed)
-                        .or_else(|| chats.iter().find(|c| !c.closed))
-                        .or_else(|| chats.first())
-                        .map(|c| strip_orca_session_prefix(&c.id).to_string())
-                });
+                .unwrap_or_default();
+            let home_session_id = chats
+                .iter()
+                .find(|c| c.home && !c.closed)
+                .or_else(|| chats.iter().find(|c| !c.closed))
+                .or_else(|| chats.first())
+                .map(|c| strip_orca_session_prefix(&c.id).to_string());
+            let all_chat_ids = chats
+                .iter()
+                .filter(|c| !c.closed)
+                .map(|c| (strip_orca_session_prefix(&c.id).to_string(), c.home))
+                .collect();
             out.push(CachedBotItem {
                 id: b.id,
                 name: b.name,
                 agent: b.agent,
                 paused: b.paused,
                 home_session_id,
+                all_chat_ids,
             });
         }
         Ok(out)
@@ -956,12 +976,15 @@ impl OrcaHubRuntime {
             }
         };
 
-        // Best-effort map of Bot Home Chat session_id -> Bot summary so Bot chats are clearly badged.
-        let mut bot_by_session: HashMap<String, CachedBotItem> = HashMap::new();
+        // Best-effort map of all Bot chats (home & secondary) -> (Bot summary, is_home)
+        let mut bot_by_session: HashMap<String, (CachedBotItem, bool)> = HashMap::new();
         if let Ok(bots) = self.fetch_bots_catalog().await {
             for b in bots {
+                for (sid, is_home) in &b.all_chat_ids {
+                    bot_by_session.insert(sid.clone(), (b.clone(), *is_home));
+                }
                 if let Some(sid) = b.home_session_id.clone() {
-                    bot_by_session.insert(sid, b);
+                    bot_by_session.entry(sid).or_insert((b, true));
                 }
             }
         }
@@ -989,13 +1012,17 @@ impl OrcaHubRuntime {
                 continue;
             }
 
-            let bot_info = bot_by_session.get(&sid);
-            if !matches_filter(&needle, &row, bot_info.map(|b| b.name.as_str())) {
+            let bot_entry = bot_by_session.get(&sid);
+            if !matches_filter(&needle, &row, bot_entry.map(|(b, _)| b.name.as_str())) {
                 continue;
             }
 
-            let (label, is_bot) = if let Some(b) = bot_info {
-                (format!("Bot · {}", b.name), true)
+            let (label, is_bot) = if let Some((b, is_home)) = bot_entry {
+                if *is_home {
+                    (b.name.clone(), true)
+                } else {
+                    (format!("{} (子会话)", b.name), true)
+                }
             } else {
                 let ws = row.workspace.trim();
                 let repo = row.repo.as_deref().unwrap_or("").trim();
@@ -1012,18 +1039,24 @@ impl OrcaHubRuntime {
                 (base, false)
             };
 
-            let snippet = row
+            let raw_snippet = row
                 .title
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case(&label)
+                        && bot_entry
+                            .map(|(b, _)| !s.eq_ignore_ascii_case(&b.name))
+                            .unwrap_or(true)
+                })
                 .or_else(|| {
                     row.last_assistant_message
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                })
-                .map(|s| truncate_inline(s, 48));
+                });
+            let snippet = raw_snippet.map(|s| truncate_inline(s, 48));
 
             switchable.push(CachedSessionItem {
                 orca_session_id: sid,
@@ -1044,8 +1077,8 @@ impl OrcaHubRuntime {
             .iter()
             .map(|s| s.orca_session_id.clone())
             .collect();
-        for (sid, b) in bot_by_session {
-            if existing_sids.contains(&sid) {
+        for (sid, (b, is_home)) in bot_by_session {
+            if !is_home || existing_sids.contains(&sid) {
                 continue;
             }
             if let Some(ref q) = needle
@@ -1057,7 +1090,7 @@ impl OrcaHubRuntime {
             }
             switchable.push(CachedSessionItem {
                 orca_session_id: sid,
-                label: format!("Bot · {}", b.name),
+                label: b.name,
                 agent: b.agent.unwrap_or_else(|| "agent".to_string()),
                 state: if b.paused { "paused" } else { "idle" }.to_string(),
                 is_bot: true,
@@ -1220,7 +1253,7 @@ impl OrcaHubRuntime {
 
         let target = HubTarget {
             orca_session_id: home_sid.clone(),
-            label: format!("Bot · {}", matched.name),
+            label: matched.name.clone(),
             agent: matched.agent.unwrap_or_else(|| "agent".to_string()),
         };
         self.set_active_target(chat_id, target.clone()).await;
@@ -2550,6 +2583,7 @@ mod tests {
                 agent: Some("claude".into()),
                 paused: false,
                 home_session_id: Some("s1".into()),
+                all_chat_ids: vec![("s1".into(), true)],
             },
             CachedBotItem {
                 id: "b2".into(),
@@ -2557,6 +2591,7 @@ mod tests {
                 agent: Some("codex".into()),
                 paused: false,
                 home_session_id: Some("s2".into()),
+                all_chat_ids: vec![("s2".into(), true)],
             },
         ];
         assert_eq!(resolve_bot_choice(&bots, "2").unwrap().name, "Engineer");
@@ -2629,7 +2664,16 @@ mod tests {
                     "project.list" => json!({ "projects": [{ "id": "p1", "displayName": "namo", "kind": "git" }] }),
                     "worktree.list" => json!({ "worktrees": [{ "id": "p1::/tmp/namo", "displayName": "namo", "branch": "main", "path": "/tmp/namo", "isArchived": false }] }),
                     "agent.list" => json!({ "agents": [{ "orcaSessionId": "sess-1", "kind": "chat", "agent": "codex", "state": "idle", "worktreeId": "p1::/tmp/namo", "workspace": "namo", "updatedAt": 100 }] }),
-                    "agent.send" => json!({ "status": "accepted", "receipt": { "requestId": "req-1", "orcaSessionId": "sess-1", "delivery": "admitted_submitted" } }),
+                    "agent.send" => {
+                        assert!(
+                            req.get("orchestrationRequestId")
+                                .and_then(Value::as_str)
+                                .map(|s| !s.is_empty())
+                                .unwrap_or(false),
+                            "agent.send must carry top-level orchestrationRequestId"
+                        );
+                        json!({ "status": "accepted", "receipt": { "requestId": "req-1", "orcaSessionId": "sess-1", "delivery": "admitted_submitted" } })
+                    }
                     "agent.wait" => json!({ "status": "done", "outcome": "success" }),
                     "agent.read" => json!({ "orcaSessionId": "sess-1", "kind": "chat", "agent": "codex", "state": "idle", "entries": [{ "kind": "message", "role": "user", "text": "hi" }, { "kind": "message", "role": "assistant", "text": "hello from orca" }] }),
                     _ => json!({}),
