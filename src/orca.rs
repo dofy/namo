@@ -106,8 +106,17 @@ pub enum FeishuModeCommand {
     AlreadyOrca,
 }
 
-/// Parses a `/mode` command from Feishu text or Orca `lastAsked` text.
-/// Strips leading Feishu `@_user_N` placeholders before matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NlModeCommand {
+    Status,
+    Switch {
+        target: AgentMode,
+        bot_selector: Option<String>,
+    },
+}
+
+/// Parses a `/mode` command (or unambiguous natural-language mode switch phrase) from Feishu text
+/// or Orca `lastAsked` text. Strips leading Feishu `@_user_N` placeholders before matching.
 pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
     let candidate = raw
         .lines()
@@ -117,16 +126,355 @@ pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
         .unwrap_or("");
     let cleaned = strip_leading_feishu_mentions(candidate);
     let mut parts = cleaned.split_whitespace();
-    let cmd = parts.next()?;
-    if !cmd.eq_ignore_ascii_case("/mode") {
+    if let Some(cmd) = parts.next()
+        && cmd.eq_ignore_ascii_case("/mode")
+    {
+        return match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("status") => Some(FeishuModeCommand::Status),
+            Some("native") | Some("agent") => {
+                Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
+            }
+            Some("orca-hub") | Some("hub") => {
+                Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub))
+            }
+            Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
+            _ => Some(FeishuModeCommand::Status),
+        };
+    }
+
+    // Only allow natural-language mode switching on short single-line utterances so multi-line
+    // prompts or discussions mentioning mode names are never hijacked.
+    if raw.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
         return None;
     }
-    match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("status") => Some(FeishuModeCommand::Status),
-        Some("native") | Some("agent") => Some(FeishuModeCommand::SwitchMode(AgentMode::Native)),
-        Some("orca-hub") | Some("hub") => Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub)),
-        Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
-        _ => Some(FeishuModeCommand::Status),
+    match parse_nl_mode_command(cleaned)? {
+        NlModeCommand::Status => Some(FeishuModeCommand::Status),
+        NlModeCommand::Switch {
+            target: AgentMode::Orca,
+            ..
+        } => Some(FeishuModeCommand::AlreadyOrca),
+        NlModeCommand::Switch { target, .. } => Some(FeishuModeCommand::SwitchMode(target)),
+    }
+}
+
+/// Parses short, unambiguous natural-language mode-switch phrases (Chinese & English),
+/// such as "切到 orca-hub", "切回原生模式", "退出 orca", "切换到 orca Engineer", "现在是什么模式".
+/// Strictly bounded to prevent false positives inside normal conversations.
+pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
+    let trimmed = strip_leading_feishu_mentions(raw.trim());
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\n') {
+        return None;
+    }
+    if trimmed.chars().count() > 42 {
+        return None;
+    }
+    if trimmed.contains("http://") || trimmed.contains("https://") || trimmed.contains('`') {
+        return None;
+    }
+
+    let cleaned = strip_nl_wrappers(trimmed);
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Reject multi-clause sentences (commas / periods / semicolons inside the phrase)
+    if cleaned.contains(['，', ',', '。', '；', ';', '？', '?', '！', '!']) {
+        return None;
+    }
+
+    let lower = cleaned.to_ascii_lowercase();
+    let compact = lower.replace([' ', '\t'], "");
+
+    // 1. Mode status queries
+    if matches!(
+        compact.as_str(),
+        "当前模式"
+            | "现在是什么模式"
+            | "现在什么模式"
+            | "当前是什么模式"
+            | "目前是什么模式"
+            | "是什么模式"
+            | "什么模式"
+            | "查看模式"
+            | "查看当前模式"
+            | "看下模式"
+            | "看看模式"
+            | "模式状态"
+            | "whichmode"
+            | "currentmode"
+            | "whatmode"
+            | "modestatus"
+    ) {
+        return Some(NlModeCommand::Status);
+    }
+
+    // 2. Explicit exit-Orca phrases -> Native
+    for exit_verb in ["退出", "关闭", "离开", "exit ", "leave "] {
+        if let Some(rest) = strip_prefix_ci(&cleaned, exit_verb) {
+            let rest_compact = rest.trim().to_ascii_lowercase().replace([' ', '\t'], "");
+            if matches!(
+                rest_compact.as_str(),
+                "orca"
+                    | "orca模式"
+                    | "orca-hub"
+                    | "orcahub"
+                    | "orca-hub模式"
+                    | "orcahub模式"
+                    | "orca控制台"
+                    | "orca控制台模式"
+                    | "hub"
+                    | "hub模式"
+            ) {
+                return Some(NlModeCommand::Switch {
+                    target: AgentMode::Native,
+                    bot_selector: None,
+                });
+            }
+        }
+    }
+
+    // 3. Switch-verb + mode target
+    const STRICT_SWITCH_VERBS: &[&str] = &[
+        "切换回",
+        "切回到",
+        "切回",
+        "回到",
+        "返回到",
+        "返回",
+        "恢复到",
+        "恢复",
+        "切换到",
+        "切到",
+        "切换为",
+        "切换成",
+        "切换",
+        "换回",
+        "换到",
+        "换成",
+        "转到",
+        "转为",
+        "进入",
+        "开启",
+        "打开",
+        "改回",
+        "改到",
+        "改为",
+        "改成",
+        "switch back to ",
+        "switch to ",
+        "change mode to ",
+        "set mode to ",
+        "use mode ",
+        "back to ",
+        "enter ",
+    ];
+    const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给"];
+
+    let mut matched_rest: Option<(&str, bool)> = None;
+    for verb in STRICT_SWITCH_VERBS {
+        if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
+            matched_rest = Some((rest, true));
+            break;
+        }
+    }
+    if matched_rest.is_none() {
+        for verb in SOFT_USE_VERBS {
+            if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
+                matched_rest = Some((rest, false));
+                break;
+            }
+        }
+    }
+
+    let (raw_target, allow_bot_selector) = matched_rest?;
+    let target_trimmed = raw_target
+        .trim()
+        .trim_start_matches("一下")
+        .trim_start_matches("the ")
+        .trim();
+    if target_trimmed.is_empty() {
+        return None;
+    }
+
+    let target_compact = target_trimmed
+        .to_ascii_lowercase()
+        .replace([' ', '\t'], "");
+
+    // Native targets
+    if matches!(
+        target_compact.as_str(),
+        "native"
+            | "native模式"
+            | "原生"
+            | "原生模式"
+            | "本地模式"
+            | "普通模式"
+            | "默认模式"
+            | "namo"
+            | "namo模式"
+            | "namo原生"
+            | "namo原生模式"
+            | "agent"
+            | "agent模式"
+    ) {
+        return Some(NlModeCommand::Switch {
+            target: AgentMode::Native,
+            bot_selector: None,
+        });
+    }
+
+    // OrcaHub targets
+    if matches!(
+        target_compact.as_str(),
+        "orca-hub"
+            | "orca-hub模式"
+            | "orcahub"
+            | "orcahub模式"
+            | "orca控制台"
+            | "orca控制台模式"
+            | "orca中控"
+            | "orca中控模式"
+            | "orca路由"
+            | "orca路由模式"
+            | "hub"
+            | "hub模式"
+            | "控制台模式"
+    ) {
+        return Some(NlModeCommand::Switch {
+            target: AgentMode::OrcaHub,
+            bot_selector: None,
+        });
+    }
+
+    // Orca 1:1 targets (exact)
+    if matches!(
+        target_compact.as_str(),
+        "orca"
+            | "orca模式"
+            | "orca原生"
+            | "orca原生模式"
+            | "orca直连"
+            | "orca直连模式"
+            | "orca接管"
+            | "orca原生接管"
+    ) {
+        return Some(NlModeCommand::Switch {
+            target: AgentMode::Orca,
+            bot_selector: None,
+        });
+    }
+
+    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切换到 orca 原生 PM"
+    if allow_bot_selector {
+        for prefix in [
+            "orca原生模式",
+            "orca 原生模式",
+            "orca原生",
+            "orca 原生",
+            "orca模式",
+            "orca 模式",
+            "orca ",
+        ] {
+            if let Some(after) = strip_prefix_ci(target_trimmed, prefix) {
+                let bot = after
+                    .trim()
+                    .trim_start_matches('的')
+                    .trim_end_matches("模式")
+                    .trim();
+                if !bot.is_empty()
+                    && bot.chars().count() <= 24
+                    && !bot.contains(char::is_whitespace)
+                    && !matches!(
+                        bot.to_ascii_lowercase().as_str(),
+                        "hub" | "控制台" | "中控" | "路由" | "项目" | "会话" | "session" | "bot"
+                    )
+                {
+                    return Some(NlModeCommand::Switch {
+                        target: AgentMode::Orca,
+                        bot_selector: Some(bot.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    const LEADING: &[&str] = &[
+        "请帮我",
+        "麻烦帮我",
+        "帮我",
+        "请给我",
+        "给我",
+        "麻烦",
+        "请",
+        "我想",
+        "我要",
+        "把模式",
+        "将模式",
+        "把当前模式",
+        "现在",
+        "直接",
+        "马上",
+        "立刻",
+        "please ",
+        "can you ",
+        "could you ",
+    ];
+    const TRAILING: &[&str] = &[
+        "。", ".", "！", "!", "？", "?", "吧", "呢", "呀", "啊", "哦", "哈", "吗", "一下",
+        " please",
+    ];
+    loop {
+        let before = s.clone();
+        for p in LEADING {
+            if let Some(rest) = strip_prefix_ci(&s, p) {
+                s = rest.trim_start().to_string();
+                break;
+            }
+        }
+        for suf in TRAILING {
+            if let Some(rest) = strip_suffix_ci(&s, suf) {
+                s = rest.trim_end().to_string();
+                break;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_ascii() {
+        let bytes = prefix.len();
+        if s.len() >= bytes
+            && s.is_char_boundary(bytes)
+            && s[..bytes].eq_ignore_ascii_case(prefix)
+        {
+            return Some(&s[bytes..]);
+        }
+        None
+    } else {
+        s.strip_prefix(prefix)
+    }
+}
+
+pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_ascii() {
+        let bytes = suffix.len();
+        if s.len() >= bytes
+            && s.is_char_boundary(s.len() - bytes)
+            && s[s.len() - bytes..].eq_ignore_ascii_case(suffix)
+        {
+            return Some(&s[..s.len() - bytes]);
+        }
+        None
+    } else {
+        s.strip_suffix(suffix)
     }
 }
 
@@ -2639,5 +2987,75 @@ user_data_path = "{}"
             }
             other => panic!("expected Ambiguous for multiple unmatched bots, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_natural_language_mode_commands_without_false_positives() {
+        assert_eq!(
+            parse_nl_mode_command("帮我切到 orca-hub 模式吧"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::OrcaHub,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("进入 orca 控制台"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::OrcaHub,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切回原生模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("退出 orca 模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("请切换到 orca Engineer"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("switch to orca-hub"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::OrcaHub,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("现在是什么模式？"),
+            Some(NlModeCommand::Status)
+        );
+        assert_eq!(
+            parse_feishu_mode_command("@_user_1 切回 native"),
+            Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
+        );
+        assert_eq!(
+            parse_feishu_mode_command("切到 orca-hub"),
+            Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub))
+        );
+
+        // False-positive guards
+        assert_eq!(parse_nl_mode_command("用 orca 帮我跑一下测试"), None);
+        assert_eq!(parse_nl_mode_command("帮我把主题切换到 dark 模式"), None);
+        assert_eq!(
+            parse_nl_mode_command("我觉得切换到 orca-hub 模式会更好，你怎么看？"),
+            None
+        );
+        assert_eq!(
+            parse_feishu_mode_command("第一行讨论一下\n切回原生模式"),
+            None
+        );
     }
 }

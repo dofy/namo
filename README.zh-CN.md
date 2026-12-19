@@ -183,6 +183,7 @@ Namo 提供两种与 Orca（`orca.dev`）协同的独立运行模式，与原生
    - Namo 保持持有飞书长连接与 CardKit 2.0 自适应流式卡片，直接通过 Orca 本地 Unix Socket RPC（`orca-runtime.json`）操控所有项目、工作区会话与多个 Orca Bot，免配对且指令零 token 消耗：
    - `/projects`（`/p`）查看项目与工作区 · `/sessions [关键词]`（`/s`）查看可对话会话 · `/bots`（`/b`）查看所有 Bot
    - `/use <编号|session_id>` 切换任意项目会话 · `/bot <名称|编号>` 直连任意 Orca Bot · `/new <项目> [agent]` 新建 chat 会话 · `/history [条数]` 查看上下文
+   - **同时支持自然语言零 token 切换与浏览**：例如直接说「有哪些项目」「看看会话」「有哪些 bot」「切到 PM」「切到第五个会话」「找 Engineer 聊」「切到 PM，帮我看下进度」（一句切换并立即发问），以及「切到 orca-hub」「切回原生模式」「退出 orca」。
    - 绑定目标后直接发消息即以 Namo 流式卡片实时对话，并与桌面端 `Orca.app` 双向同步。
 2. **`mode = "orca"`（1:1 原生移交）**
    - Namo 完全旁路自身飞书 WS、CardKit、记忆与引擎，直接通过 `bots.lark.connectManual` 把飞书凭据交给 Orca 原生飞书连接器接管（绑定单个 Orca Bot，完整支持 Orca 原生审批/提问按钮卡片与群聊话题）。
