@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{AgentBundle, CardConfig, load_providers};
+use crate::config::{
+    AgentBundle, AgentMode, CardConfig, load_providers, set_agent_mode_in_dir,
+    set_orca_bot_id_in_dir,
+};
 use crate::db::Store;
 use crate::engine::{
     self, MAX_OUTBOUND_IMAGE_BYTES, OutboundImage, StreamEvent, ToolStepInfo, TurnRequest,
@@ -22,6 +25,9 @@ use crate::engine::{
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{BODY_ELEMENT_ID, CardPhase, CardRenderState, build_card_json};
 use crate::memory::load_memory_context;
+use crate::orca::{
+    BotTargetResolution, check_orca_readiness, format_bot_selection_help, preview_orca_bot_target,
+};
 use crate::secrets::EnvStore;
 
 #[derive(Debug, Clone)]
@@ -35,6 +41,15 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
 }
 
+enum SlashAction {
+    ReplyOnly(String),
+    SwitchMode {
+        target: AgentMode,
+        reply: String,
+        bot_id_to_save: Option<String>,
+    },
+}
+
 #[derive(Clone)]
 pub struct FeishuRuntime {
     pub bundle: Arc<RwLock<AgentBundle>>,
@@ -46,6 +61,8 @@ pub struct FeishuRuntime {
     pub concurrency_sem: Arc<Semaphore>,
     pub engine_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub model_overrides: Arc<Mutex<HashMap<String, String>>>,
+    pub mode_switch_tx: Option<mpsc::UnboundedSender<(AgentMode, Option<String>)>>,
+    pub pending_mode_origin: Arc<Mutex<Option<String>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub in_flight: Arc<AtomicUsize>,
     pub in_flight_notify: Arc<Notify>,
@@ -70,10 +87,22 @@ impl FeishuRuntime {
             concurrency_sem: Arc::new(Semaphore::new(concurrency.max(1))),
             engine_overrides: Arc::new(Mutex::new(HashMap::new())),
             model_overrides: Arc::new(Mutex::new(HashMap::new())),
+            mode_switch_tx: None,
+            pending_mode_origin: Arc::new(Mutex::new(None)),
             shutdown_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
             in_flight_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn with_mode_switch(
+        mut self,
+        tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
+        pending_origin: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        self.mode_switch_tx = Some(tx);
+        self.pending_mode_origin = pending_origin;
+        self
     }
 
     pub fn begin_shutdown(&self) {
@@ -224,8 +253,48 @@ impl FeishuRuntime {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         let trimmed = msg.text.trim();
-        if let Some(reply) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
-            self.send_plain_reply(&msg, &reply).await?;
+        if let Some(action) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
+            match action {
+                SlashAction::ReplyOnly(reply) => {
+                    self.send_plain_reply(&msg, &reply).await?;
+                }
+                SlashAction::SwitchMode {
+                    target,
+                    reply,
+                    bot_id_to_save,
+                } => {
+                    let bundle_dir = self.bundle.read().await.dir.clone();
+                    // 1. Send immediate Feishu ack BEFORE writing agent.toml so notify cannot
+                    //    race ahead and shut down our runtime before the reply completes.
+                    self.send_plain_reply(&msg, &reply).await?;
+                    // 2. Record origin_chat_id in shared slot BEFORE persisting agent.toml so
+                    //    even if the file watcher fires first, `origin_chat_id` is preserved.
+                    *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
+                    if let Some(bid) = bot_id_to_save.as_deref()
+                        && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
+                    {
+                        *self.pending_mode_origin.lock().await = None;
+                        self.send_plain_reply(
+                            &msg,
+                            &format!("切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if let Err(e) = set_agent_mode_in_dir(&bundle_dir, target) {
+                        *self.pending_mode_origin.lock().await = None;
+                        self.send_plain_reply(
+                            &msg,
+                            &format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if let Some(tx) = &self.mode_switch_tx {
+                        let _ = tx.send((target, Some(msg.chat_id.clone())));
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -487,13 +556,14 @@ impl FeishuRuntime {
         Ok(())
     }
 
-    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<String> {
+    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<SlashAction> {
         let mut parts = text.split_whitespace();
         let cmd = parts.next()?;
+        let ok = |reply: String| Some(SlashAction::ReplyOnly(reply));
         match cmd {
             "/reset" | "/new" => {
                 let _ = self.store.clear_session(chat_id);
-                Some("已重置当前会话上下文，下一条消息将开启全新对话。".into())
+                ok("已重置当前会话上下文，下一条消息将开启全新对话。".into())
             }
             "/engine" => {
                 if let Some(eng) = parts.next() {
@@ -505,9 +575,12 @@ impl FeishuRuntime {
                                 .await
                                 .insert(chat_id.to_string(), r.name.clone());
                             let _ = self.store.clear_session(chat_id);
-                            Some(format!("已将当前会话引擎切换为 `{}`（协议：{:?}）。", r.name, r.protocol))
+                            ok(format!(
+                                "已将当前会话引擎切换为 `{}`（协议：{:?}）。",
+                                r.name, r.protocol
+                            ))
                         }
-                        Err(e) => Some(format!("切换失败：{e}")),
+                        Err(e) => ok(format!("切换失败：{e}")),
                     }
                 } else {
                     let cur = self
@@ -517,23 +590,113 @@ impl FeishuRuntime {
                         .get(chat_id)
                         .cloned()
                         .unwrap_or_else(|| "默认".into());
-                    Some(format!("当前会话引擎：`{cur}`。用法：`/engine agy|claude|codex|<custom>`"))
+                    ok(format!(
+                        "当前会话引擎：`{cur}`。用法：`/engine agy|claude|codex|<custom>`"
+                    ))
                 }
             }
             "/model" => {
                 if let Some(m) = parts.next() {
                     if m == "default" || m == "reset" {
                         self.model_overrides.lock().await.remove(chat_id);
-                        Some("已恢复默认模型。".into())
+                        ok("已恢复默认模型。".into())
                     } else {
                         self.model_overrides
                             .lock()
                             .await
                             .insert(chat_id.to_string(), m.to_string());
-                        Some(format!("已设置当前会话模型为 `{m}`。"))
+                        ok(format!("已设置当前会话模型为 `{m}`。"))
                     }
                 } else {
-                    Some("用法：`/model <model-name>` 或 `/model default`".into())
+                    ok("用法：`/model <model-name>` 或 `/model default`".into())
+                }
+            }
+            "/mode" => {
+                let bundle = self.bundle.read().await.clone();
+                let arg = parts.next().map(|s| s.to_ascii_lowercase());
+                match arg.as_deref() {
+                    None | Some("status") => {
+                        let readiness = check_orca_readiness(&bundle.config.orca).await;
+                        ok(format!(
+                            "**当前模式：`native`**（Namo 原生卡片 / 记忆 / 多引擎）\n\
+                             - 本机 Orca：{}\n\
+                             - 用法：`/mode native` | `/mode orca-hub`（Orca 路由控制台）| `/mode orca [Bot名]`（Orca 原生 1:1 接管）",
+                            readiness.summary_line()
+                        ))
+                    }
+                    Some("native") | Some("agent") => ok("当前已是 `native` 模式。".into()),
+                    Some("orca-hub") | Some("hub") => {
+                        let readiness = check_orca_readiness(&bundle.config.orca).await;
+                        if !readiness.can_start() {
+                            return ok(readiness.unavailable_message());
+                        }
+                        Some(SlashAction::SwitchMode {
+                            target: AgentMode::OrcaHub,
+                            reply: "🔄 正在切换到 `orca-hub` 模式（Orca 路由控制台：`/projects` `/sessions` `/bots` `/use` `/bot`）…"
+                                .into(),
+                            bot_id_to_save: None,
+                        })
+                    }
+                    Some("orca") => {
+                        let bot_selector = parts.collect::<Vec<_>>().join(" ");
+                        let bot_selector = (!bot_selector.trim().is_empty())
+                            .then_some(bot_selector.trim().to_string());
+                        let readiness = check_orca_readiness(&bundle.config.orca).await;
+                        if !readiness.can_start() {
+                            return ok(readiness.unavailable_message());
+                        }
+                        // Pre-check Orca bot target when Orca is already running so multi-bot
+                        // hosts get immediate `/mode orca <Bot名>` guidance instead of a failed switch.
+                        let app_id = bundle
+                            .load_feishu_creds(None)
+                            .ok()
+                            .map(|c| c.app_id.trim().to_string());
+                        let mut bot_id_to_save: Option<String> = None;
+                        if let Ok(resolution) = preview_orca_bot_target(
+                            &bundle,
+                            app_id.as_deref(),
+                            bot_selector.as_deref(),
+                        )
+                        .await
+                        {
+                            match resolution {
+                                BotTargetResolution::Matched { id, .. } => {
+                                    if bot_selector.is_some() {
+                                        bot_id_to_save = Some(id);
+                                    }
+                                }
+                                BotTargetResolution::Ambiguous { available } => {
+                                    return ok(format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &available,
+                                        true,
+                                    ));
+                                }
+                                BotTargetResolution::NoBots => {
+                                    return ok(format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &[],
+                                        true,
+                                    ));
+                                }
+                                BotTargetResolution::RuntimeUnavailable => {
+                                    if let Some(sel) = bot_selector {
+                                        bot_id_to_save = Some(sel);
+                                    }
+                                }
+                            }
+                        }
+                        Some(SlashAction::SwitchMode {
+                            target: AgentMode::Orca,
+                            reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
+                                    （随时发送 `/mode orca-hub` 或 `/mode native` 可切换模式）"
+                                .into(),
+                            bot_id_to_save,
+                        })
+                    }
+                    Some(other) => ok(format!(
+                        "未知模式 `{other}`。用法：`/mode native` | `/mode orca-hub` | `/mode orca [Bot名]`"
+                    )),
                 }
             }
             "/status" => {
@@ -550,11 +713,16 @@ impl FeishuRuntime {
                     .config
                     .feishu
                     .as_ref()
-                    .map(|f| format!("mode={}, theme={}, header={}, accent={}", f.card.mode, f.card.theme, f.card.header_style, f.card.accent))
+                    .map(|f| {
+                        format!(
+                            "mode={}, theme={}, header={}, accent={}",
+                            f.card.mode, f.card.theme, f.card.header_style, f.card.accent
+                        )
+                    })
                     .unwrap_or_else(|| "plain".into());
                 let turns = sess.as_ref().map(|s| s.turns).unwrap_or(0);
-                Some(format!(
-                    "**{} 运行状态**\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
+                ok(format!(
+                    "**{} 运行状态**\n- 模式：`native`（`/mode orca-hub` 进 Orca 控制台，`/mode orca` 切 Orca 原生）\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
                     bundle.config.agent.display_name,
                     eng,
                     turns,
@@ -567,82 +735,12 @@ impl FeishuRuntime {
     }
 
     async fn send_plain_reply(&self, msg: &InboundMessage, markdown: &str) -> Result<()> {
-        let content = serde_json::to_string(&json!({
-            "zh_cn": { "content": [[{ "tag": "md", "text": markdown }]] }
-        }))?;
-        if msg.message_id.starts_with("namo_syn_") {
-            self.api
-                .send_message("chat_id", &msg.chat_id, "post", &content)
-                .await?;
-        } else {
-            self.api
-                .reply_message(&msg.message_id, "post", &content)
-                .await?;
-        }
-        Ok(())
+        send_plain_reply_to(&self.api, msg, markdown).await
     }
 
     async fn parse_message_event(&self, ev: &Value) -> Option<InboundMessage> {
-        let msg = ev.pointer("/event/message")?;
-        let message_id = msg.get("message_id")?.as_str()?.to_string();
-        let chat_id = msg.get("chat_id")?.as_str()?.to_string();
-        let chat_type = msg
-            .get("chat_type")
-            .and_then(|x| x.as_str())
-            .unwrap_or("p2p")
-            .to_string();
-        let sender_open_id = ev
-            .pointer("/event/sender/sender_id/open_id")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let msg_type = msg.get("message_type").and_then(|x| x.as_str()).unwrap_or("text");
-        let raw_content = msg.get("content").and_then(|x| x.as_str()).unwrap_or("{}");
-        let parsed: Value = serde_json::from_str(raw_content).unwrap_or_else(|_| json!({}));
-
-        let mut text = match msg_type {
-            "text" => parsed
-                .get("text")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
-            "post" => extract_post_text(&parsed),
-            "image" => "[用户发送了一张图片]".to_string(),
-            "file" => {
-                let name = parsed.get("file_name").and_then(|x| x.as_str()).unwrap_or("file");
-                format!("[用户发送了文件: {name}]")
-            }
-            "audio" => "[用户发送了一段语音]".to_string(),
-            "media" => "[用户发送了一段视频]".to_string(),
-            other => format!("[收到 {other} 类型消息]"),
-        };
-
         let bot_oid = self.bot_open_id.read().await.clone();
-        let mut mentions_bot = false;
-        if let Some(mentions) = msg.get("mentions").and_then(|x| x.as_array()) {
-            for m in mentions {
-                let m_oid = m.pointer("/id/open_id").and_then(|x| x.as_str());
-                if bot_oid.is_some() && m_oid == bot_oid.as_deref() {
-                    mentions_bot = true;
-                }
-                if let Some(key) = m.get("key").and_then(|x| x.as_str()) {
-                    text = text.replace(key, "").trim().to_string();
-                }
-            }
-            if bot_oid.is_none() && !mentions.is_empty() {
-                mentions_bot = true;
-            }
-        }
-
-        Some(InboundMessage {
-            message_id,
-            chat_id,
-            chat_type,
-            sender_open_id,
-            text,
-            attachments: Vec::new(),
-            mentions_bot,
-        })
+        parse_inbound_event(ev, bot_oid.as_deref())
     }
 
     async fn download_event_attachments(
@@ -687,14 +785,99 @@ impl FeishuRuntime {
     }
 }
 
-enum CardDelivery {
+pub(crate) async fn send_plain_reply_to(
+    api: &FeishuApi,
+    msg: &InboundMessage,
+    markdown: &str,
+) -> Result<()> {
+    let content = serde_json::to_string(&json!({
+        "zh_cn": { "content": [[{ "tag": "md", "text": markdown }]] }
+    }))?;
+    if msg.message_id.starts_with("namo_syn_") {
+        api.send_message("chat_id", &msg.chat_id, "post", &content)
+            .await?;
+    } else {
+        api.reply_message(&msg.message_id, "post", &content).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_inbound_event(ev: &Value, bot_open_id: Option<&str>) -> Option<InboundMessage> {
+    let msg = ev.pointer("/event/message")?;
+    let message_id = msg.get("message_id")?.as_str()?.to_string();
+    let chat_id = msg.get("chat_id")?.as_str()?.to_string();
+    let chat_type = msg
+        .get("chat_type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("p2p")
+        .to_string();
+    let sender_open_id = ev
+        .pointer("/event/sender/sender_id/open_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let msg_type = msg
+        .get("message_type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("text");
+    let raw_content = msg.get("content").and_then(|x| x.as_str()).unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(raw_content).unwrap_or_else(|_| json!({}));
+
+    let mut text = match msg_type {
+        "text" => parsed
+            .get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        "post" => extract_post_text(&parsed),
+        "image" => "[用户发送了一张图片]".to_string(),
+        "file" => {
+            let name = parsed
+                .get("file_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("file");
+            format!("[用户发送了文件: {name}]")
+        }
+        "audio" => "[用户发送了一段语音]".to_string(),
+        "media" => "[用户发送了一段视频]".to_string(),
+        other => format!("[收到 {other} 类型消息]"),
+    };
+
+    let mut mentions_bot = false;
+    if let Some(mentions) = msg.get("mentions").and_then(|x| x.as_array()) {
+        for m in mentions {
+            let m_oid = m.pointer("/id/open_id").and_then(|x| x.as_str());
+            if bot_open_id.is_some() && m_oid == bot_open_id {
+                mentions_bot = true;
+            }
+            if let Some(key) = m.get("key").and_then(|x| x.as_str()) {
+                text = text.replace(key, "").trim().to_string();
+            }
+        }
+        if bot_open_id.is_none() && !mentions.is_empty() {
+            mentions_bot = true;
+        }
+    }
+
+    Some(InboundMessage {
+        message_id,
+        chat_id,
+        chat_type,
+        sender_open_id,
+        text,
+        attachments: Vec::new(),
+        mentions_bot,
+    })
+}
+
+pub(crate) enum CardDelivery {
     CardKit { card_id: String, seq: i64 },
     Patch { message_id: String },
     Plain,
 }
 
 impl CardDelivery {
-    async fn start(
+    pub(crate) async fn start(
         api: &FeishuApi,
         msg: &InboundMessage,
         cfg: &CardConfig,
@@ -744,7 +927,7 @@ impl CardDelivery {
         }
     }
 
-    async fn update(
+    pub(crate) async fn update(
         &mut self,
         api: &FeishuApi,
         cfg: &CardConfig,
@@ -774,7 +957,7 @@ impl CardDelivery {
         }
     }
 
-    async fn finish(
+    pub(crate) async fn finish(
         &mut self,
         api: &FeishuApi,
         msg: &InboundMessage,
@@ -1254,7 +1437,7 @@ fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<String> {
     chunks
 }
 
-fn format_shutdown_interrupted_body(existing: &str) -> String {
+pub(crate) fn format_shutdown_interrupted_body(existing: &str) -> String {
     const NOTICE: &str = "⚠️ **服务正在重启或停止，本次回复已中断**，请稍后重试。";
     if existing.trim().is_empty() {
         NOTICE.to_string()
@@ -1263,13 +1446,13 @@ fn format_shutdown_interrupted_body(existing: &str) -> String {
     }
 }
 
-struct InFlightGuard {
+pub(crate) struct InFlightGuard {
     counter: Arc<AtomicUsize>,
     notify: Arc<Notify>,
 }
 
 impl InFlightGuard {
-    fn new(counter: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+    pub(crate) fn new(counter: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
         Self { counter, notify }
     }

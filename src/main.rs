@@ -5,6 +5,8 @@ mod doctor;
 mod engine;
 mod feishu;
 mod memory;
+mod orca;
+mod orca_hub;
 mod secrets;
 mod service;
 mod spawn;
@@ -18,7 +20,10 @@ use serde_json::json;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-use crate::config::{AgentBundle, expand_tilde, load_providers, resolve_agent_dir};
+use crate::config::{
+    AgentBundle, AgentMode, expand_tilde, load_providers, resolve_agent_dir, set_agent_mode_in_dir,
+    set_orca_bot_id_in_dir,
+};
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
 use crate::engine::TurnRequest;
@@ -48,6 +53,9 @@ enum Commands {
         /// Agent ID
         #[arg(long)]
         id: Option<String>,
+        /// Runtime mode: native (Namo engines), orca (Orca native Feishu handoff), or orca-hub (Namo Feishu router to Orca sessions/bots)
+        #[arg(long, value_enum)]
+        mode: Option<CliAgentMode>,
         /// Display name on Feishu cards (defaults to Feishu bot name or "Namo")
         #[arg(long)]
         name: Option<String>,
@@ -70,6 +78,18 @@ enum Commands {
         feishu: Option<PathBuf>,
         #[arg(long = "allow-user")]
         allow_users: Vec<String>,
+    },
+
+    /// Show or switch the agent's runtime mode (native | orca | orca-hub)
+    Mode {
+        /// Target mode (omit to inspect current mode and Orca availability)
+        #[arg(value_enum)]
+        target: Option<CliAgentMode>,
+        /// Optional Orca bot name or ID to bind when switching to `orca` mode
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 
     /// Interactive terminal chat or single-shot prompt using the configured agent bundle
@@ -248,6 +268,25 @@ enum Commands {
 
     #[command(hide = true, name = "_spawn-worker")]
     SpawnWorker { id: String },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliAgentMode {
+    #[value(alias = "agent")]
+    Native,
+    Orca,
+    #[value(name = "orca-hub", alias = "hub")]
+    OrcaHub,
+}
+
+impl From<CliAgentMode> for AgentMode {
+    fn from(value: CliAgentMode) -> Self {
+        match value {
+            CliAgentMode::Native => AgentMode::Native,
+            CliAgentMode::Orca => AgentMode::Orca,
+            CliAgentMode::OrcaHub => AgentMode::OrcaHub,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -493,6 +532,7 @@ async fn main() -> Result<()> {
         Commands::Init {
             dir,
             id,
+            mode,
             name,
             engine,
             allow_users,
@@ -501,6 +541,7 @@ async fn main() -> Result<()> {
             ui::run_init(ui::InitOptions {
                 dir,
                 id,
+                mode: mode.map(Into::into),
                 name,
                 engine,
                 allow_users,
@@ -515,6 +556,79 @@ async fn main() -> Result<()> {
         } => {
             let d = resolve_agent_dir(dir.as_deref())?;
             daemon::run_up(&d, feishu.as_deref(), allow_users).await
+        }
+        Commands::Mode { target, bot, dir } => {
+            let d = resolve_agent_dir(dir.as_deref())?;
+            let bundle = AgentBundle::load(&d)?;
+            let readiness = orca::check_orca_readiness(&bundle.config.orca).await;
+            match target.map(Into::<AgentMode>::into) {
+                None => {
+                    println!("mode: {}", bundle.config.agent.mode);
+                    println!("orca: {}", readiness.summary_line());
+                    Ok(())
+                }
+                Some(mode) => {
+                    if mode.uses_orca() && !readiness.can_start() {
+                        bail!("{}", readiness.unavailable_message());
+                    }
+                    if mode == AgentMode::Orca {
+                        let app_id = bundle
+                            .load_feishu_creds(None)
+                            .ok()
+                            .map(|c| c.app_id.trim().to_string());
+                        match orca::preview_orca_bot_target(
+                            &bundle,
+                            app_id.as_deref(),
+                            bot.as_deref(),
+                        )
+                        .await?
+                        {
+                            orca::BotTargetResolution::Matched { id, name } => {
+                                if bot.is_some() {
+                                    set_orca_bot_id_in_dir(&bundle.dir, &id)?;
+                                    println!("bound [orca].bot_id to `{name}` ({id})");
+                                }
+                            }
+                            orca::BotTargetResolution::Ambiguous { available } => {
+                                bail!(
+                                    "{}",
+                                    orca::format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &available,
+                                        false
+                                    )
+                                );
+                            }
+                            orca::BotTargetResolution::NoBots => {
+                                bail!(
+                                    "{}",
+                                    orca::format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &[],
+                                        false
+                                    )
+                                );
+                            }
+                            orca::BotTargetResolution::RuntimeUnavailable => {
+                                if let Some(sel) = bot.as_deref() {
+                                    set_orca_bot_id_in_dir(&bundle.dir, sel)?;
+                                }
+                            }
+                        }
+                    }
+                    if bundle.config.agent.mode == mode && bot.is_none() {
+                        println!("already in `{}` mode", mode.as_str());
+                        return Ok(());
+                    }
+                    set_agent_mode_in_dir(&bundle.dir, mode)?;
+                    println!(
+                        "switched `{}` to `{}` mode (running `namo up` will hot-switch automatically)",
+                        bundle.config.agent.id,
+                        mode.as_str()
+                    );
+                    Ok(())
+                }
+            }
         }
         Commands::Chat {
             dir,
