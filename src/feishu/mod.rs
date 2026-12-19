@@ -26,7 +26,8 @@ use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{BODY_ELEMENT_ID, CardPhase, CardRenderState, build_card_json};
 use crate::memory::load_memory_context;
 use crate::orca::{
-    BotTargetResolution, check_orca_readiness, format_bot_selection_help, preview_orca_bot_target,
+    BotTargetResolution, NlModeCommand, check_orca_readiness, format_bot_selection_help,
+    parse_nl_mode_command, preview_orca_bot_target,
 };
 use crate::secrets::EnvStore;
 
@@ -612,87 +613,34 @@ impl FeishuRuntime {
                 }
             }
             "/mode" => {
-                let bundle = self.bundle.read().await.clone();
                 let arg = parts.next().map(|s| s.to_ascii_lowercase());
                 match arg.as_deref() {
                     None | Some("status") => {
-                        let readiness = check_orca_readiness(&bundle.config.orca).await;
-                        ok(format!(
-                            "**当前模式：`native`**（Namo 原生卡片 / 记忆 / 多引擎）\n\
-                             - 本机 Orca：{}\n\
-                             - 用法：`/mode native` | `/mode orca-hub`（Orca 路由控制台）| `/mode orca [Bot名]`（Orca 原生 1:1 接管）",
-                            readiness.summary_line()
-                        ))
+                        self.execute_native_mode_command(NlModeCommand::Status).await
                     }
-                    Some("native") | Some("agent") => ok("当前已是 `native` 模式。".into()),
-                    Some("orca-hub") | Some("hub") => {
-                        let readiness = check_orca_readiness(&bundle.config.orca).await;
-                        if !readiness.can_start() {
-                            return ok(readiness.unavailable_message());
-                        }
-                        Some(SlashAction::SwitchMode {
-                            target: AgentMode::OrcaHub,
-                            reply: "🔄 正在切换到 `orca-hub` 模式（Orca 路由控制台：`/projects` `/sessions` `/bots` `/use` `/bot`）…"
-                                .into(),
-                            bot_id_to_save: None,
+                    Some("native") | Some("agent") => {
+                        self.execute_native_mode_command(NlModeCommand::Switch {
+                            target: AgentMode::Native,
+                            bot_selector: None,
                         })
+                        .await
+                    }
+                    Some("orca-hub") | Some("hub") => {
+                        self.execute_native_mode_command(NlModeCommand::Switch {
+                            target: AgentMode::OrcaHub,
+                            bot_selector: None,
+                        })
+                        .await
                     }
                     Some("orca") => {
                         let bot_selector = parts.collect::<Vec<_>>().join(" ");
                         let bot_selector = (!bot_selector.trim().is_empty())
                             .then_some(bot_selector.trim().to_string());
-                        let readiness = check_orca_readiness(&bundle.config.orca).await;
-                        if !readiness.can_start() {
-                            return ok(readiness.unavailable_message());
-                        }
-                        // Pre-check Orca bot target when Orca is already running so multi-bot
-                        // hosts get immediate `/mode orca <Bot名>` guidance instead of a failed switch.
-                        let app_id = bundle
-                            .load_feishu_creds(None)
-                            .ok()
-                            .map(|c| c.app_id.trim().to_string());
-                        let mut bot_id_to_save: Option<String> = None;
-                        if let Ok(resolution) = preview_orca_bot_target(
-                            &bundle,
-                            app_id.as_deref(),
-                            bot_selector.as_deref(),
-                        )
-                        .await
-                        {
-                            match resolution {
-                                BotTargetResolution::Matched { id, .. } => {
-                                    if bot_selector.is_some() {
-                                        bot_id_to_save = Some(id);
-                                    }
-                                }
-                                BotTargetResolution::Ambiguous { available } => {
-                                    return ok(format_bot_selection_help(
-                                        &bundle.config.agent.display_name,
-                                        &available,
-                                        true,
-                                    ));
-                                }
-                                BotTargetResolution::NoBots => {
-                                    return ok(format_bot_selection_help(
-                                        &bundle.config.agent.display_name,
-                                        &[],
-                                        true,
-                                    ));
-                                }
-                                BotTargetResolution::RuntimeUnavailable => {
-                                    if let Some(sel) = bot_selector {
-                                        bot_id_to_save = Some(sel);
-                                    }
-                                }
-                            }
-                        }
-                        Some(SlashAction::SwitchMode {
+                        self.execute_native_mode_command(NlModeCommand::Switch {
                             target: AgentMode::Orca,
-                            reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
-                                    （随时发送 `/mode orca-hub` 或 `/mode native` 可切换模式）"
-                                .into(),
-                            bot_id_to_save,
+                            bot_selector,
                         })
+                        .await
                     }
                     Some(other) => ok(format!(
                         "未知模式 `{other}`。用法：`/mode native` | `/mode orca-hub` | `/mode orca [Bot名]`"
@@ -722,7 +670,7 @@ impl FeishuRuntime {
                     .unwrap_or_else(|| "plain".into());
                 let turns = sess.as_ref().map(|s| s.turns).unwrap_or(0);
                 ok(format!(
-                    "**{} 运行状态**\n- 模式：`native`（`/mode orca-hub` 进 Orca 控制台，`/mode orca` 切 Orca 原生）\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
+                    "**{} 运行状态**\n- 模式：`native`（`/mode orca-hub` 或说「切到 orca-hub」进控制台，`/mode orca` 切 Orca 原生）\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
                     bundle.config.agent.display_name,
                     eng,
                     turns,
@@ -730,7 +678,102 @@ impl FeishuRuntime {
                     bundle.effective_workdir().display()
                 ))
             }
-            _ => None,
+            _ => {
+                if let Some(nl_cmd) = parse_nl_mode_command(text) {
+                    return self.execute_native_mode_command(nl_cmd).await;
+                }
+                None
+            }
+        }
+    }
+
+    async fn execute_native_mode_command(&self, cmd: NlModeCommand) -> Option<SlashAction> {
+        let bundle = self.bundle.read().await.clone();
+        let ok = |reply: String| Some(SlashAction::ReplyOnly(reply));
+        match cmd {
+            NlModeCommand::Status => {
+                let readiness = check_orca_readiness(&bundle.config.orca).await;
+                ok(format!(
+                    "**当前模式：`native`**（Namo 原生卡片 / 记忆 / 多引擎）\n\
+                     - 本机 Orca：{}\n\
+                     - 用法：`/mode native` | `/mode orca-hub`（Orca 路由控制台）| `/mode orca [Bot名]`（也支持自然语言如「切到 orca-hub」）",
+                    readiness.summary_line()
+                ))
+            }
+            NlModeCommand::Switch {
+                target: AgentMode::Native,
+                ..
+            } => ok("当前已是 `native` 模式。".into()),
+            NlModeCommand::Switch {
+                target: AgentMode::OrcaHub,
+                ..
+            } => {
+                let readiness = check_orca_readiness(&bundle.config.orca).await;
+                if !readiness.can_start() {
+                    return ok(readiness.unavailable_message());
+                }
+                Some(SlashAction::SwitchMode {
+                    target: AgentMode::OrcaHub,
+                    reply: "🔄 正在切换到 `orca-hub` 模式（Orca 路由控制台：`/projects` `/sessions` `/bots` `/use` `/bot`，也支持自然语言切换）…"
+                        .into(),
+                    bot_id_to_save: None,
+                })
+            }
+            NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector,
+            } => {
+                let readiness = check_orca_readiness(&bundle.config.orca).await;
+                if !readiness.can_start() {
+                    return ok(readiness.unavailable_message());
+                }
+                let app_id = bundle
+                    .load_feishu_creds(None)
+                    .ok()
+                    .map(|c| c.app_id.trim().to_string());
+                let mut bot_id_to_save: Option<String> = None;
+                if let Ok(resolution) = preview_orca_bot_target(
+                    &bundle,
+                    app_id.as_deref(),
+                    bot_selector.as_deref(),
+                )
+                .await
+                {
+                    match resolution {
+                        BotTargetResolution::Matched { id, .. } => {
+                            if bot_selector.is_some() {
+                                bot_id_to_save = Some(id);
+                            }
+                        }
+                        BotTargetResolution::Ambiguous { available } => {
+                            return ok(format_bot_selection_help(
+                                &bundle.config.agent.display_name,
+                                &available,
+                                true,
+                            ));
+                        }
+                        BotTargetResolution::NoBots => {
+                            return ok(format_bot_selection_help(
+                                &bundle.config.agent.display_name,
+                                &[],
+                                true,
+                            ));
+                        }
+                        BotTargetResolution::RuntimeUnavailable => {
+                            if let Some(sel) = bot_selector {
+                                bot_id_to_save = Some(sel);
+                            }
+                        }
+                    }
+                }
+                Some(SlashAction::SwitchMode {
+                    target: AgentMode::Orca,
+                    reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
+                            （随时发送 `/mode orca-hub`、`/mode native` 或直接说「切回原生模式」即可切回）"
+                        .into(),
+                    bot_id_to_save,
+                })
+            }
         }
     }
 

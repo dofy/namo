@@ -182,6 +182,7 @@ Namo provides two isolated Orca (`orca.dev`) modes alongside `mode = "native"`, 
 1. **`mode = "orca-hub"` (Recommended: single Feishu control plane for all Orca projects, sessions & bots)**
    - Namo owns the Feishu WebSocket + adaptive CardKit 2.0 streaming cards and talks directly to Orca over its local Unix socket RPC (`orca-runtime.json`) with zero-token slash commands and no pairing step:
    - `/projects` (`/p`), `/sessions [filter]` (`/s`), `/bots` (`/b`), `/use <index|session_id>`, `/bot <name|index>`, `/new <project> [agent]`, `/history [n]`
+   - **Zero-token natural-language routing** (Chinese & English): e.g. `"switch to orca-hub"`, `"切回原生模式"`, `"有哪些项目"`, `"list sessions"`, `"切到 PM"`, `"切到第五个会话"`, or one-shot switch-and-ask (`"切到 PM，帮我看下进度"`).
    - Regular messages stream directly into the selected Orca `chat` session or Bot Home Chat while staying live-synced with `Orca.app`.
 2. **`mode = "orca"` (1:1 native Feishu handoff)**
    - Namo bypasses its own Feishu WebSocket, CardKit renderer, memory, and engines completely, handing the Feishu bot credentials directly to Orca (`bots.lark.connectManual`) for Orca's native single-bot cards, approval buttons, and threads.
