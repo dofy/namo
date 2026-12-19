@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use crate::config::{AgentBundle, AgentMode, set_agent_mode_in_dir};
@@ -130,6 +130,7 @@ async fn run_native_up(
     );
 
     let (mode_switch_tx, mut mode_switch_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let pending_mode_origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let bundle_lock = Arc::new(RwLock::new(initial));
     let api = FeishuApi::new(api_host.clone(), creds.clone());
@@ -141,7 +142,7 @@ async fn run_native_up(
             extra_allow_users,
             concurrency,
         )
-        .with_mode_switch_tx(mode_switch_tx.clone()),
+        .with_mode_switch(mode_switch_tx.clone(), pending_mode_origin.clone()),
     );
     runtime.init_bot_identity().await;
 
@@ -192,8 +193,9 @@ async fn run_native_up(
             NativeExit::Shutdown
         }
         Some(origin_chat_id) = mode_switch_rx.recv() => {
+            let resolved_origin = origin_chat_id.or(pending_mode_origin.lock().await.take());
             info!("agent.toml switched mode to `orca`; closing native Feishu WS before Orca handoff");
-            NativeExit::SwitchToOrca { origin_chat_id }
+            NativeExit::SwitchToOrca { origin_chat_id: resolved_origin }
         }
         _ = dispatch_task => {
             NativeExit::Shutdown

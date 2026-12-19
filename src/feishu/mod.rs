@@ -41,9 +41,12 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
 }
 
-struct SlashResult {
-    reply: String,
-    switch_to_orca: bool,
+enum SlashAction {
+    ReplyOnly(String),
+    SwitchToOrca {
+        reply: String,
+        bot_id_to_save: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -58,6 +61,7 @@ pub struct FeishuRuntime {
     pub engine_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub model_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub mode_switch_tx: Option<mpsc::UnboundedSender<Option<String>>>,
+    pub pending_mode_origin: Arc<Mutex<Option<String>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub in_flight: Arc<AtomicUsize>,
     pub in_flight_notify: Arc<Notify>,
@@ -83,14 +87,20 @@ impl FeishuRuntime {
             engine_overrides: Arc::new(Mutex::new(HashMap::new())),
             model_overrides: Arc::new(Mutex::new(HashMap::new())),
             mode_switch_tx: None,
+            pending_mode_origin: Arc::new(Mutex::new(None)),
             shutdown_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
             in_flight_notify: Arc::new(Notify::new()),
         }
     }
 
-    pub fn with_mode_switch_tx(mut self, tx: mpsc::UnboundedSender<Option<String>>) -> Self {
+    pub fn with_mode_switch(
+        mut self,
+        tx: mpsc::UnboundedSender<Option<String>>,
+        pending_origin: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         self.mode_switch_tx = Some(tx);
+        self.pending_mode_origin = pending_origin;
         self
     }
 
@@ -242,12 +252,46 @@ impl FeishuRuntime {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         let trimmed = msg.text.trim();
-        if let Some(res) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
-            self.send_plain_reply(&msg, &res.reply).await?;
-            if res.switch_to_orca
-                && let Some(tx) = &self.mode_switch_tx
-            {
-                let _ = tx.send(Some(msg.chat_id.clone()));
+        if let Some(action) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
+            match action {
+                SlashAction::ReplyOnly(reply) => {
+                    self.send_plain_reply(&msg, &reply).await?;
+                }
+                SlashAction::SwitchToOrca {
+                    reply,
+                    bot_id_to_save,
+                } => {
+                    let bundle_dir = self.bundle.read().await.dir.clone();
+                    // 1. Send immediate Feishu ack BEFORE writing agent.toml so notify cannot
+                    //    race ahead and shut down our runtime before the reply completes.
+                    self.send_plain_reply(&msg, &reply).await?;
+                    // 2. Record origin_chat_id in shared slot BEFORE persisting agent.toml so
+                    //    even if the file watcher fires first, `origin_chat_id` is preserved.
+                    *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
+                    if let Some(bid) = bot_id_to_save.as_deref()
+                        && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
+                    {
+                        *self.pending_mode_origin.lock().await = None;
+                        self.send_plain_reply(
+                            &msg,
+                            &format!("切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if let Err(e) = set_agent_mode_in_dir(&bundle_dir, AgentMode::Orca) {
+                        *self.pending_mode_origin.lock().await = None;
+                        self.send_plain_reply(
+                            &msg,
+                            &format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if let Some(tx) = &self.mode_switch_tx {
+                        let _ = tx.send(Some(msg.chat_id.clone()));
+                    }
+                }
             }
             return Ok(());
         }
@@ -510,15 +554,10 @@ impl FeishuRuntime {
         Ok(())
     }
 
-    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<SlashResult> {
+    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<SlashAction> {
         let mut parts = text.split_whitespace();
         let cmd = parts.next()?;
-        let ok = |reply: String| {
-            Some(SlashResult {
-                reply,
-                switch_to_orca: false,
-            })
-        };
+        let ok = |reply: String| Some(SlashAction::ReplyOnly(reply));
         match cmd {
             "/reset" | "/new" => {
                 let _ = self.store.clear_session(chat_id);
@@ -598,6 +637,7 @@ impl FeishuRuntime {
                             .load_feishu_creds(None)
                             .ok()
                             .map(|c| c.app_id.trim().to_string());
+                        let mut bot_id_to_save: Option<String> = None;
                         if let Ok(resolution) = preview_orca_bot_target(
                             &bundle,
                             app_id.as_deref(),
@@ -607,12 +647,8 @@ impl FeishuRuntime {
                         {
                             match resolution {
                                 BotTargetResolution::Matched { id, .. } => {
-                                    if bot_selector.is_some()
-                                        && let Err(e) = set_orca_bot_id_in_dir(&bundle.dir, &id)
-                                    {
-                                        return ok(format!(
-                                            "切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"
-                                        ));
+                                    if bot_selector.is_some() {
+                                        bot_id_to_save = Some(id);
                                     }
                                 }
                                 BotTargetResolution::Ambiguous { available } => {
@@ -630,24 +666,17 @@ impl FeishuRuntime {
                                     ));
                                 }
                                 BotTargetResolution::RuntimeUnavailable => {
-                                    if let Some(sel) = bot_selector.as_deref()
-                                        && let Err(e) = set_orca_bot_id_in_dir(&bundle.dir, sel)
-                                    {
-                                        return ok(format!(
-                                            "切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"
-                                        ));
+                                    if let Some(sel) = bot_selector {
+                                        bot_id_to_save = Some(sel);
                                     }
                                 }
                             }
                         }
-                        if let Err(e) = set_agent_mode_in_dir(&bundle.dir, AgentMode::Orca) {
-                            return ok(format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"));
-                        }
-                        Some(SlashResult {
+                        Some(SlashAction::SwitchToOrca {
                             reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
                                     （随时发送 `/mode native` 可切回 Namo 原生模式）"
                                 .into(),
-                            switch_to_orca: true,
+                            bot_id_to_save,
                         })
                     }
                     Some(other) => ok(format!(

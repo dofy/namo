@@ -1208,6 +1208,21 @@ pub async fn run_orca_bridge(
     );
 
     let mut binding = sync_feishu_handoff(&managed.client, &initial, &creds, false).await?;
+    // Give Orca's Lark WebSocket up to ~3s to finish the initial `connecting -> connected`
+    // handshake so both IPC Ping and the Feishu switch confirmation report `connected`.
+    if binding.ws_state == "connecting" && binding.pairing_code.is_none() {
+        let ws_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ws_deadline {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(apps) = fetch_orca_lark_apps(&managed.client).await
+                && let Some(app) = apps.iter().find(|a| a.app_id == binding.app_id)
+                && app.ws_state != "connecting"
+            {
+                binding.ws_state = app.ws_state.clone();
+                break;
+            }
+        }
+    }
     log_handoff_binding(&binding);
 
     if let Some(cid) = origin_chat_id.as_deref() {
