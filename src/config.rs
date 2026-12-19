@@ -4,6 +4,107 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentMode {
+    /// Namo native runtime (Feishu WS + CardKit 2.0 + memory + engines + triggers).
+    #[default]
+    #[serde(alias = "agent")]
+    Native,
+    /// Thin entry-point mode: reuses Feishu bot credentials and hands full Feishu handling over to Orca.
+    Orca,
+}
+
+impl AgentMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Orca => "orca",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrcaLaunchPolicy {
+    /// Attach to any running Orca (App or `orca serve`) first; if neither is running, launch `orca serve`.
+    #[default]
+    #[serde(alias = "auto")]
+    Serve,
+    /// Attach to any running Orca first; if neither is running, launch `Orca.app` via `orca open`.
+    Desktop,
+    /// Attach only: never auto-launch Orca if neither `Orca.app` nor `orca serve` is running.
+    #[serde(alias = "attach")]
+    None,
+}
+
+impl OrcaLaunchPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Serve => "serve",
+            Self::Desktop => "desktop",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrcaSection {
+    /// Fallback launch policy when no Orca runtime is currently reachable.
+    /// Namo ALWAYS attaches to an already-running Orca (App or `orca serve`) first.
+    /// "serve" (default) | "desktop" | "none"
+    #[serde(default)]
+    pub launch: OrcaLaunchPolicy,
+    /// Optional explicit path to the `orca` CLI binary.
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// Optional Orca `userData` path (`ORCA_USER_DATA_PATH`).
+    /// Leave omitted to share Orca.app's default profile & settings.
+    #[serde(default)]
+    pub user_data_path: Option<String>,
+    /// Optional explicit Orca Bot ID to bind the Feishu app to.
+    /// If omitted, matches by linked `app_id`, then by `display_name`/`id`, or auto-creates a bot.
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    /// Optional Orca bot agent used when auto-creating a new Orca bot (e.g. "codex", "claude", "antigravity").
+    #[serde(default)]
+    pub bot_agent: Option<String>,
+    /// Force pure-Node `orcad` (`ORCA_SERVE_RUNTIME=orcad`) when launching `orca serve` (useful on headless SSH macOS).
+    #[serde(default)]
+    pub use_orcad: bool,
+    /// Extra CLI arguments appended when Namo launches `orca serve`.
+    #[serde(default)]
+    pub serve_args: Vec<String>,
+    /// Disconnect Orca's Lark connector for this `app_id` when `namo up` stops or switches back to native mode.
+    #[serde(default = "default_true")]
+    pub disconnect_on_stop: bool,
+    /// Health poll interval in seconds while monitoring Orca runtime & Feishu WS status.
+    #[serde(default = "default_orca_poll_secs")]
+    pub poll_interval_secs: u64,
+}
+
+impl Default for OrcaSection {
+    fn default() -> Self {
+        Self {
+            launch: OrcaLaunchPolicy::default(),
+            binary: None,
+            user_data_path: None,
+            bot_id: None,
+            bot_agent: None,
+            use_orcad: false,
+            serve_args: Vec::new(),
+            disconnect_on_stop: true,
+            poll_interval_secs: default_orca_poll_secs(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub agent: AgentSection,
@@ -11,6 +112,8 @@ pub struct AgentConfig {
     pub access: AccessSection,
     #[serde(default)]
     pub feishu: Option<FeishuSection>,
+    #[serde(default)]
+    pub orca: OrcaSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +121,9 @@ pub struct AgentSection {
     pub id: String,
     #[serde(default = "default_display_name")]
     pub display_name: String,
+    /// Runtime mode: "native" (default, Namo handles Feishu/cards/memory/engines) | "orca" (handoff to Orca).
+    #[serde(default)]
+    pub mode: AgentMode,
     #[serde(default = "default_persona")]
     pub persona: String,
     #[serde(default = "default_engine")]
@@ -296,17 +402,25 @@ impl AgentBundle {
             .unwrap_or_else(|| self.dir.clone())
     }
 
-    pub fn load_feishu_creds(&self, override_path: Option<&Path>) -> Result<FeishuCredentials> {
-        let path = if let Some(p) = override_path {
-            p.to_path_buf()
+    pub fn is_orca_mode(&self) -> bool {
+        self.config.agent.mode == AgentMode::Orca
+    }
+
+    pub fn feishu_creds_path(&self, override_path: Option<&Path>) -> Result<PathBuf> {
+        if let Some(p) = override_path {
+            Ok(p.to_path_buf())
         } else {
             let feishu = self
                 .config
                 .feishu
                 .as_ref()
                 .context("missing [feishu] section in agent.toml")?;
-            expand_tilde(&feishu.credentials)
-        };
+            Ok(expand_tilde(&feishu.credentials))
+        }
+    }
+
+    pub fn load_feishu_creds(&self, override_path: Option<&Path>) -> Result<FeishuCredentials> {
+        let path = self.feishu_creds_path(override_path)?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read Feishu credentials at {}", path.display()))?;
         let creds: FeishuCredentials = serde_json::from_str(&raw)
@@ -317,7 +431,7 @@ impl AgentBundle {
         Ok(creds)
     }
 
-    pub fn feishu_api_host(&self) -> &'static str {
+    pub fn feishu_region(&self) -> &'static str {
         match self
             .config
             .feishu
@@ -325,7 +439,14 @@ impl AgentBundle {
             .map(|f| f.domain.as_str())
             .unwrap_or("feishu")
         {
-            "lark" | "international" | "larksuite" => "https://open.larksuite.com",
+            "lark" | "international" | "larksuite" => "lark",
+            _ => "feishu",
+        }
+    }
+
+    pub fn feishu_api_host(&self) -> &'static str {
+        match self.feishu_region() {
+            "lark" => "https://open.larksuite.com",
             _ => "https://open.feishu.cn",
         }
     }
@@ -405,6 +526,93 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+/// Updates `[agent].mode` in raw TOML text without disturbing comments, formatting,
+/// or `mode = ...` keys inside other tables such as `[feishu.card]`.
+pub fn set_agent_mode_in_toml(raw: &str, mode: AgentMode) -> Result<String> {
+    let mode_line = format!("mode = \"{}\"", mode.as_str());
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_agent_section = false;
+    let mut saw_agent_section = false;
+    let mut replaced_mode = false;
+    let mut insert_idx: Option<usize> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let is_table_header = trimmed.starts_with('[') && !trimmed.starts_with("[[")
+            && trimmed.ends_with(']');
+        if is_table_header || trimmed.starts_with("[[") {
+            let section = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            if in_agent_section && !replaced_mode && insert_idx.is_none() {
+                insert_idx = Some(out_lines.len());
+            }
+            in_agent_section = section == "agent";
+            if in_agent_section {
+                saw_agent_section = true;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_agent_section && !replaced_mode {
+            // Match active `mode = ...` key (ignoring commented lines starting with `#`).
+            if let Some(rest) = trimmed.strip_prefix("mode") {
+                let rest_trimmed = rest.trim_start();
+                if rest_trimmed.starts_with('=') {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_len];
+                    out_lines.push(format!("{indent}{mode_line}"));
+                    replaced_mode = true;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !saw_agent_section {
+        bail!("missing [agent] section in agent.toml");
+    }
+
+    if !replaced_mode {
+        if let Some(idx) = insert_idx {
+            out_lines.insert(idx, mode_line);
+        } else {
+            out_lines.push(mode_line);
+        }
+    }
+
+    let mut updated = out_lines.join("\n");
+    if raw.ends_with('\n') || !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    // Validate the resulting TOML before letting callers write it to disk.
+    let parsed: AgentConfig = toml::from_str(&updated)
+        .context("updated agent.toml failed validation")?;
+    if parsed.agent.mode != mode {
+        bail!("failed to update [agent].mode to `{}`", mode.as_str());
+    }
+    Ok(updated)
+}
+
+/// Atomically updates `[agent].mode` in `<agent_dir>/agent.toml`.
+pub fn set_agent_mode_in_dir(agent_dir: &Path, mode: AgentMode) -> Result<()> {
+    let config_path = agent_dir.join("agent.toml");
+    let raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let updated = set_agent_mode_in_toml(&raw, mode)?;
+    let tmp_path = agent_dir.join(format!(".agent.toml.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, updated)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &config_path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to replace {}", config_path.display())
+    })?;
+    Ok(())
+}
+
 fn default_display_name() -> String {
     "Namo".to_string()
 }
@@ -462,6 +670,9 @@ fn default_avatar_scale() -> String {
 fn default_avatar_position() -> String {
     "left".to_string()
 }
+fn default_orca_poll_secs() -> u64 {
+    15
+}
 
 #[cfg(test)]
 mod tests {
@@ -514,5 +725,88 @@ accent_dark = "rgba(255,168,52,1)"
         let colors = card.colors.unwrap();
         assert_eq!(colors.accent_light.as_deref(), Some("rgba(234,118,12,1)"));
         assert_eq!(colors.accent_dark.as_deref(), Some("rgba(255,168,52,1)"));
+    }
+
+    #[test]
+    fn parses_agent_mode_and_orca_section_defaults() {
+        let native_cfg: AgentConfig = toml::from_str(
+            r#"
+[agent]
+id = "mimi"
+"#,
+        )
+        .unwrap();
+        assert_eq!(native_cfg.agent.mode, AgentMode::Native);
+        assert_eq!(native_cfg.orca.launch, OrcaLaunchPolicy::Serve);
+        assert!(native_cfg.orca.disconnect_on_stop);
+        assert!(!native_cfg.orca.use_orcad);
+        assert_eq!(native_cfg.orca.poll_interval_secs, 15);
+
+        let alias_cfg: AgentConfig = toml::from_str(
+            r#"
+[agent]
+id = "mimi"
+mode = "agent"
+"#,
+        )
+        .unwrap();
+        assert_eq!(alias_cfg.agent.mode, AgentMode::Native);
+
+        let orca_cfg: AgentConfig = toml::from_str(
+            r#"
+[agent]
+id = "mimi"
+mode = "orca"
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+domain = "lark"
+
+[orca]
+launch = "desktop"
+bot_id = "bot_123"
+bot_agent = "codex"
+use_orcad = true
+disconnect_on_stop = false
+poll_interval_secs = 30
+"#,
+        )
+        .unwrap();
+        assert_eq!(orca_cfg.agent.mode, AgentMode::Orca);
+        assert_eq!(orca_cfg.orca.launch, OrcaLaunchPolicy::Desktop);
+        assert_eq!(orca_cfg.orca.bot_id.as_deref(), Some("bot_123"));
+        assert_eq!(orca_cfg.orca.bot_agent.as_deref(), Some("codex"));
+        assert!(orca_cfg.orca.use_orcad);
+        assert!(!orca_cfg.orca.disconnect_on_stop);
+        assert_eq!(orca_cfg.orca.poll_interval_secs, 30);
+    }
+
+    #[test]
+    fn set_agent_mode_preserves_comments_and_feishu_card_mode() {
+        let raw = r#"# Top comment
+[agent]
+id = "mimi"
+display_name = "🍯 MiMi"
+engine = "agy"
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+
+[feishu.card]
+mode = "streaming"
+theme = "auto"
+"#;
+        let to_orca = set_agent_mode_in_toml(raw, AgentMode::Orca).unwrap();
+        let parsed: AgentConfig = toml::from_str(&to_orca).unwrap();
+        assert_eq!(parsed.agent.mode, AgentMode::Orca);
+        assert_eq!(parsed.feishu.as_ref().unwrap().card.mode, "streaming");
+        assert!(to_orca.contains("# Top comment"));
+
+        let back_native = set_agent_mode_in_toml(&to_orca, AgentMode::Native).unwrap();
+        let parsed2: AgentConfig = toml::from_str(&back_native).unwrap();
+        assert_eq!(parsed2.agent.mode, AgentMode::Native);
+        assert_eq!(parsed2.feishu.as_ref().unwrap().card.mode, "streaming");
+        // Ensure no duplicate `mode =` lines were added inside [agent].
+        assert_eq!(back_native.matches("mode = ").count(), 2);
     }
 }

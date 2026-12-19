@@ -1,0 +1,1952 @@
+use anyhow::{Context, Result, bail};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::sync::{RwLock, mpsc};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::config::{
+    AgentBundle, AgentMode, FeishuCredentials, OrcaLaunchPolicy, OrcaSection, expand_tilde,
+    set_agent_mode_in_dir,
+};
+use crate::daemon::{IpcRequest, IpcResponse};
+use crate::db::Store;
+use crate::feishu::api::FeishuApi;
+use std::collections::HashSet;
+
+const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
+const MAX_LOCAL_RPC_BYTES: usize = 16 * 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const LAUNCH_READY_TIMEOUT: Duration = Duration::from_secs(40);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeExit {
+    Shutdown,
+    SwitchToNative { notify_chat_id: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct OrcaReadiness {
+    pub binary: Option<PathBuf>,
+    pub runtime_running: bool,
+    pub runtime_pid: Option<u32>,
+    pub launch: OrcaLaunchPolicy,
+}
+
+impl OrcaReadiness {
+    /// True if Orca is already running locally OR can be launched under the configured policy.
+    pub fn can_start(&self) -> bool {
+        if self.runtime_running {
+            return true;
+        }
+        self.launch != OrcaLaunchPolicy::None && self.binary.is_some()
+    }
+
+    pub fn unavailable_message(&self) -> String {
+        if !self.runtime_running && self.binary.is_none() {
+            "⚠️ 本机未检测到 Orca（未找到 `orca` 命令，也没有正在运行的 Orca Runtime），无法切换到 `orca` 模式。\n\n\
+             安装方式（macOS）：\n`brew install --cask stablyai/orca/orca`\n\
+             （若安装在自定义路径，可在 `agent.toml` 的 `[orca].binary` 指定）"
+                .to_string()
+        } else {
+            "⚠️ 本机未发现正在运行的 Orca Runtime（当前 `[orca].launch = \"none\"` 仅允许 attach）。\n\
+             请先启动 `Orca.app` 或 `orca serve`，或将 `[orca].launch` 改为 `\"serve\"` / `\"desktop\"` 后再试。"
+                .to_string()
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        match (self.runtime_running, self.runtime_pid, &self.binary) {
+            (true, Some(pid), Some(bin)) => {
+                format!("可用（运行中 pid={pid}，CLI: `{}`）", bin.display())
+            }
+            (true, Some(pid), None) => format!("可用（运行中 pid={pid}）"),
+            (true, None, _) => "可用（运行中）".to_string(),
+            (false, _, Some(bin)) => {
+                format!(
+                    "已安装（`{}`，Runtime 未运行，切换时将按 `launch = \"{}\"` 处理）",
+                    bin.display(),
+                    self.launch.as_str()
+                )
+            }
+            (false, _, None) => "未安装（本机未找到 `orca`）".to_string(),
+        }
+    }
+}
+
+pub async fn check_orca_readiness(cfg: &OrcaSection) -> OrcaReadiness {
+    let binary = resolve_orca_binary(cfg);
+    let running = try_attach_running(cfg).await;
+    OrcaReadiness {
+        binary,
+        runtime_running: running.is_some(),
+        runtime_pid: running.map(|c| c.metadata.pid),
+        launch: cfg.launch,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeishuModeCommand {
+    Status,
+    SwitchNative,
+    AlreadyOrca,
+}
+
+/// Parses a `/mode` command from Feishu text or Orca `lastAsked` text.
+/// Strips leading Feishu `@_user_N` placeholders before matching.
+pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
+    let candidate = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = strip_leading_feishu_mentions(candidate);
+    let mut parts = cleaned.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("/mode") {
+        return None;
+    }
+    match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("status") => Some(FeishuModeCommand::Status),
+        Some("native") | Some("agent") => Some(FeishuModeCommand::SwitchNative),
+        Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
+        _ => Some(FeishuModeCommand::Status),
+    }
+}
+
+fn strip_leading_feishu_mentions(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("@_user_") {
+            let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            if after_digits.len() < rest.len() {
+                s = after_digits;
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaRuntimeMetadata {
+    pub runtime_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub transports: Vec<OrcaTransport>,
+    #[serde(default)]
+    pub transport: Option<OrcaTransport>,
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub started_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OrcaTransport {
+    pub kind: String,
+    pub endpoint: String,
+}
+
+impl OrcaRuntimeMetadata {
+    pub fn unix_endpoint(&self) -> Option<&str> {
+        self.transports
+            .iter()
+            .find(|t| t.kind == "unix")
+            .or_else(|| self.transport.as_ref().filter(|t| t.kind == "unix"))
+            .map(|t| t.endpoint.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrcaDoctorProbe {
+    pub binary_ok: bool,
+    pub binary_path: Option<String>,
+    pub user_data_path: String,
+    pub runtime_reachable: bool,
+    pub runtime_pid: Option<u32>,
+    pub lark_ws_state: Option<String>,
+    pub lark_bot_id: Option<String>,
+    pub lark_bot_name: Option<String>,
+    pub lark_group_msg_status: Option<String>,
+    pub lark_pairing_needed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrcaRpcClient {
+    pub user_data_path: PathBuf,
+    pub metadata: OrcaRuntimeMetadata,
+    socket_path: PathBuf,
+    auth_token: String,
+}
+
+impl OrcaRpcClient {
+    pub fn from_user_data_dir(user_data_path: &Path) -> Result<Self> {
+        let meta_path = user_data_path.join(RUNTIME_METADATA_FILE);
+        let raw = fs::read_to_string(&meta_path).with_context(|| {
+            format!("Orca runtime metadata not found at {}", meta_path.display())
+        })?;
+        let metadata: OrcaRuntimeMetadata = serde_json::from_str(&raw).with_context(|| {
+            format!("invalid JSON in Orca runtime metadata {}", meta_path.display())
+        })?;
+        let endpoint = metadata
+            .unix_endpoint()
+            .context("Orca runtime metadata has no unix socket transport")?;
+        let auth_token = metadata
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Orca runtime metadata is missing authToken")?
+            .to_string();
+        let socket_path = PathBuf::from(endpoint);
+        ensure_socket_dir_trusted(&socket_path)?;
+        Ok(Self {
+            user_data_path: user_data_path.to_path_buf(),
+            metadata,
+            socket_path,
+            auth_token,
+        })
+    }
+
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let request_id = Uuid::new_v4().to_string();
+        let mut payload = serde_json::Map::new();
+        payload.insert("id".into(), Value::String(request_id.clone()));
+        payload.insert("authToken".into(), Value::String(self.auth_token.clone()));
+        payload.insert("method".into(), Value::String(method.to_string()));
+        if let Some(p) = params {
+            payload.insert("params".into(), p);
+        }
+        let mut serialized = serde_json::to_string(&Value::Object(payload))?;
+        serialized.push('\n');
+        if serialized.len() > MAX_LOCAL_RPC_BYTES {
+            bail!("Orca RPC request exceeds local transport limit ({MAX_LOCAL_RPC_BYTES} bytes)");
+        }
+
+        let stream = tokio::time::timeout(timeout, UnixStream::connect(&self.socket_path))
+            .await
+            .with_context(|| {
+                format!(
+                    "timed out connecting to Orca socket {}",
+                    self.socket_path.display()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "could not connect to Orca socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+
+        let (read_half, mut write_half) = stream.into_split();
+        tokio::time::timeout(timeout, write_half.write_all(serialized.as_bytes()))
+            .await
+            .context("timed out writing Orca RPC request")?
+            .context("failed to write Orca RPC request")?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for Orca RPC response to `{method}`");
+            }
+            let mut line = String::new();
+            let n = tokio::time::timeout(remaining, reader.read_line(&mut line))
+                .await
+                .with_context(|| format!("timed out waiting for Orca RPC response to `{method}`"))?
+                .with_context(|| format!("failed reading Orca RPC response to `{method}`"))?;
+            if n == 0 {
+                bail!("Orca closed the connection before responding to `{method}`");
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let frame: Value = serde_json::from_str(trimmed)
+                .context("Orca runtime returned an invalid JSON frame")?;
+            if frame.get("_keepalive").and_then(Value::as_bool) == Some(true) {
+                deadline = Instant::now() + timeout;
+                continue;
+            }
+            let resp_id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+            if resp_id != request_id {
+                bail!("Orca runtime returned mismatched response id for `{method}`");
+            }
+            if let Some(rt_id) = frame
+                .pointer("/_meta/runtimeId")
+                .and_then(Value::as_str)
+                && rt_id != self.metadata.runtime_id
+            {
+                bail!("Orca runtime restarted while `{method}` was in flight");
+            }
+            if frame.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+            }
+            let code = frame
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("rpc_error");
+            let message = frame
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown Orca RPC error");
+            bail!("Orca RPC `{method}` failed ({code}): {message}");
+        }
+    }
+
+    pub async fn ping(&self) -> Result<Value> {
+        self.call("status.get", None, PROBE_TIMEOUT).await
+    }
+}
+
+#[cfg(unix)]
+fn ensure_socket_dir_trusted(socket_path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = socket_path.parent() else {
+        bail!("Orca socket path has no parent directory");
+    };
+    let meta = fs::metadata(parent)
+        .with_context(|| format!("Orca socket directory unavailable: {}", parent.display()))?;
+    let uid = unsafe { libc::geteuid() };
+    let mode = meta.mode();
+    if meta.uid() != uid || (mode & 0o022) != 0 {
+        bail!(
+            "refusing to send Orca authToken to untrusted socket directory {}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_socket_dir_trusted(_socket_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+pub fn resolve_orca_binary(cfg: &OrcaSection) -> Option<PathBuf> {
+    if let Some(explicit) = cfg
+        .binary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = expand_tilde(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+        return which::which(explicit).ok();
+    }
+    if let Ok(p) = which::which("orca") {
+        return Some(p);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let system_app = PathBuf::from("/Applications/Orca.app/Contents/Resources/bin/orca");
+        if system_app.exists() {
+            return Some(system_app);
+        }
+        if let Some(home) = dirs::home_dir() {
+            let user_app = home.join("Applications/Orca.app/Contents/Resources/bin/orca");
+            if user_app.exists() {
+                return Some(user_app);
+            }
+        }
+    }
+    None
+}
+
+pub fn default_platform_user_data_path() -> Result<PathBuf> {
+    if let Ok(env_path) = std::env::var("ORCA_USER_DATA_PATH")
+        && !env_path.trim().is_empty()
+    {
+        return Ok(expand_tilde(&env_path));
+    }
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(home.join("Library/Application Support/orca"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var("APPDATA")
+            .context("APPDATA is not set; cannot locate Orca userData directory")?;
+        Ok(PathBuf::from(appdata).join("orca"))
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("orca"));
+        }
+        Ok(home.join(".config/orca"))
+    }
+}
+
+pub fn resolve_orca_user_data_path(cfg: &OrcaSection) -> Result<PathBuf> {
+    if let Some(explicit) = cfg
+        .user_data_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(expand_tilde(explicit));
+    }
+    default_platform_user_data_path()
+}
+
+/// Candidate directories to probe when attaching to an already-running Orca runtime.
+/// Primary is always the configured or platform-default `userDataPath`; when no explicit
+/// override is configured, also checks `~/.orca` in case standalone `orcad` was started directly.
+fn attach_probe_dirs(cfg: &OrcaSection) -> Result<Vec<PathBuf>> {
+    let primary = resolve_orca_user_data_path(cfg)?;
+    let mut dirs_out = vec![primary.clone()];
+    if cfg.user_data_path.is_none()
+        && std::env::var("ORCA_USER_DATA_PATH").is_err()
+        && let Some(home) = dirs::home_dir()
+    {
+        let fallback = home.join(".orca");
+        if fallback != primary {
+            dirs_out.push(fallback);
+        }
+    }
+    Ok(dirs_out)
+}
+
+pub async fn try_attach_running(cfg: &OrcaSection) -> Option<OrcaRpcClient> {
+    let candidates = attach_probe_dirs(cfg).ok()?;
+    for dir in candidates {
+        if let Ok(client) = OrcaRpcClient::from_user_data_dir(&dir)
+            && client.ping().await.is_ok()
+        {
+            return Some(client);
+        }
+    }
+    None
+}
+
+struct ManagedOrcaRuntime {
+    client: OrcaRpcClient,
+    managed_child: Option<Child>,
+    attached_existing: bool,
+}
+
+impl ManagedOrcaRuntime {
+    async fn stop_managed_child(&mut self) {
+        let Some(mut child) = self.managed_child.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(_) => {
+                info!("stopped Namo-managed `orca serve` process");
+            }
+            Err(_) => {
+                warn!("`orca serve` did not exit within 5s after SIGTERM; sending SIGKILL");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+    }
+}
+
+/// Always tries to attach to any already-running Orca runtime (Desktop App or `orca serve`) first.
+/// Only launches according to `[orca].launch` when no live runtime is reachable.
+async fn ensure_orca_runtime(cfg: &OrcaSection) -> Result<ManagedOrcaRuntime> {
+    if let Some(client) = try_attach_running(cfg).await {
+        return Ok(ManagedOrcaRuntime {
+            client,
+            managed_child: None,
+            attached_existing: true,
+        });
+    }
+
+    let user_data_path = resolve_orca_user_data_path(cfg)?;
+    match cfg.launch {
+        OrcaLaunchPolicy::None => {
+            bail!(
+                "no running Orca runtime found at {} (launch = \"none\"); start Orca.app or `orca serve`, or set [orca].launch = \"serve\" | \"desktop\"",
+                user_data_path.display()
+            );
+        }
+        OrcaLaunchPolicy::Desktop => {
+            let bin = resolve_orca_binary(cfg).context(
+                "Orca CLI binary not found in PATH or /Applications/Orca.app; install Orca or set [orca].binary",
+            )?;
+            info!(binary = %bin.display(), "no running Orca detected; starting Orca desktop via `orca open`");
+            let mut cmd = Command::new(&bin);
+            cmd.arg("open");
+            apply_orca_env(&mut cmd, cfg, &user_data_path, false);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let out = cmd
+                .output()
+                .await
+                .with_context(|| format!("failed to run `{} open`", bin.display()))?;
+            if !out.status.success() {
+                let stderr = sanitize_orca_log(&String::from_utf8_lossy(&out.stderr));
+                bail!("`orca open` failed ({}): {}", out.status, stderr.trim());
+            }
+            let client = wait_for_runtime_ready(cfg, None, LAUNCH_READY_TIMEOUT).await?;
+            Ok(ManagedOrcaRuntime {
+                client,
+                managed_child: None,
+                attached_existing: false,
+            })
+        }
+        OrcaLaunchPolicy::Serve => {
+            let bin = resolve_orca_binary(cfg).context(
+                "Orca CLI binary not found in PATH or /Applications/Orca.app; install Orca or set [orca].binary",
+            )?;
+            let mut cmd = Command::new(&bin);
+            cmd.arg("serve");
+            let user_wants_pairing = cfg.serve_args.iter().any(|a| {
+                a == "--mobile-pairing"
+                    || a == "--pairing-address"
+                    || a.starts_with("--pairing-address=")
+            });
+            if !user_wants_pairing && !cfg.serve_args.iter().any(|a| a == "--no-pairing") {
+                cmd.arg("--no-pairing");
+            }
+            for arg in &cfg.serve_args {
+                cmd.arg(arg);
+            }
+            apply_orca_env(&mut cmd, cfg, &user_data_path, true);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            info!(
+                binary = %bin.display(),
+                user_data = %user_data_path.display(),
+                use_orcad = cfg.use_orcad,
+                "no running Orca detected; starting managed `orca serve`"
+            );
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn `{} serve`", bin.display()))?;
+
+            if let Some(stdout) = child.stdout.take() {
+                tokio::spawn(pipe_redacted_logs(stdout, "orca-serve"));
+            }
+            if let Some(stderr) = child.stderr.take() {
+                tokio::spawn(pipe_redacted_logs(stderr, "orca-serve"));
+            }
+
+            match wait_for_runtime_ready(cfg, Some(&mut child), LAUNCH_READY_TIMEOUT).await {
+                Ok(client) => Ok(ManagedOrcaRuntime {
+                    client,
+                    managed_child: Some(child),
+                    attached_existing: false,
+                }),
+                Err(err) => {
+                    // Race: Orca.app or another `orca serve` may have claimed the profile (exit 3)
+                    // while we were starting. If a live runtime is now reachable, attach cleanly!
+                    if let Some(client) = try_attach_running(cfg).await {
+                        info!(
+                            pid = client.metadata.pid,
+                            "another Orca runtime became available during startup; attached cleanly"
+                        );
+                        return Ok(ManagedOrcaRuntime {
+                            client,
+                            managed_child: None,
+                            attached_existing: true,
+                        });
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+fn apply_orca_env(cmd: &mut Command, cfg: &OrcaSection, user_data_path: &Path, is_serve: bool) {
+    if cfg.user_data_path.is_some() {
+        cmd.env("ORCA_USER_DATA_PATH", user_data_path);
+        cmd.env("ORCA_USER_DATA", user_data_path);
+    }
+    if is_serve && cfg.use_orcad {
+        cmd.env("ORCA_SERVE_RUNTIME", "orcad");
+    }
+}
+
+async fn pipe_redacted_logs<R: tokio::io::AsyncRead + Unpin>(reader: R, tag: &'static str) {
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let safe = sanitize_orca_log(&line);
+        if !safe.trim().is_empty() {
+            info!(target: "orca_serve", source = tag, "{safe}");
+        }
+    }
+}
+
+/// Never leak pairing tokens/codes or secret-looking URLs from `orca serve` logs.
+fn sanitize_orca_log(line: &str) -> String {
+    if line.contains("orca://pair") || line.contains("authToken") || line.contains("appSecret") {
+        "[redacted sensitive Orca pairing/credential line]".to_string()
+    } else {
+        line.to_string()
+    }
+}
+
+async fn wait_for_runtime_ready(
+    cfg: &OrcaSection,
+    mut child: Option<&mut Child>,
+    timeout: Duration,
+) -> Result<OrcaRpcClient> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(client) = try_attach_running(cfg).await {
+            return Ok(client);
+        }
+        if let Some(c) = child.as_deref_mut()
+            && let Some(status) = c.try_wait()?
+        {
+            bail!("managed `orca serve` exited early with status {status}");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {}s waiting for Orca runtime to become reachable",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffBinding {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub app_id: String,
+    pub region: String,
+    pub ws_state: String,
+    pub pairing_code: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaBotRecord {
+    id: String,
+    name: String,
+    #[serde(default)]
+    lark_apps: Vec<OrcaBotLarkLink>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaBotLarkLink {
+    app_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaLarkAppStatus {
+    app_id: String,
+    region: String,
+    bot_id: String,
+    #[serde(default)]
+    bot_name: Option<String>,
+    #[serde(default)]
+    owner_open_id: Option<String>,
+    #[serde(default)]
+    group_msg_status: Option<String>,
+    #[serde(default)]
+    ws_state: String,
+    #[serde(default)]
+    pairing_code: Option<String>,
+    #[serde(default)]
+    last_inbound_message_at: Option<u64>,
+}
+
+fn sanitize_orca_bot_name(display_name: &str, fallback_id: &str) -> String {
+    let cleaned: String = display_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    let fallback: String = fallback_id
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if !fallback.is_empty() {
+        fallback
+    } else {
+        "Namo".to_string()
+    }
+}
+
+async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotRecord>)> {
+    let val = client.call("bots.list", None, RPC_TIMEOUT).await?;
+    let enabled = val
+        .get("botsEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let bots = val
+        .get("bots")
+        .cloned()
+        .map(serde_json::from_value::<Vec<OrcaBotRecord>>)
+        .transpose()
+        .context("unexpected `bots.list` payload from Orca")?
+        .unwrap_or_default();
+    Ok((enabled, bots))
+}
+
+async fn fetch_orca_lark_apps(client: &OrcaRpcClient) -> Result<Vec<OrcaLarkAppStatus>> {
+    let val = client.call("bots.lark.state", None, RPC_TIMEOUT).await?;
+    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if !ok {
+        let err = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown_error");
+        let detail = val.get("detail").and_then(Value::as_str).unwrap_or("");
+        if detail.is_empty() {
+            bail!("Orca `bots.lark.state` returned error: {err}");
+        }
+        bail!("Orca `bots.lark.state` returned error: {err} ({detail})");
+    }
+    let apps = val
+        .pointer("/value/apps")
+        .cloned()
+        .map(serde_json::from_value::<Vec<OrcaLarkAppStatus>>)
+        .transpose()
+        .context("unexpected `bots.lark.state` payload from Orca")?
+        .unwrap_or_default();
+    Ok(apps)
+}
+
+async fn resolve_or_create_orca_bot(
+    client: &OrcaRpcClient,
+    bundle: &AgentBundle,
+    app_id: &str,
+) -> Result<(String, String)> {
+    let (bots_enabled, bots) = fetch_orca_bots(client).await?;
+    if !bots_enabled {
+        bail!("Orca Bots feature is disabled on this Orca host; enable Bots in Orca first");
+    }
+
+    if let Some(explicit_id) = bundle
+        .config
+        .orca
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(found) = bots.iter().find(|b| b.id == explicit_id) {
+            return Ok((found.id.clone(), found.name.clone()));
+        }
+        bail!("configured [orca].bot_id `{explicit_id}` was not found in Orca");
+    }
+
+    // 1. Prefer any existing Orca bot already linked to this Feishu app_id.
+    if let Some(found) = bots
+        .iter()
+        .find(|b| b.lark_apps.iter().any(|l| l.app_id == app_id))
+    {
+        return Ok((found.id.clone(), found.name.clone()));
+    }
+
+    // 2. Next match by display_name or agent.id (case-insensitive).
+    let wanted_name = sanitize_orca_bot_name(
+        &bundle.config.agent.display_name,
+        &bundle.config.agent.id,
+    );
+    let wanted_lower = wanted_name.to_lowercase();
+    let id_lower = bundle.config.agent.id.to_lowercase();
+    if let Some(found) = bots.iter().find(|b| {
+        let n = b.name.to_lowercase();
+        n == wanted_lower || n == id_lower
+    }) {
+        return Ok((found.id.clone(), found.name.clone()));
+    }
+
+    // 3. Auto-create a dedicated Orca bot for this Namo entry point.
+    let mut create_params = serde_json::Map::new();
+    create_params.insert("name".into(), Value::String(wanted_name.clone()));
+    if let Some(agent) = bundle
+        .config
+        .orca
+        .bot_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        create_params.insert("agent".into(), Value::String(agent.to_string()));
+    }
+    let created = client
+        .call("bots.create", Some(Value::Object(create_params)), RPC_TIMEOUT)
+        .await?;
+    let bot_id = created
+        .pointer("/bot/id")
+        .and_then(Value::as_str)
+        .context("Orca `bots.create` response missing bot.id")?
+        .to_string();
+    let bot_name = created
+        .pointer("/bot/name")
+        .and_then(Value::as_str)
+        .unwrap_or(&wanted_name)
+        .to_string();
+    info!(bot_id = %bot_id, bot_name = %bot_name, "created new Orca bot for Feishu handoff");
+    Ok((bot_id, bot_name))
+}
+
+pub async fn sync_feishu_handoff(
+    client: &OrcaRpcClient,
+    bundle: &AgentBundle,
+    creds: &FeishuCredentials,
+    force_reconnect: bool,
+) -> Result<HandoffBinding> {
+    let app_id = creds.app_id.trim();
+    let app_secret = creds.app_secret.trim();
+    let region = bundle.feishu_region();
+
+    let (bot_id, bot_name) = resolve_or_create_orca_bot(client, bundle, app_id).await?;
+    let apps = fetch_orca_lark_apps(client).await?;
+
+    if let Some(existing) = apps.iter().find(|a| a.app_id == app_id) {
+        if existing.bot_id != bot_id {
+            bail!(
+                "Feishu app `{app_id}` is already linked to another Orca bot (`{}`); set [orca].bot_id = \"{}\" or disconnect it in Orca first",
+                existing.bot_id,
+                existing.bot_id
+            );
+        }
+        if !force_reconnect
+            && existing.region == region
+            && existing.ws_state == "connected"
+            && existing.pairing_code.is_none()
+        {
+            return Ok(HandoffBinding {
+                bot_id,
+                bot_name,
+                app_id: app_id.to_string(),
+                region: region.to_string(),
+                ws_state: existing.ws_state.clone(),
+                pairing_code: None,
+                status: "connected".to_string(),
+            });
+        }
+    }
+
+    let already_linked_same_bot = apps
+        .iter()
+        .any(|a| a.app_id == app_id && a.bot_id == bot_id && a.region == region);
+
+    let mut params = serde_json::Map::new();
+    params.insert("botId".into(), Value::String(bot_id.clone()));
+    params.insert("region".into(), Value::String(region.to_string()));
+    params.insert("appId".into(), Value::String(app_id.to_string()));
+    params.insert("appSecret".into(), Value::String(app_secret.to_string()));
+    if already_linked_same_bot {
+        params.insert("replaceAppId".into(), Value::String(app_id.to_string()));
+    }
+
+    let res = client
+        .call(
+            "bots.lark.connectManual",
+            Some(Value::Object(params)),
+            RPC_TIMEOUT,
+        )
+        .await?;
+
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("connect_failed");
+        let detail = res.get("detail").and_then(Value::as_str).unwrap_or("");
+        if detail.is_empty() {
+            bail!("Orca `bots.lark.connectManual` refused ({err})");
+        }
+        bail!("Orca `bots.lark.connectManual` refused ({err}): {detail}");
+    }
+
+    let value = res.get("value").cloned().unwrap_or(Value::Null);
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("connected")
+        .to_string();
+    if status == "auth_error" {
+        let err = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("invalid_credentials");
+        bail!("Feishu credentials rejected by Orca (`{err}`); verify app_id/app_secret and region");
+    }
+
+    let ws_state = value
+        .pointer("/app/wsState")
+        .and_then(Value::as_str)
+        .unwrap_or("connecting")
+        .to_string();
+    let pairing_code = value
+        .get("pairingCode")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/app/pairingCode").and_then(Value::as_str))
+        .map(String::from);
+
+    Ok(HandoffBinding {
+        bot_id,
+        bot_name,
+        app_id: app_id.to_string(),
+        region: region.to_string(),
+        ws_state,
+        pairing_code,
+        status,
+    })
+}
+
+pub async fn disconnect_feishu_handoff(
+    client: &OrcaRpcClient,
+    bot_id: &str,
+    app_id: &str,
+) -> Result<()> {
+    let res = client
+        .call(
+            "bots.lark.disconnect",
+            Some(json!({ "botId": bot_id, "appId": app_id })),
+            Duration::from_secs(5),
+        )
+        .await?;
+    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        let err = res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("disconnect_failed");
+        bail!("Orca `bots.lark.disconnect` failed: {err}");
+    }
+}
+
+pub async fn probe_orca_status(bundle: &AgentBundle) -> OrcaDoctorProbe {
+    let bin = resolve_orca_binary(&bundle.config.orca);
+    let user_data_path = resolve_orca_user_data_path(&bundle.config.orca)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
+
+    let mut probe = OrcaDoctorProbe {
+        binary_ok: bin.is_some(),
+        binary_path: bin.map(|p| p.display().to_string()),
+        user_data_path,
+        runtime_reachable: false,
+        runtime_pid: None,
+        lark_ws_state: None,
+        lark_bot_id: None,
+        lark_bot_name: None,
+        lark_group_msg_status: None,
+        lark_pairing_needed: false,
+        error: None,
+    };
+
+    let Some(client) = try_attach_running(&bundle.config.orca).await else {
+        return probe;
+    };
+    probe.runtime_reachable = true;
+    probe.runtime_pid = Some(client.metadata.pid);
+    probe.user_data_path = client.user_data_path.display().to_string();
+
+    if let Ok(creds) = bundle.load_feishu_creds(None) {
+        match fetch_orca_lark_apps(&client).await {
+            Ok(apps) => {
+                if let Some(app) = apps.iter().find(|a| a.app_id == creds.app_id.trim()) {
+                    probe.lark_ws_state = Some(app.ws_state.clone());
+                    probe.lark_bot_id = Some(app.bot_id.clone());
+                    probe.lark_bot_name = app.bot_name.clone();
+                    probe.lark_group_msg_status = app.group_msg_status.clone();
+                    probe.lark_pairing_needed =
+                        app.pairing_code.is_some() || app.owner_open_id.is_none();
+                }
+            }
+            Err(e) => {
+                probe.error = Some(e.to_string());
+            }
+        }
+    }
+
+    probe
+}
+
+/// Runs `namo up` in `mode = "orca"`:
+/// - Never starts Namo's own Feishu WebSocket, CardKit renderer, engines, memory, or triggers.
+/// - Attaches to any running Orca (Desktop App or `orca serve`), or launches according to `[orca].launch`.
+/// - Hands the Feishu bot credentials over to Orca via local Unix Socket JSON-RPC.
+/// - Watches `agent.toml` for live mode switch (`orca` -> `native`) or config reload.
+pub async fn run_orca_bridge(
+    agent_dir: &Path,
+    creds_override: Option<&Path>,
+    origin_chat_id: Option<String>,
+    extra_allow_users: &[String],
+) -> Result<BridgeExit> {
+    let initial = AgentBundle::load(agent_dir)?;
+    let creds = initial.load_feishu_creds(creds_override)?;
+    let creds_path = initial.feishu_creds_path(creds_override)?;
+    let ipc_socket = initial.ipc_socket.clone();
+    let watch_dir = initial.dir.clone();
+    let feishu_api = FeishuApi::new(initial.feishu_api_host(), creds.clone());
+
+    info!(
+        agent = %initial.config.agent.id,
+        mode = "orca",
+        launch = %initial.config.orca.launch.as_str(),
+        region = %initial.feishu_region(),
+        "namo up starting in Orca handoff mode (Namo native Feishu/engine pipeline bypassed)"
+    );
+
+    let mut managed = ensure_orca_runtime(&initial.config.orca).await?;
+    info!(
+        pid = managed.client.metadata.pid,
+        user_data = %managed.client.user_data_path.display(),
+        attached_existing = managed.attached_existing,
+        "connected to Orca runtime"
+    );
+
+    let mut binding = sync_feishu_handoff(&managed.client, &initial, &creds, false).await?;
+    log_handoff_binding(&binding);
+
+    if let Some(cid) = origin_chat_id.as_deref() {
+        let notice = if let Some(code) = &binding.pairing_code {
+            format!(
+                "✅ 已切换至 `orca` 模式（Bot：`{}`）。\n\
+                 ⚠️ 首次绑定需要在私聊发送：`pair {code}` 完成 Orca 归属确认。\n\
+                 （随时发送 `/mode native` 可切回 Namo 原生模式）",
+                binding.bot_name
+            )
+        } else {
+            format!(
+                "✅ 已切换至 `orca` 模式（Bot：`{}`，WS：`{}`），当前由 Orca 接管飞书会话。\n\
+                 （随时发送 `/mode native` 可切回 Namo 原生模式）",
+                binding.bot_name, binding.ws_state
+            )
+        };
+        if let Err(e) = feishu_api.send_markdown_post(cid, &notice).await {
+            warn!("failed to send Orca switch confirmation to Feishu: {e}");
+        }
+    }
+
+    let state = Arc::new(RwLock::new(binding.clone()));
+    let ipc_sock_c = ipc_socket.clone();
+    let ipc_state = state.clone();
+    let ipc_task = tokio::spawn(async move {
+        if let Err(e) = serve_orca_ipc(&ipc_sock_c, ipc_state).await {
+            warn!("Orca-mode IPC server error: {e}");
+        }
+    });
+
+    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<()>();
+    let _watcher = start_orca_watcher(&watch_dir, &creds_path, reload_tx);
+
+    let bridge_started_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let watch_chat_id = origin_chat_id.or_else(|| {
+        Store::open(&initial.db_path)
+            .ok()
+            .and_then(|s| s.last_active_chat_id().ok().flatten())
+    });
+    let mut last_inbound_at: Option<u64> = fetch_orca_lark_apps(&managed.client)
+        .await
+        .ok()
+        .and_then(|apps| {
+            apps.into_iter()
+                .find(|a| a.app_id == binding.app_id)
+                .and_then(|a| a.last_inbound_message_at)
+        });
+    let mut seen_cmd_msg_ids: HashSet<String> = HashSet::new();
+
+    let mut current_bundle = initial;
+    let mut current_creds = creds;
+    let mut current_api = feishu_api;
+    let mut last_ws_state = binding.ws_state.clone();
+    let mut health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
+    let mut last_health_check = Instant::now();
+    // Fast 2s local Unix-socket poll detects `/mode native` in Feishu almost immediately
+    // with zero network calls unless `lastInboundMessageAt` advances.
+    let mut fast_tick = tokio::time::interval(Duration::from_secs(2));
+    fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    fast_tick.tick().await; // consume immediate tick
+
+    let exit_reason = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, stopping Orca handoff bridge");
+                break BridgeExit::Shutdown;
+            }
+            _ = sigterm_wait() => {
+                info!("received SIGTERM, stopping Orca handoff bridge");
+                break BridgeExit::Shutdown;
+            }
+            Some(()) = reload_rx.recv() => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                while reload_rx.try_recv().is_ok() {}
+                match AgentBundle::load(&watch_dir) {
+                    Ok(reloaded) => {
+                        if reloaded.config.agent.mode == AgentMode::Native {
+                            info!("agent.toml switched mode to `native`; handing off from Orca to Namo native runtime");
+                            break BridgeExit::SwitchToNative { notify_chat_id: None };
+                        }
+                        match reloaded.load_feishu_creds(creds_override) {
+                            Ok(new_creds) => {
+                                let creds_changed = new_creds.app_id != current_creds.app_id
+                                    || new_creds.app_secret != current_creds.app_secret
+                                    || reloaded.feishu_region() != current_bundle.feishu_region();
+                                if new_creds.app_id != current_creds.app_id
+                                    && current_bundle.config.orca.disconnect_on_stop
+                                {
+                                    let _ = disconnect_feishu_handoff(
+                                        &managed.client,
+                                        &binding.bot_id,
+                                        &binding.app_id,
+                                    )
+                                    .await;
+                                }
+                                current_api = FeishuApi::new(reloaded.feishu_api_host(), new_creds.clone());
+                                current_bundle = reloaded;
+                                current_creds = new_creds;
+                                health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
+                                match sync_feishu_handoff(
+                                    &managed.client,
+                                    &current_bundle,
+                                    &current_creds,
+                                    creds_changed,
+                                )
+                                .await
+                                {
+                                    Ok(updated) => {
+                                        last_ws_state = updated.ws_state.clone();
+                                        binding = updated.clone();
+                                        *state.write().await = updated;
+                                        log_handoff_binding(&binding);
+                                    }
+                                    Err(e) => warn!("failed to re-sync Feishu handoff after reload: {e}"),
+                                }
+                            }
+                            Err(e) => warn!("hot-reload skipped (invalid Feishu credentials): {e}"),
+                        }
+                    }
+                    Err(e) => warn!("hot-reload skipped (invalid agent.toml): {e}"),
+                }
+            }
+            _ = fast_tick.tick() => {
+                // 1. Lightweight local socket poll for inbound Feishu `/mode` commands & WS state.
+                let lark_apps_res = fetch_orca_lark_apps(&managed.client).await;
+                if let Ok(apps) = &lark_apps_res
+                    && let Some(app) = apps.iter().find(|a| a.app_id == binding.app_id)
+                {
+                    if app.ws_state != last_ws_state {
+                        info!(
+                            app_id = %app.app_id,
+                            prev = %last_ws_state,
+                            curr = %app.ws_state,
+                            "Orca Feishu WebSocket state changed"
+                        );
+                        last_ws_state = app.ws_state.clone();
+                        binding.ws_state = app.ws_state.clone();
+                        *state.write().await = binding.clone();
+                    }
+                    if binding.pairing_code.is_some() && app.owner_open_id.is_some() {
+                        let _ = managed
+                            .client
+                            .call(
+                                "bots.lark.completePairing",
+                                Some(json!({ "appId": binding.app_id })),
+                                RPC_TIMEOUT,
+                            )
+                            .await;
+                        info!(
+                            app_id = %binding.app_id,
+                            owner = app.owner_open_id.as_deref().unwrap_or("paired"),
+                            "Orca Feishu owner pairing completed"
+                        );
+                        binding.pairing_code = None;
+                        binding.status = "connected".to_string();
+                        *state.write().await = binding.clone();
+                    }
+
+                    // Check for `/mode` command ONLY when Orca reports a new inbound Feishu message.
+                    if let Some(ts) = app.last_inbound_message_at
+                        && last_inbound_at.map(|prev| ts > prev).unwrap_or(ts >= bridge_started_ms)
+                    {
+                        last_inbound_at = Some(ts);
+                        if let Some(cmd_action) = check_inbound_mode_command(
+                            &managed.client,
+                            &current_api,
+                            &current_bundle,
+                            &binding,
+                            watch_chat_id.as_deref(),
+                            app.owner_open_id.as_deref(),
+                            extra_allow_users,
+                            bridge_started_ms,
+                            &mut seen_cmd_msg_ids,
+                        )
+                        .await
+                        {
+                            match cmd_action {
+                                InboundModeAction::SwitchToNative { chat_id } => {
+                                    info!("received Feishu `/mode native` while in Orca mode; switching back to Namo native runtime");
+                                    if let Err(e) = set_agent_mode_in_dir(&watch_dir, AgentMode::Native) {
+                                        warn!("failed to persist mode=native to agent.toml: {e}");
+                                    }
+                                    if let Some(cid) = chat_id.as_deref() {
+                                        let _ = current_api
+                                            .send_markdown_post(
+                                                cid,
+                                                "🔄 正在切回 `native` 模式，Namo 原生引擎与卡片即将接管…",
+                                            )
+                                            .await;
+                                    }
+                                    break BridgeExit::SwitchToNative {
+                                        notify_chat_id: chat_id,
+                                    };
+                                }
+                                InboundModeAction::Reply { chat_id, text } => {
+                                    let _ = current_api.send_markdown_post(&chat_id, &text).await;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if last_health_check.elapsed() < Duration::from_secs(health_secs) {
+                    continue;
+                }
+                last_health_check = Instant::now();
+
+                // 2. Periodic child/runtime recovery check.
+                if let Some(child) = managed.managed_child.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    warn!("Namo-managed `orca serve` exited ({status}); attempting to re-attach or restart");
+                    managed.managed_child = None;
+                    match ensure_orca_runtime(&current_bundle.config.orca).await {
+                        Ok(next) => {
+                            managed = next;
+                            if let Ok(updated) = sync_feishu_handoff(
+                                &managed.client,
+                                &current_bundle,
+                                &current_creds,
+                                false,
+                            )
+                            .await
+                            {
+                                last_ws_state = updated.ws_state.clone();
+                                binding = updated.clone();
+                                *state.write().await = updated;
+                                log_handoff_binding(&binding);
+                            }
+                        }
+                        Err(e) => {
+                            warn!("unable to recover Orca runtime: {e}");
+                        }
+                    }
+                    continue;
+                }
+
+                if lark_apps_res.is_err()
+                    && let Some(reattached) = try_attach_running(&current_bundle.config.orca).await
+                {
+                    info!(
+                        pid = reattached.metadata.pid,
+                        "re-attached to restarted Orca runtime"
+                    );
+                    managed.client = reattached;
+                    if let Ok(updated) = sync_feishu_handoff(
+                        &managed.client,
+                        &current_bundle,
+                        &current_creds,
+                        false,
+                    )
+                    .await
+                    {
+                        last_ws_state = updated.ws_state.clone();
+                        binding = updated.clone();
+                        *state.write().await = updated;
+                    }
+                }
+            }
+        }
+    };
+
+    ipc_task.abort();
+
+    // Always disconnect Orca's Lark WS when explicitly switching back to native mode so the
+    // two runtimes never fight over the same Feishu app_id; on normal shutdown honor `disconnect_on_stop`.
+    let should_disconnect = current_bundle.config.orca.disconnect_on_stop
+        || matches!(exit_reason, BridgeExit::SwitchToNative { .. });
+    if should_disconnect {
+        match disconnect_feishu_handoff(&managed.client, &binding.bot_id, &binding.app_id).await {
+            Ok(()) => info!(
+                bot_id = %binding.bot_id,
+                app_id = %binding.app_id,
+                "disconnected Feishu app from Orca cleanly"
+            ),
+            Err(e) => warn!("could not disconnect Feishu app from Orca on shutdown: {e}"),
+        }
+    }
+
+    managed.stop_managed_child().await;
+    let _ = fs::remove_file(&ipc_socket);
+    Ok(exit_reason)
+}
+
+enum InboundModeAction {
+    SwitchToNative { chat_id: Option<String> },
+    Reply { chat_id: String, text: String },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_inbound_mode_command(
+    client: &OrcaRpcClient,
+    api: &FeishuApi,
+    bundle: &AgentBundle,
+    binding: &HandoffBinding,
+    watch_chat_id: Option<&str>,
+    owner_open_id: Option<&str>,
+    extra_allow_users: &[String],
+    bridge_started_ms: u64,
+    seen_msg_ids: &mut HashSet<String>,
+) -> Option<InboundModeAction> {
+    // Path 1: Inspect newest messages in our known Feishu chat via Feishu REST API (exact text + sender check).
+    if let Some(chat_id) = watch_chat_id
+        && let Ok(items) = api.list_recent_messages(chat_id, 5).await
+    {
+        for item in items {
+            let sender_type = item
+                .pointer("/sender/sender_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sender_type != "user" {
+                continue;
+            }
+            let create_ms = item
+                .get("create_time")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                .unwrap_or(0);
+            if create_ms < bridge_started_ms {
+                continue;
+            }
+            let msg_id = item
+                .get("message_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if msg_id.is_empty() || seen_msg_ids.contains(&msg_id) {
+                continue;
+            }
+            let sender_id = item
+                .pointer("/sender/id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !is_authorized_for_mode_switch(
+                bundle,
+                extra_allow_users,
+                owner_open_id,
+                sender_id,
+                chat_id,
+            ) {
+                continue;
+            }
+            let text = extract_im_item_text(&item);
+            if let Some(cmd) = parse_feishu_mode_command(&text) {
+                seen_msg_ids.insert(msg_id);
+                return Some(match cmd {
+                    FeishuModeCommand::SwitchNative => InboundModeAction::SwitchToNative {
+                        chat_id: Some(chat_id.to_string()),
+                    },
+                    FeishuModeCommand::Status => InboundModeAction::Reply {
+                        chat_id: chat_id.to_string(),
+                        text: format!(
+                            "**当前模式：`orca`**（Bot：`{}`，WS：`{}`）\n当前由 Orca 原生接管飞书会话。\n用法：`/mode native` 切回 Namo 原生模式",
+                            binding.bot_name, binding.ws_state
+                        ),
+                    },
+                    FeishuModeCommand::AlreadyOrca => InboundModeAction::Reply {
+                        chat_id: chat_id.to_string(),
+                        text: "当前已是 `orca` 模式。".to_string(),
+                    },
+                });
+            }
+        }
+    }
+
+    // Path 2: Fallback via local Orca `bots.chats` RPC (works even when Namo started directly in
+    // `mode = "orca"` with no recorded `watch_chat_id`).
+    if let Ok(val) = client
+        .call("bots.chats", Some(json!({ "botId": binding.bot_id })), PROBE_TIMEOUT)
+        .await
+        && let Some(chats) = val.get("chats").and_then(Value::as_array)
+    {
+        for chat in chats {
+            let activity = chat
+                .get("lastActivityAt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if activity < bridge_started_ms {
+                continue;
+            }
+            let Some(last_asked) = chat.get("lastAsked").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = format!(
+                "orca:{}:{activity}",
+                chat.get("id").and_then(Value::as_str).unwrap_or("")
+            );
+            if seen_msg_ids.contains(&key) {
+                continue;
+            }
+            if matches!(
+                parse_feishu_mode_command(last_asked),
+                Some(FeishuModeCommand::SwitchNative)
+            ) {
+                seen_msg_ids.insert(key);
+                return Some(InboundModeAction::SwitchToNative {
+                    chat_id: watch_chat_id.map(String::from),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn is_authorized_for_mode_switch(
+    bundle: &AgentBundle,
+    extra_allow_users: &[String],
+    owner_open_id: Option<&str>,
+    sender_id: &str,
+    chat_id: &str,
+) -> bool {
+    let access = &bundle.config.access;
+    if access.allow_all {
+        return true;
+    }
+    if !sender_id.is_empty()
+        && (access.allow_users.iter().any(|u| u == sender_id)
+            || extra_allow_users.iter().any(|u| u == sender_id)
+            || owner_open_id == Some(sender_id))
+    {
+        return true;
+    }
+    if access.allow_chats.iter().any(|c| c == chat_id) {
+        return true;
+    }
+    // If no allowlist is configured in `mode = "orca"`, fall back to allowing only the paired owner.
+    access.allow_users.is_empty()
+        && extra_allow_users.is_empty()
+        && access.allow_chats.is_empty()
+        && owner_open_id.is_none()
+}
+
+fn extract_im_item_text(item: &Value) -> String {
+    let raw = item
+        .pointer("/body/content")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(t) = parsed.get("text").and_then(Value::as_str) {
+        return t.to_string();
+    }
+    // Handle `post` messages if sent via rich text.
+    let mut out = String::new();
+    if let Some(rows) = parsed.get("content").and_then(Value::as_array) {
+        for row in rows {
+            if let Some(elems) = row.as_array() {
+                for el in elems {
+                    if let Some(t) = el.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn log_handoff_binding(b: &HandoffBinding) {
+    info!(
+        bot_id = %b.bot_id,
+        bot_name = %b.bot_name,
+        app_id = %b.app_id,
+        region = %b.region,
+        status = %b.status,
+        ws_state = %b.ws_state,
+        "Feishu bot handed off to Orca"
+    );
+    if let Some(code) = &b.pairing_code {
+        warn!(
+            app_id = %b.app_id,
+            "Orca requires one-time Feishu ownership confirmation: DM your Feishu bot with `pair {code}`"
+        );
+    }
+    if b.status == "pending_admin" {
+        warn!(
+            app_id = %b.app_id,
+            "Feishu app permissions are pending org admin approval; approve in Feishu Admin Console"
+        );
+    } else if b.status == "pending_enable" {
+        warn!(
+            app_id = %b.app_id,
+            "Feishu app Bot feature is not enabled or unpublished; publish a version in Feishu Developer Console"
+        );
+    }
+}
+
+fn start_orca_watcher(
+    agent_dir: &Path,
+    creds_path: &Path,
+    tx: mpsc::UnboundedSender<()>,
+) -> Option<RecommendedWatcher> {
+    let creds_name = creds_path.file_name().map(|s| s.to_os_string());
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(ev) = res {
+            let relevant = ev.paths.iter().any(|p| {
+                let name = p.file_name();
+                name.and_then(|s| s.to_str()) == Some("agent.toml")
+                    || (creds_name.is_some() && name == creds_name.as_deref())
+            });
+            if relevant {
+                let _ = tx.send(());
+            }
+        }
+    })
+    .ok()?;
+    let _ = watcher.watch(agent_dir, RecursiveMode::NonRecursive);
+    if let Some(parent) = creds_path.parent()
+        && parent != agent_dir
+        && parent.exists()
+    {
+        let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+    }
+    Some(watcher)
+}
+
+async fn serve_orca_ipc(socket_path: &Path, state: Arc<RwLock<HandoffBinding>>) -> Result<()> {
+    let _ = fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("failed to bind IPC socket {}", socket_path.display()))?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let state_c = state.clone();
+        tokio::spawn(async move {
+            let _ = handle_orca_ipc_conn(stream, state_c).await;
+        });
+    }
+}
+
+async fn handle_orca_ipc_conn(
+    stream: UnixStream,
+    state: Arc<RwLock<HandoffBinding>>,
+) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let req: IpcRequest = serde_json::from_str(line.trim())?;
+
+    let resp = match req {
+        IpcRequest::Ping => {
+            let b = state.read().await;
+            IpcResponse {
+                ok: true,
+                message: format!("pong (orca mode; bot={}, ws={})", b.bot_name, b.ws_state),
+            }
+        }
+        IpcRequest::Ask { .. } | IpcRequest::ReleaseQuarantine { .. } => IpcResponse {
+            ok: false,
+            message: "this agent is running in mode=orca (Feishu is managed directly by Orca)"
+                .into(),
+        },
+    };
+    write_half
+        .write_all(format!("{}\n", serde_json::to_string(&resp)?).as_bytes())
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn sigterm_wait() {
+    use tokio::signal::unix::{SignalKind, signal};
+    if let Ok(mut sig) = signal(SignalKind::terminate()) {
+        sig.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn sigterm_wait() {
+    std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    async fn spawn_mock_orca_server(
+        dir: &Path,
+        runtime_id: &str,
+        token: &str,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let sock = dir.join("orca.sock");
+        let _ = fs::remove_file(&sock);
+        let meta = json!({
+            "runtimeId": runtime_id,
+            "pid": std::process::id(),
+            "transports": [{ "kind": "unix", "endpoint": sock.display().to_string() }],
+            "authToken": token,
+            "startedAt": 1700000000u64,
+        });
+        fs::write(
+            dir.join(RUNTIME_METADATA_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let rt_id = runtime_id.to_string();
+        let expected_token = token.to_string();
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rt_id = rt_id.clone();
+                let expected_token = expected_token.clone();
+                let calls = calls.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req.get("id").and_then(Value::as_str).unwrap().to_string();
+                    let auth = req
+                        .get("authToken")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    calls.lock().unwrap().push((method.clone(), params.clone()));
+
+                    // Send a keepalive frame first to verify the client skips keepalives.
+                    let _ = w.write_all(b"{\"_keepalive\":true}\n").await;
+
+                    let resp = if auth != expected_token {
+                        json!({
+                            "id": id,
+                            "ok": false,
+                            "error": { "code": "unauthorized", "message": "bad token" },
+                            "_meta": { "runtimeId": rt_id }
+                        })
+                    } else {
+                        let result = handler(&method, &params);
+                        json!({
+                            "id": id,
+                            "ok": true,
+                            "result": result,
+                            "_meta": { "runtimeId": rt_id }
+                        })
+                    };
+                    let _ = w
+                        .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                        .await;
+                });
+            }
+        })
+    }
+
+    fn make_test_bundle(dir: &Path, user_data: &Path, extra_orca_toml: &str) -> AgentBundle {
+        let creds_path = dir.join("creds.json");
+        fs::write(
+            &creds_path,
+            r#"{"app_id":"cli_0123456789abcdef","app_secret":"sec_super_secret_value"}"#,
+        )
+        .unwrap();
+        let toml = format!(
+            r#"
+[agent]
+id = "mimi"
+display_name = "🍯 MiMi"
+mode = "orca"
+
+[feishu]
+credentials = "{}"
+domain = "feishu"
+
+[orca]
+user_data_path = "{}"
+{}
+"#,
+            creds_path.display(),
+            user_data.display(),
+            extra_orca_toml
+        );
+        fs::write(dir.join("agent.toml"), toml).unwrap();
+        AgentBundle::load(dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn attaches_to_running_mock_orca_and_creates_bot_then_connects_feishu() {
+        let tmp = TempDir::new().unwrap();
+        let orca_dir = tmp.path().join("orca-data");
+        let agent_dir = tmp.path().join("agent");
+        fs::create_dir_all(&orca_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let server = spawn_mock_orca_server(
+            &orca_dir,
+            "rt_test_1",
+            "tok_secret_123",
+            calls.clone(),
+            |method, params| match method {
+                "status.get" => json!({ "ready": true }),
+                "bots.list" => json!({ "botsEnabled": true, "bots": [] }),
+                "bots.create" => json!({
+                    "bot": {
+                        "id": "bot_created_1",
+                        "name": params.get("name").and_then(Value::as_str).unwrap_or("Namo")
+                    }
+                }),
+                "bots.lark.state" => json!({ "ok": true, "value": { "apps": [] } }),
+                "bots.lark.connectManual" => json!({
+                    "ok": true,
+                    "value": {
+                        "status": "pairing_needed",
+                        "pairingCode": "ABCD-1234",
+                        "app": {
+                            "appId": params["appId"],
+                            "region": params["region"],
+                            "botId": params["botId"],
+                            "wsState": "connected",
+                            "pairingCode": "ABCD-1234"
+                        }
+                    }
+                }),
+                "bots.lark.disconnect" => json!({ "ok": true, "value": null }),
+                other => panic!("unexpected RPC method: {other}"),
+            },
+        )
+        .await;
+
+        let bundle = make_test_bundle(&agent_dir, &orca_dir, "bot_agent = \"codex\"");
+        let creds = bundle.load_feishu_creds(None).unwrap();
+
+        // ensure_orca_runtime MUST attach directly without spawning any subprocess even though
+        // launch defaults to `serve` and no `orca` binary was invoked!
+        let managed = ensure_orca_runtime(&bundle.config.orca).await.unwrap();
+        assert!(managed.attached_existing);
+        assert!(managed.managed_child.is_none());
+
+        let binding = sync_feishu_handoff(&managed.client, &bundle, &creds, false)
+            .await
+            .unwrap();
+        assert_eq!(binding.bot_id, "bot_created_1");
+        assert_eq!(binding.bot_name, "🍯 MiMi");
+        assert_eq!(binding.status, "pairing_needed");
+        assert_eq!(binding.pairing_code.as_deref(), Some("ABCD-1234"));
+        assert_eq!(binding.ws_state, "connected");
+
+        disconnect_feishu_handoff(&managed.client, &binding.bot_id, &binding.app_id)
+            .await
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let methods: Vec<&str> = recorded.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "status.get",
+                "bots.list",
+                "bots.create",
+                "bots.lark.state",
+                "bots.lark.connectManual",
+                "bots.lark.disconnect",
+            ]
+        );
+        // Verify bots.create received our display_name and optional bot_agent.
+        assert_eq!(recorded[2].1["name"], "🍯 MiMi");
+        assert_eq!(recorded[2].1["agent"], "codex");
+        // Verify connectManual received appId/region/botId without replaceAppId.
+        assert_eq!(recorded[4].1["appId"], "cli_0123456789abcdef");
+        assert_eq!(recorded[4].1["region"], "feishu");
+        assert!(recorded[4].1.get("replaceAppId").is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reuses_existing_connected_lark_app_without_redundant_reconnect() {
+        let tmp = TempDir::new().unwrap();
+        let orca_dir = tmp.path().join("orca-data");
+        let agent_dir = tmp.path().join("agent");
+        fs::create_dir_all(&orca_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let server = spawn_mock_orca_server(
+            &orca_dir,
+            "rt_test_2",
+            "tok_secret_456",
+            calls.clone(),
+            |method, _params| match method {
+                "status.get" => json!({ "ready": true }),
+                "bots.list" => json!({
+                    "botsEnabled": true,
+                    "bots": [{
+                        "id": "bot_existing",
+                        "name": "Existing Bot",
+                        "larkApps": [{ "appId": "cli_0123456789abcdef" }]
+                    }]
+                }),
+                "bots.lark.state" => json!({
+                    "ok": true,
+                    "value": {
+                        "apps": [{
+                            "appId": "cli_0123456789abcdef",
+                            "region": "feishu",
+                            "botId": "bot_existing",
+                            "ownerOpenId": "ou_owner_1",
+                            "wsState": "connected"
+                        }]
+                    }
+                }),
+                other => panic!("should not call `{other}` when already connected"),
+            },
+        )
+        .await;
+
+        let bundle = make_test_bundle(&agent_dir, &orca_dir, "");
+        let creds = bundle.load_feishu_creds(None).unwrap();
+        let client = try_attach_running(&bundle.config.orca).await.unwrap();
+        let binding = sync_feishu_handoff(&client, &bundle, &creds, false)
+            .await
+            .unwrap();
+        assert_eq!(binding.bot_id, "bot_existing");
+        assert_eq!(binding.ws_state, "connected");
+        assert!(binding.pairing_code.is_none());
+
+        server.abort();
+    }
+
+    #[test]
+    fn sanitize_orca_log_redacts_pairing_links() {
+        assert!(
+            sanitize_orca_log("Pairing: orca://pair?token=secret123")
+                .contains("redacted")
+        );
+        assert_eq!(
+            sanitize_orca_log("Orca server listening on 127.0.0.1:6768"),
+            "Orca server listening on 127.0.0.1:6768"
+        );
+    }
+
+    #[test]
+    fn parses_feishu_mode_commands_with_or_without_mentions() {
+        assert_eq!(parse_feishu_mode_command("/mode"), Some(FeishuModeCommand::Status));
+        assert_eq!(
+            parse_feishu_mode_command("/mode status"),
+            Some(FeishuModeCommand::Status)
+        );
+        assert_eq!(
+            parse_feishu_mode_command("/mode native"),
+            Some(FeishuModeCommand::SwitchNative)
+        );
+        assert_eq!(
+            parse_feishu_mode_command("@_user_1 /mode agent"),
+            Some(FeishuModeCommand::SwitchNative)
+        );
+        assert_eq!(
+            parse_feishu_mode_command("header context\n/mode native"),
+            Some(FeishuModeCommand::SwitchNative)
+        );
+        assert_eq!(
+            parse_feishu_mode_command("/mode orca"),
+            Some(FeishuModeCommand::AlreadyOrca)
+        );
+        assert_eq!(parse_feishu_mode_command("hello world"), None);
+    }
+
+    #[test]
+    fn orca_readiness_detects_missing_orca_and_gives_hint() {
+        let missing = OrcaReadiness {
+            binary: None,
+            runtime_running: false,
+            runtime_pid: None,
+            launch: OrcaLaunchPolicy::Serve,
+        };
+        assert!(!missing.can_start());
+        assert!(missing.unavailable_message().contains("未检测到 Orca"));
+
+        let attach_only = OrcaReadiness {
+            binary: Some(PathBuf::from("/opt/homebrew/bin/orca")),
+            runtime_running: false,
+            runtime_pid: None,
+            launch: OrcaLaunchPolicy::None,
+        };
+        assert!(!attach_only.can_start());
+        assert!(attach_only.unavailable_message().contains("launch = \"none\""));
+
+        let install_ok = OrcaReadiness {
+            binary: Some(PathBuf::from("/opt/homebrew/bin/orca")),
+            runtime_running: false,
+            runtime_pid: None,
+            launch: OrcaLaunchPolicy::Serve,
+        };
+        assert!(install_ok.can_start());
+    }
+}

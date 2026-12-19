@@ -8,12 +8,19 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{error, info, warn};
 
-use crate::config::AgentBundle;
+use crate::config::{AgentBundle, AgentMode, set_agent_mode_in_dir};
 use crate::db::Store;
 use crate::feishu::FeishuRuntime;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::ws::run_ws_loop;
+use crate::orca::{BridgeExit, run_orca_bridge};
 use crate::triggers::run_trigger_poller;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeExit {
+    Shutdown,
+    SwitchToOrca { origin_chat_id: Option<String> },
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -34,6 +41,71 @@ pub async fn run_up(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
 ) -> Result<()> {
+    let mut pending_orca_origin_chat: Option<String> = None;
+    let mut pending_native_notify_chat: Option<String> = None;
+    loop {
+        let initial = AgentBundle::load(agent_dir)?;
+        match initial.config.agent.mode {
+            AgentMode::Orca => {
+                let origin = pending_orca_origin_chat.take();
+                match run_orca_bridge(agent_dir, creds_override, origin.clone(), &extra_allow_users)
+                    .await
+                {
+                    Ok(BridgeExit::Shutdown) => return Ok(()),
+                    Ok(BridgeExit::SwitchToNative { notify_chat_id }) => {
+                        pending_native_notify_chat = notify_chat_id;
+                        continue;
+                    }
+                    Err(e) if origin.is_some() => {
+                        // Auto-rollback when a live Feishu `/mode orca` switch fails so the
+                        // user is never stranded with an unreachable bot.
+                        error!("Orca handoff failed after Feishu `/mode orca`; rolling back to native mode: {e}");
+                        if let Err(rb_err) = set_agent_mode_in_dir(&initial.dir, AgentMode::Native)
+                        {
+                            error!("failed to revert agent.toml to mode=native: {rb_err}");
+                            return Err(e);
+                        }
+                        if let (Some(cid), Ok(creds)) =
+                            (origin.as_deref(), initial.load_feishu_creds(creds_override))
+                        {
+                            let api = FeishuApi::new(initial.feishu_api_host(), creds);
+                            let msg = format!(
+                                "❌ 切换到 `orca` 模式失败，已自动回退到 `native` 模式：\n`{e}`"
+                            );
+                            let _ = api.send_markdown_post(cid, &msg).await;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            AgentMode::Native => {
+                let notify_chat = pending_native_notify_chat.take();
+                match run_native_up(
+                    agent_dir,
+                    creds_override,
+                    extra_allow_users.clone(),
+                    notify_chat,
+                )
+                .await?
+                {
+                    NativeExit::Shutdown => return Ok(()),
+                    NativeExit::SwitchToOrca { origin_chat_id } => {
+                        pending_orca_origin_chat = origin_chat_id;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_native_up(
+    agent_dir: &Path,
+    creds_override: Option<&Path>,
+    extra_allow_users: Vec<String>,
+    switched_notify_chat: Option<String>,
+) -> Result<NativeExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
     let api_host = initial.feishu_api_host().to_string();
@@ -41,11 +113,13 @@ pub async fn run_up(
     let concurrency = initial.config.agent.concurrency;
     let ipc_socket = initial.ipc_socket.clone();
     let watch_dir = initial.dir.clone();
+    let initial_engine = initial.config.agent.engine.clone();
 
     let access = &initial.config.access;
     let user_count = access.allow_users.len() + extra_allow_users.len();
     info!(
         agent = %initial.config.agent.id,
+        mode = "native",
         engine = %initial.config.agent.engine,
         allow_all = access.allow_all,
         allow_users = user_count,
@@ -55,36 +129,50 @@ pub async fn run_up(
         "namo up starting (single-process Rust runtime)"
     );
 
+    let (mode_switch_tx, mut mode_switch_rx) = mpsc::unbounded_channel::<Option<String>>();
+
     let bundle_lock = Arc::new(RwLock::new(initial));
     let api = FeishuApi::new(api_host.clone(), creds.clone());
-    let runtime = Arc::new(FeishuRuntime::new(
-        bundle_lock.clone(),
-        store.clone(),
-        api,
-        extra_allow_users,
-        concurrency,
-    ));
+    let runtime = Arc::new(
+        FeishuRuntime::new(
+            bundle_lock.clone(),
+            store.clone(),
+            api.clone(),
+            extra_allow_users,
+            concurrency,
+        )
+        .with_mode_switch_tx(mode_switch_tx.clone()),
+    );
     runtime.init_bot_identity().await;
 
-    // 1. Hot-reload watcher for agent.toml & agent.md
-    let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone());
+    // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to mode=orca)
+    let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
 
     // 2. Unix domain socket IPC server (`namo ask`, `namo inbox --release`)
     let rt_ipc = runtime.clone();
     let store_ipc = store.clone();
     let sock_path = ipc_socket.clone();
-    tokio::spawn(async move {
+    let ipc_task = tokio::spawn(async move {
         if let Err(e) = serve_ipc(&sock_path, rt_ipc, store_ipc).await {
             error!("IPC server error: {e}");
         }
     });
 
     // 3. Durable wait + cron poller
-    tokio::spawn(run_trigger_poller(store.clone(), runtime.clone()));
+    let trigger_task = tokio::spawn(run_trigger_poller(store.clone(), runtime.clone()));
 
     // 4. Feishu WebSocket long-connection loop
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    tokio::spawn(run_ws_loop(api_host, creds, ev_tx));
+    let ws_task = tokio::spawn(run_ws_loop(api_host, creds, ev_tx));
+
+    if let Some(cid) = switched_notify_chat.as_deref() {
+        let notice = format!(
+            "✅ 已切回 `native` 模式（当前引擎：`{initial_engine}`），Namo 原生卡片与记忆已接管。"
+        );
+        if let Err(e) = api.send_markdown_post(cid, &notice).await {
+            warn!("failed to send native mode confirmation to Feishu: {e}");
+        }
+    }
 
     let rt_ev = runtime.clone();
     let dispatch_task = tokio::spawn(async move {
@@ -93,22 +181,34 @@ pub async fn run_up(
         }
     });
 
-    // Wait for SIGINT / SIGTERM
-    tokio::select! {
+    // Wait for SIGINT / SIGTERM or live mode switch to Orca
+    let exit_reason = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("received SIGINT, shutting down namo");
+            NativeExit::Shutdown
         }
         _ = sigterm_wait() => {
             info!("received SIGTERM, shutting down namo");
+            NativeExit::Shutdown
         }
-        _ = dispatch_task => {}
-    }
+        Some(origin_chat_id) = mode_switch_rx.recv() => {
+            info!("agent.toml switched mode to `orca`; closing native Feishu WS before Orca handoff");
+            NativeExit::SwitchToOrca { origin_chat_id }
+        }
+        _ = dispatch_task => {
+            NativeExit::Shutdown
+        }
+    };
+
+    ws_task.abort();
+    ipc_task.abort();
+    trigger_task.abort();
 
     runtime.begin_shutdown();
     runtime.wait_in_flight(std::time::Duration::from_secs(5)).await;
 
     let _ = std::fs::remove_file(&ipc_socket);
-    Ok(())
+    Ok(exit_reason)
 }
 
 #[cfg(unix)]
@@ -129,6 +229,7 @@ async fn sigterm_wait() {
 fn start_hot_reload_watcher(
     dir: std::path::PathBuf,
     bundle_lock: Arc<RwLock<AgentBundle>>,
+    mode_switch_tx: mpsc::UnboundedSender<Option<String>>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -155,6 +256,10 @@ fn start_hot_reload_watcher(
             while rx.try_recv().is_ok() {}
             match AgentBundle::load(&dir) {
                 Ok(reloaded) => {
+                    if reloaded.config.agent.mode == AgentMode::Orca {
+                        let _ = mode_switch_tx.send(None);
+                        break;
+                    }
                     *bundle_lock.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml / agent.md");
                 }

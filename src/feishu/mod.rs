@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{AgentBundle, CardConfig, load_providers};
+use crate::config::{AgentBundle, AgentMode, CardConfig, load_providers, set_agent_mode_in_dir};
 use crate::db::Store;
 use crate::engine::{
     self, MAX_OUTBOUND_IMAGE_BYTES, OutboundImage, StreamEvent, ToolStepInfo, TurnRequest,
@@ -22,6 +22,7 @@ use crate::engine::{
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{BODY_ELEMENT_ID, CardPhase, CardRenderState, build_card_json};
 use crate::memory::load_memory_context;
+use crate::orca::check_orca_readiness;
 use crate::secrets::EnvStore;
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,11 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
 }
 
+struct SlashResult {
+    reply: String,
+    switch_to_orca: bool,
+}
+
 #[derive(Clone)]
 pub struct FeishuRuntime {
     pub bundle: Arc<RwLock<AgentBundle>>,
@@ -46,6 +52,7 @@ pub struct FeishuRuntime {
     pub concurrency_sem: Arc<Semaphore>,
     pub engine_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub model_overrides: Arc<Mutex<HashMap<String, String>>>,
+    pub mode_switch_tx: Option<mpsc::UnboundedSender<Option<String>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub in_flight: Arc<AtomicUsize>,
     pub in_flight_notify: Arc<Notify>,
@@ -70,10 +77,16 @@ impl FeishuRuntime {
             concurrency_sem: Arc::new(Semaphore::new(concurrency.max(1))),
             engine_overrides: Arc::new(Mutex::new(HashMap::new())),
             model_overrides: Arc::new(Mutex::new(HashMap::new())),
+            mode_switch_tx: None,
             shutdown_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
             in_flight_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn with_mode_switch_tx(mut self, tx: mpsc::UnboundedSender<Option<String>>) -> Self {
+        self.mode_switch_tx = Some(tx);
+        self
     }
 
     pub fn begin_shutdown(&self) {
@@ -224,8 +237,13 @@ impl FeishuRuntime {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         let trimmed = msg.text.trim();
-        if let Some(reply) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
-            self.send_plain_reply(&msg, &reply).await?;
+        if let Some(res) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
+            self.send_plain_reply(&msg, &res.reply).await?;
+            if res.switch_to_orca
+                && let Some(tx) = &self.mode_switch_tx
+            {
+                let _ = tx.send(Some(msg.chat_id.clone()));
+            }
             return Ok(());
         }
 
@@ -487,13 +505,19 @@ impl FeishuRuntime {
         Ok(())
     }
 
-    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<String> {
+    async fn maybe_handle_slash_command(&self, chat_id: &str, text: &str) -> Option<SlashResult> {
         let mut parts = text.split_whitespace();
         let cmd = parts.next()?;
+        let ok = |reply: String| {
+            Some(SlashResult {
+                reply,
+                switch_to_orca: false,
+            })
+        };
         match cmd {
             "/reset" | "/new" => {
                 let _ = self.store.clear_session(chat_id);
-                Some("已重置当前会话上下文，下一条消息将开启全新对话。".into())
+                ok("已重置当前会话上下文，下一条消息将开启全新对话。".into())
             }
             "/engine" => {
                 if let Some(eng) = parts.next() {
@@ -505,9 +529,12 @@ impl FeishuRuntime {
                                 .await
                                 .insert(chat_id.to_string(), r.name.clone());
                             let _ = self.store.clear_session(chat_id);
-                            Some(format!("已将当前会话引擎切换为 `{}`（协议：{:?}）。", r.name, r.protocol))
+                            ok(format!(
+                                "已将当前会话引擎切换为 `{}`（协议：{:?}）。",
+                                r.name, r.protocol
+                            ))
                         }
-                        Err(e) => Some(format!("切换失败：{e}")),
+                        Err(e) => ok(format!("切换失败：{e}")),
                     }
                 } else {
                     let cur = self
@@ -517,23 +544,59 @@ impl FeishuRuntime {
                         .get(chat_id)
                         .cloned()
                         .unwrap_or_else(|| "默认".into());
-                    Some(format!("当前会话引擎：`{cur}`。用法：`/engine agy|claude|codex|<custom>`"))
+                    ok(format!(
+                        "当前会话引擎：`{cur}`。用法：`/engine agy|claude|codex|<custom>`"
+                    ))
                 }
             }
             "/model" => {
                 if let Some(m) = parts.next() {
                     if m == "default" || m == "reset" {
                         self.model_overrides.lock().await.remove(chat_id);
-                        Some("已恢复默认模型。".into())
+                        ok("已恢复默认模型。".into())
                     } else {
                         self.model_overrides
                             .lock()
                             .await
                             .insert(chat_id.to_string(), m.to_string());
-                        Some(format!("已设置当前会话模型为 `{m}`。"))
+                        ok(format!("已设置当前会话模型为 `{m}`。"))
                     }
                 } else {
-                    Some("用法：`/model <model-name>` 或 `/model default`".into())
+                    ok("用法：`/model <model-name>` 或 `/model default`".into())
+                }
+            }
+            "/mode" => {
+                let bundle = self.bundle.read().await.clone();
+                let arg = parts.next().map(|s| s.to_ascii_lowercase());
+                match arg.as_deref() {
+                    None | Some("status") => {
+                        let readiness = check_orca_readiness(&bundle.config.orca).await;
+                        ok(format!(
+                            "**当前模式：`native`**（Namo 原生卡片 / 记忆 / 多引擎）\n\
+                             - 本机 Orca：{}\n\
+                             - 用法：`/mode native` | `/mode orca`",
+                            readiness.summary_line()
+                        ))
+                    }
+                    Some("native") | Some("agent") => ok("当前已是 `native` 模式。".into()),
+                    Some("orca") => {
+                        let readiness = check_orca_readiness(&bundle.config.orca).await;
+                        if !readiness.can_start() {
+                            return ok(readiness.unavailable_message());
+                        }
+                        if let Err(e) = set_agent_mode_in_dir(&bundle.dir, AgentMode::Orca) {
+                            return ok(format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"));
+                        }
+                        Some(SlashResult {
+                            reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
+                                    （随时发送 `/mode native` 可切回 Namo 原生模式）"
+                                .into(),
+                            switch_to_orca: true,
+                        })
+                    }
+                    Some(other) => ok(format!(
+                        "未知模式 `{other}`。用法：`/mode native` | `/mode orca`"
+                    )),
                 }
             }
             "/status" => {
@@ -550,11 +613,16 @@ impl FeishuRuntime {
                     .config
                     .feishu
                     .as_ref()
-                    .map(|f| format!("mode={}, theme={}, header={}, accent={}", f.card.mode, f.card.theme, f.card.header_style, f.card.accent))
+                    .map(|f| {
+                        format!(
+                            "mode={}, theme={}, header={}, accent={}",
+                            f.card.mode, f.card.theme, f.card.header_style, f.card.accent
+                        )
+                    })
                     .unwrap_or_else(|| "plain".into());
                 let turns = sess.as_ref().map(|s| s.turns).unwrap_or(0);
-                Some(format!(
-                    "**{} 运行状态**\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
+                ok(format!(
+                    "**{} 运行状态**\n- 模式：`native`（`/mode orca` 可切至 Orca）\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
                     bundle.config.agent.display_name,
                     eng,
                     turns,

@@ -5,6 +5,7 @@ mod doctor;
 mod engine;
 mod feishu;
 mod memory;
+mod orca;
 mod secrets;
 mod service;
 mod spawn;
@@ -18,7 +19,9 @@ use serde_json::json;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-use crate::config::{AgentBundle, expand_tilde, load_providers, resolve_agent_dir};
+use crate::config::{
+    AgentBundle, AgentMode, expand_tilde, load_providers, resolve_agent_dir, set_agent_mode_in_dir,
+};
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
 use crate::engine::TurnRequest;
@@ -48,6 +51,9 @@ enum Commands {
         /// Agent ID
         #[arg(long)]
         id: Option<String>,
+        /// Runtime mode: native (Namo handles Feishu/cards/engines) or orca (handoff to Orca)
+        #[arg(long, value_enum)]
+        mode: Option<CliAgentMode>,
         /// Display name on Feishu cards (defaults to Feishu bot name or "Namo")
         #[arg(long)]
         name: Option<String>,
@@ -70,6 +76,15 @@ enum Commands {
         feishu: Option<PathBuf>,
         #[arg(long = "allow-user")]
         allow_users: Vec<String>,
+    },
+
+    /// Show or switch the agent's runtime mode (native | orca)
+    Mode {
+        /// Target mode (omit to inspect current mode and Orca availability)
+        #[arg(value_enum)]
+        target: Option<CliAgentMode>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 
     /// Interactive terminal chat or single-shot prompt using the configured agent bundle
@@ -248,6 +263,22 @@ enum Commands {
 
     #[command(hide = true, name = "_spawn-worker")]
     SpawnWorker { id: String },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliAgentMode {
+    #[value(alias = "agent")]
+    Native,
+    Orca,
+}
+
+impl From<CliAgentMode> for AgentMode {
+    fn from(value: CliAgentMode) -> Self {
+        match value {
+            CliAgentMode::Native => AgentMode::Native,
+            CliAgentMode::Orca => AgentMode::Orca,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -493,6 +524,7 @@ async fn main() -> Result<()> {
         Commands::Init {
             dir,
             id,
+            mode,
             name,
             engine,
             allow_users,
@@ -501,6 +533,7 @@ async fn main() -> Result<()> {
             ui::run_init(ui::InitOptions {
                 dir,
                 id,
+                mode: mode.map(Into::into),
                 name,
                 engine,
                 allow_users,
@@ -515,6 +548,34 @@ async fn main() -> Result<()> {
         } => {
             let d = resolve_agent_dir(dir.as_deref())?;
             daemon::run_up(&d, feishu.as_deref(), allow_users).await
+        }
+        Commands::Mode { target, dir } => {
+            let d = resolve_agent_dir(dir.as_deref())?;
+            let bundle = AgentBundle::load(&d)?;
+            let readiness = orca::check_orca_readiness(&bundle.config.orca).await;
+            match target.map(Into::<AgentMode>::into) {
+                None => {
+                    println!("mode: {}", bundle.config.agent.mode);
+                    println!("orca: {}", readiness.summary_line());
+                    Ok(())
+                }
+                Some(mode) => {
+                    if mode == AgentMode::Orca && !readiness.can_start() {
+                        bail!("{}", readiness.unavailable_message());
+                    }
+                    if bundle.config.agent.mode == mode {
+                        println!("already in `{}` mode", mode.as_str());
+                        return Ok(());
+                    }
+                    set_agent_mode_in_dir(&bundle.dir, mode)?;
+                    println!(
+                        "switched `{}` to `{}` mode (running `namo up` will hot-switch automatically)",
+                        bundle.config.agent.id,
+                        mode.as_str()
+                    );
+                    Ok(())
+                }
+            }
         }
         Commands::Chat {
             dir,

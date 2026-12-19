@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
-    AgentBundle, FeishuCredentials, expand_tilde, namo_home, resolve_agent_dir,
+    AgentBundle, AgentMode, FeishuCredentials, expand_tilde, namo_home, resolve_agent_dir,
 };
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 pub struct InitOptions {
     pub dir: Option<PathBuf>,
     pub id: Option<String>,
+    pub mode: Option<AgentMode>,
     pub name: Option<String>,
     pub engine: Option<String>,
     pub allow_users: Vec<String>,
@@ -731,34 +732,46 @@ pub async fn print_welcome() -> Result<()> {
             })
             .unwrap_or((0, 0, 0));
 
-        let card_desc = bundle
-            .config
-            .feishu
-            .as_ref()
-            .map(|f| format!("{}/{}", f.card.mode, f.card.theme))
-            .unwrap_or_else(|| "none".into());
+        let summary_meta = if bundle.is_orca_mode() {
+            format!(
+                "(id={}, mode=orca, launch={})",
+                bundle.config.agent.id,
+                bundle.config.orca.launch.as_str()
+            )
+        } else {
+            let card_desc = bundle
+                .config
+                .feishu
+                .as_ref()
+                .map(|f| format!("{}/{}", f.card.mode, f.card.theme))
+                .unwrap_or_else(|| "none".into());
+            format!(
+                "(id={}, engine={}, card={})",
+                bundle.config.agent.id, bundle.config.agent.engine, card_desc
+            )
+        };
 
         println!(
             "  {}  {} {}",
             st.dim("Agent   "),
             st.bold(&bundle.config.agent.display_name),
-            st.dim(&format!(
-                "(id={}, engine={}, card={})",
-                bundle.config.agent.id, bundle.config.agent.engine, card_desc
-            ))
+            st.dim(&summary_meta)
         );
         let status_badge = if daemon_running {
             st.ok("● running")
         } else {
             st.warn("○ stopped")
         };
+        let daemon_detail = if bundle.is_orca_mode() {
+            "· Feishu handed off to Orca".to_string()
+        } else {
+            format!("· {crons} cron · {waits} pending wait · {quarantined} inbox")
+        };
         println!(
             "  {}  {}  {}",
             st.dim("Daemon  "),
             status_badge,
-            st.dim(&format!(
-                "· {crons} cron · {waits} pending wait · {quarantined} inbox"
-            ))
+            st.dim(&daemon_detail)
         );
         println!(
             "  {}  {}",
@@ -1080,8 +1093,12 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
         bail!("{} already exists", toml_path.display());
     }
 
-    // 2. Engine selection (auto-picks best installed engine; Enter accepts immediately)
-    let engine = if let Some(e) = opts.engine {
+    let mode = opts.mode.unwrap_or(AgentMode::Native);
+
+    // 2. Engine selection (skipped in `mode = "orca"`, where Orca owns agent execution)
+    let engine = if mode == AgentMode::Orca {
+        opts.engine.unwrap_or(auto_engine)
+    } else if let Some(e) = opts.engine {
         e
     } else if interactive {
         if !installed.is_empty() {
@@ -1175,8 +1192,10 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
         default_name.to_string()
     };
 
-    // 5. Optional allow_users (Enter to skip and approve later via `namo inbox`)
-    let allow_users = if !opts.allow_users.is_empty() {
+    // 5. Optional allow_users (native mode only; Orca manages its own Who-can-ask list)
+    let allow_users = if mode == AgentMode::Orca {
+        opts.allow_users
+    } else if !opts.allow_users.is_empty() {
         opts.allow_users
     } else if interactive {
         let raw = prompt_line(
@@ -1196,6 +1215,7 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
     write_agent_bundle(
         &target,
         &agent_id,
+        mode,
         &display_name,
         &engine,
         feishu_domain,
@@ -1210,17 +1230,25 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         st.bold(&shown_dir)
     );
-    println!(
-        "    {}  id={} · engine={} · allow_users={}",
-        st.dim("config"),
-        agent_id,
-        engine,
-        if allow_users.is_empty() {
-            "none (quarantine_unknown=true)".to_string()
-        } else {
-            allow_users.join(", ")
-        }
-    );
+    if mode == AgentMode::Orca {
+        println!(
+            "    {}  id={} · mode=orca · launch=serve (attach-first)",
+            st.dim("config"),
+            agent_id,
+        );
+    } else {
+        println!(
+            "    {}  id={} · mode=native · engine={} · allow_users={}",
+            st.dim("config"),
+            agent_id,
+            engine,
+            if allow_users.is_empty() {
+                "none (quarantine_unknown=true)".to_string()
+            } else {
+                allow_users.join(", ")
+            }
+        );
+    }
     let cmd_doctor = format!("namo doctor --dir {shown_dir}");
     let cmd_up = format!("namo up --dir {shown_dir}");
     let cmd_svc = format!("namo service install --dir {shown_dir}");
@@ -1230,7 +1258,7 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
     println!("    {}  {}", st.cyan(&format!("{cmd_doctor:<col_w$}")), st.dim("Verify engines & Feishu connection"));
     println!("    {}  {}", st.cyan(&format!("{cmd_up:<col_w$}")), st.dim("Start foreground daemon"));
     println!("    {}  {}", st.cyan(&format!("{cmd_svc:<col_w$}")), st.dim("Run in background on login"));
-    if allow_users.is_empty() {
+    if mode == AgentMode::Native && allow_users.is_empty() {
         println!(
             "    {}",
             st.dim("Tip: send a DM to your bot and run `namo inbox` to inspect/release your open_id.")
@@ -1243,6 +1271,7 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
 fn write_agent_bundle(
     target: &Path,
     agent_id: &str,
+    mode: AgentMode,
     display_name: &str,
     engine: &str,
     feishu_domain: &str,
@@ -1260,10 +1289,41 @@ fn write_agent_bundle(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let toml = format!(
-        r#"[agent]
+    let toml = if mode == AgentMode::Orca {
+        format!(
+            r#"[agent]
 id = "{agent_id}"
 display_name = "{display_name}"
+# "native" (Namo Feishu/cards/memory/engines) | "orca" (handoff Feishu bot directly to Orca)
+mode = "orca"
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+domain = "{feishu_domain}"
+
+[orca]
+# Always attaches to any running Orca (Orca.app or `orca serve`) first.
+# If neither is running: "serve" (default) | "desktop" | "none"
+launch = "serve"
+# Disconnect Orca's Feishu WS when `namo up` stops or switches back to mode = "native"
+disconnect_on_stop = true
+# Optional: bind to an existing Orca Bot ID (leave omitted to match by app_id/name or auto-create)
+# bot_id = ""
+# Optional: Orca agent when auto-creating a bot ("codex" | "claude" | "antigravity" | ...)
+# bot_agent = "codex"
+# Optional: isolate Orca userData directory (leave omitted to share Orca.app's default profile)
+# user_data_path = ""
+"#,
+            agent_id = escape_toml_string(agent_id),
+            display_name = escape_toml_string(display_name),
+            feishu_domain = escape_toml_string(feishu_domain),
+        )
+    } else {
+        format!(
+            r#"[agent]
+id = "{agent_id}"
+display_name = "{display_name}"
+mode = "native"
 persona = "agent.md"
 engine = "{engine}"
 warm_session = true
@@ -1302,11 +1362,12 @@ avatar_size = 56
 # avatar_done = "img_v3_..."
 # avatar_error = "img_v3_..."
 "#,
-        agent_id = escape_toml_string(agent_id),
-        display_name = escape_toml_string(display_name),
-        engine = escape_toml_string(engine),
-        feishu_domain = escape_toml_string(feishu_domain),
-    );
+            agent_id = escape_toml_string(agent_id),
+            display_name = escape_toml_string(display_name),
+            engine = escape_toml_string(engine),
+            feishu_domain = escape_toml_string(feishu_domain),
+        )
+    };
     fs::write(&toml_path, toml)?;
 
     let md_path = target.join("agent.md");
@@ -1358,6 +1419,7 @@ mod tests {
         write_agent_bundle(
             &target,
             "demo",
+            AgentMode::Native,
             "🦊 Demo",
             "codex",
             "feishu",
@@ -1372,10 +1434,33 @@ mod tests {
         let raw = fs::read_to_string(target.join("agent.toml")).unwrap();
         let cfg: AgentConfig = toml::from_str(&raw).unwrap();
         assert_eq!(cfg.agent.id, "demo");
+        assert_eq!(cfg.agent.mode, AgentMode::Native);
         assert_eq!(cfg.agent.display_name, "🦊 Demo");
         assert_eq!(cfg.agent.engine, "codex");
         assert_eq!(cfg.access.allow_users, vec!["ou_123", "ou_456"]);
         assert_eq!(cfg.feishu.unwrap().card.avatar_size, 56);
+    }
+
+    #[test]
+    fn write_agent_bundle_supports_orca_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("orca-entry");
+        write_agent_bundle(
+            &target,
+            "mimi",
+            AgentMode::Orca,
+            "🍯 MiMi",
+            "codex",
+            "feishu",
+            &[],
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(target.join("agent.toml")).unwrap();
+        let cfg: AgentConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(cfg.agent.mode, AgentMode::Orca);
+        assert_eq!(cfg.orca.launch, crate::config::OrcaLaunchPolicy::Serve);
+        assert!(cfg.orca.disconnect_on_stop);
     }
 
     #[test]

@@ -107,6 +107,7 @@ namo service install --dir ~/namo-agents/mimi             # 注册 macOS launchd
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
+mode = "native"               # native（默认：Namo 原生卡片/记忆/多引擎）| orca（接入点模式：复用飞书凭据并完全交由 Orca 接管）
 persona = "agent.md"
 engine = "agy"                # agy | claude | codex | opencode | gemini | 自定义 provider
 # model = "kaon/claude-opus-5-5"
@@ -173,6 +174,34 @@ streaming_interval_ms = 350
 - `width_mode = "auto"` 会根据内容特征自动选择宽度：简短已完成回复用 `compact`（400px），中等回复与流式初始用 `default`（≤600px），检测到 Markdown 表格、宽/多行代码块或长回复时自动切为 `fill` 全宽（流式过程中出现宽内容也会即时扩宽）。
 - 回复完成后，Markdown 表格会自动转换为飞书原生 Card 2.0 `table` 组件（单卡最多 5 个）：2–5 列表格按各列实际视觉宽度动态分配百分比列宽（`row_height: "auto"` 自动换行、保留 `lark_md` 与对齐方式），6 列及以上自动切 `width: "auto"` 支持横滑。
 - `avatar_scale = "fit"`（默认）通过固定列宽 + `fit_horizontal` 实现等比缩放不裁剪，无论是 1:1 头像还是 16:9 宽幅动图都清晰完整；配合 `avatar_position = "right"` 在 400px 窄卡与移动端下也能保持单行整齐排布。
+
+**Orca 接入模式（`mode = "orca"`）**
+
+想完全使用 Orca 原生飞书交互卡片、话题串和桌面端同步体验，同时保留 Namo 作为统一配置/守护入口时，只需把 `[agent].mode` 设为 `"orca"`（或运行 `namo init --mode orca`）：
+
+```toml
+[agent]
+id = "mimi"
+display_name = "🍯 MiMi"
+mode = "orca"
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"   # 直接复用现有飞书凭据
+domain = "feishu"                           # feishu | lark
+
+[orca]
+# 始终优先 attach 到已在运行的 Orca（Orca.app 或 orca serve）；两者都没跑时的兜底策略：
+# "serve"（默认：拉起无头 orca serve）| "desktop"（拉起 Orca.app）| "none"（仅 attach）
+launch = "serve"
+disconnect_on_stop = true                   # 退出或热切回 native 模式时自动释放飞书长连接
+# bot_id = ""                               # 可选：绑定指定 Orca Bot ID；留空自动按 app_id/名称匹配或创建
+# bot_agent = "codex"                       # 可选：自动建 Bot 时使用的 Orca Agent
+# user_data_path = ""                       # 可选：留空则与 Orca.app 共用默认配置目录
+# use_orcad = false                         # macOS 无桌面 SSH 环境下可设为 true 走纯 Node orcad
+```
+
+- `mode = "orca"` 下 Namo 会完全旁路自身飞书 WS、CardKit、记忆与引擎，直接通过 Orca 本地 Unix Socket RPC（`bots.lark.connectManual`）把飞书 Bot 移交 Orca 接管；热编辑 `agent.toml` 在 `native` ↔ `orca` 间切换时也会自动断开旧连接再移交，避免抢事件。
+- 首次手动绑定新 `app_id` 时，Orca 会在日志中输出一次性 `pair <code>`，在飞书私聊该 Bot 发一次即永久完成归属确认；飞书后台需确保已启用长连接回调 `card.action.trigger` 及 Orca 所需基础权限。
 
 ### 3. 开放式引擎注册表（`~/.namo/providers.toml`）
 无需改源码即可扩展或接入任意 CLI、PTY 或 OpenAI 兼容 HTTP 模型（示例见 [examples/providers.toml](examples/providers.toml)）：
@@ -313,7 +342,8 @@ namo service uninstall [--dir <dir>]
 ```
 
 ### 飞书会话内斜杠指令
-- `/status` — 查看当前引擎、会话轮数、卡片主题与工作目录
+- `/status` — 查看当前模式、引擎、会话轮数、卡片主题与工作目录
+- `/mode [native|orca]` — 查看或随时切换运行模式（切往 `orca` 前自动检测本机 Orca 是否可用，未安装则给出提示；失败时自动回退 `native`）
 - `/engine <name>` — 切换当前会话引擎（`agy`、`claude`、`codex` 或自定义 provider）
 - `/model <name|default>` — 覆盖或恢复当前会话默认模型
 - `/reset` 或 `/new` — 重置当前会话上下文

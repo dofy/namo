@@ -2,11 +2,12 @@ use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
 
-use crate::config::{AgentBundle, ProvidersFile, load_providers, resolve_agent_dir};
+use crate::config::{AgentBundle, OrcaSection, ProvidersFile, load_providers, resolve_agent_dir};
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
 use crate::engine::{self, EngineProtocol};
 use crate::feishu::api::FeishuApi;
+use crate::orca::{OrcaDoctorProbe, probe_orca_status, resolve_orca_binary};
 use crate::secrets::EnvStore;
 
 #[derive(Debug, Serialize)]
@@ -28,6 +29,7 @@ pub struct EngineProbe {
 pub struct AgentProbe {
     pub id: String,
     pub dir: String,
+    pub mode: String,
     pub engine: String,
     pub card_mode: String,
     pub card_theme: String,
@@ -38,6 +40,8 @@ pub struct AgentProbe {
     pub pending_waits: usize,
     pub crons: usize,
     pub quarantined: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orca: Option<OrcaDoctorProbe>,
 }
 
 pub fn probe_engines() -> Vec<EngineProbe> {
@@ -97,7 +101,7 @@ fn probe_single_engine(name: &str, providers: &ProvidersFile) -> EngineProbe {
 pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
     let engines = probe_engines();
 
-    let tools: Vec<EngineProbe> = ["git", "gh", "linear", "lark-cli"]
+    let mut tools: Vec<EngineProbe> = ["git", "gh", "linear", "lark-cli"]
         .into_iter()
         .map(|t| match which::which(t) {
             Ok(p) => EngineProbe {
@@ -112,6 +116,12 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             },
         })
         .collect();
+    let orca_bin = resolve_orca_binary(&OrcaSection::default());
+    tools.push(EngineProbe {
+        name: "orca".to_string(),
+        ok: orca_bin.is_some(),
+        path: orca_bin.map(|p| p.display().to_string()),
+    });
 
     let agent = if let Ok(agent_dir) = resolve_agent_dir(dir)
         && let Ok(bundle) = AgentBundle::load(&agent_dir)
@@ -157,9 +167,16 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             .map(|f| (f.card.mode.clone(), f.card.theme.clone()))
             .unwrap_or_else(|| ("none".into(), "auto".into()));
 
+        let orca = if bundle.is_orca_mode() {
+            Some(probe_orca_status(&bundle).await)
+        } else {
+            None
+        };
+
         Some(AgentProbe {
             id: bundle.config.agent.id,
             dir: bundle.dir.display().to_string(),
+            mode: bundle.config.agent.mode.as_str().to_string(),
             engine: bundle.config.agent.engine,
             card_mode,
             card_theme,
@@ -170,6 +187,7 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             pending_waits,
             crons,
             quarantined,
+            orca,
         })
     } else {
         None
@@ -209,8 +227,11 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
     if let Some(a) = &report.agent {
         println!("agent:");
         println!("  id:        {} ({})", a.id, a.dir);
-        println!("  engine:    {}", a.engine);
-        println!("  card:      mode={} theme={}", a.card_mode, a.card_theme);
+        println!("  mode:      {}", a.mode);
+        if a.mode != "orca" {
+            println!("  engine:    {}", a.engine);
+            println!("  card:      mode={} theme={}", a.card_mode, a.card_theme);
+        }
         println!(
             "  daemon:    {}",
             if a.daemon_running { "running" } else { "stopped" }
@@ -225,10 +246,42 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
                     .unwrap_or_default()
             );
         }
-        println!(
-            "  state:     env={} waits={} crons={} quarantined={}",
-            a.env_vars, a.pending_waits, a.crons, a.quarantined
-        );
+        if let Some(o) = &a.orca {
+            println!(
+                "  orca:      binary={} runtime={}{}",
+                if o.binary_ok { "ok" } else { "missing" },
+                if o.runtime_reachable {
+                    "reachable"
+                } else {
+                    "not-running"
+                },
+                o.runtime_pid
+                    .map(|pid| format!(" (pid={pid})"))
+                    .unwrap_or_default()
+            );
+            if let Some(ws) = &o.lark_ws_state {
+                println!(
+                    "  orca-lark: ws={} bot={} group_msg={}{}",
+                    ws,
+                    o.lark_bot_id.as_deref().unwrap_or("-"),
+                    o.lark_group_msg_status.as_deref().unwrap_or("unknown"),
+                    if o.lark_pairing_needed {
+                        " [pairing-needed]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(err) = &o.error {
+                println!("  orca-err:  {err}");
+            }
+        }
+        if a.mode != "orca" {
+            println!(
+                "  state:     env={} waits={} crons={} quarantined={}",
+                a.env_vars, a.pending_waits, a.crons, a.quarantined
+            );
+        }
     }
     Ok(())
 }

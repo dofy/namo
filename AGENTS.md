@@ -23,7 +23,8 @@ cargo build --release
 - `src/feishu/` — Pure-Rust Feishu Long Connection (`ws.rs` protobuf `pbbp2.Frame`), CardKit 2.0 / IM API (`api.rs`), adaptive Light/Dark configurable cards (`card.rs`), and channel runtime (`mod.rs`).
 - `src/triggers.rs` — Durable `wait` (timer, gh-ci, gh-run, http, file) and 5-field `cron` poller.
 - `src/spawn.rs` — Multi-agent orchestration (`spawn` with Git worktree + detached PTY, `ls`, `attach`, `steer`, `diff`, `pr`, `rm`).
-- `src/daemon.rs` — Single-process `namo up` with `notify` hot-reload and Unix domain socket IPC.
+- `src/daemon.rs` — Single-process `namo up` with `notify` hot-reload, Unix domain socket IPC, and live mode switching (`native` ↔ `orca`).
+- `src/orca.rs` — Isolated Orca handoff bridge (`mode = "orca"`): attach-first Orca local Unix socket RPC client (`orca-runtime.json`), fallback `orca serve`/`orca open` lifecycle, and `bots.lark.*` Feishu handoff/disconnect.
 - `src/service.rs` — macOS `launchd` and Linux `systemd --user` lifecycle management with auto-detected stable `PATH`.
 - `src/doctor.rs` — Full environment, engine, credential, DB, and daemon diagnostics.
 

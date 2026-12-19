@@ -338,6 +338,38 @@ impl FeishuApi {
         Ok(())
     }
 
+    pub async fn list_recent_messages(&self, chat_id: &str, page_size: usize) -> Result<Vec<Value>> {
+        let tok = self.tenant_token().await?;
+        let url = format!("{}/open-apis/im/v1/messages", self.api_host);
+        let resp: Value = self
+            .http
+            .get(&url)
+            .bearer_auth(&tok)
+            .query(&[
+                ("container_id_type", "chat"),
+                ("container_id", chat_id),
+                ("sort_type", "ByCreateTimeDesc"),
+                ("page_size", &page_size.clamp(1, 20).to_string()),
+            ])
+            .send()
+            .await?
+            .json()
+            .await?;
+        check_code(&resp, "im/v1/messages list")?;
+        Ok(resp
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn send_markdown_post(&self, chat_id: &str, markdown: &str) -> Result<String> {
+        let content = serde_json::to_string(&json!({
+            "zh_cn": { "content": [[{ "tag": "md", "text": markdown }]] }
+        }))?;
+        self.send_message("chat_id", chat_id, "post", &content).await
+    }
+
     pub async fn upload_image(&self, path: &Path) -> Result<String> {
         let bytes = tokio::fs::read(path).await?;
         let filename = path

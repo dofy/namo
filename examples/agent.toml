@@ -3,6 +3,8 @@
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
+# Runtime mode: "native" (default, Namo Feishu/cards/memory/engines) | "orca" (handoff Feishu bot directly to Orca)
+mode = "native"
 persona = "agent.md"
 # Built-in engines: "agy" | "claude" | "codex" | "opencode" | "gemini" | or any custom id in ~/.namo/providers.toml
 engine = "agy"
@@ -86,3 +88,17 @@ streaming_interval_ms = 350
 # surface_dark    = "rgba(255, 255, 255, 0.05)"
 # muted_light     = "rgba(100, 110, 125, 1)"
 # muted_dark      = "rgba(158, 168, 182, 1)"
+
+# Optional: only used when `[agent].mode = "orca"` (Namo acts as a thin entry point,
+# reuses `[feishu]` credentials, and hands full Feishu handling over to Orca).
+# [orca]
+# # Always attaches to any running Orca (Orca.app or `orca serve`) first.
+# # Fallback when neither is running: "serve" (default) | "desktop" | "none"
+# launch = "serve"
+# disconnect_on_stop = true
+# # bot_id = ""
+# # bot_agent = "codex"
+# # user_data_path = ""        # Leave omitted to share Orca.app's default profile & settings
+# # use_orcad = false          # Set true on headless SSH macOS to run pure-Node `orcad`
+# # serve_args = []
+# # poll_interval_secs = 15
