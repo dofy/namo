@@ -738,6 +738,19 @@ pub async fn print_welcome() -> Result<()> {
                 bundle.config.agent.id,
                 bundle.config.orca.launch.as_str()
             )
+        } else if bundle.is_orca_hub_mode() {
+            let card_desc = bundle
+                .config
+                .feishu
+                .as_ref()
+                .map(|f| format!("{}/{}", f.card.mode, f.card.theme))
+                .unwrap_or_else(|| "none".into());
+            format!(
+                "(id={}, mode=orca-hub, launch={}, card={})",
+                bundle.config.agent.id,
+                bundle.config.orca.launch.as_str(),
+                card_desc
+            )
         } else {
             let card_desc = bundle
                 .config
@@ -764,6 +777,8 @@ pub async fn print_welcome() -> Result<()> {
         };
         let daemon_detail = if bundle.is_orca_mode() {
             "· Feishu handed off to Orca".to_string()
+        } else if bundle.is_orca_hub_mode() {
+            format!("· Orca Hub router · {quarantined} inbox")
         } else {
             format!("· {crons} cron · {waits} pending wait · {quarantined} inbox")
         };
@@ -1095,8 +1110,8 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
 
     let mode = opts.mode.unwrap_or(AgentMode::Native);
 
-    // 2. Engine selection (skipped in `mode = "orca"`, where Orca owns agent execution)
-    let engine = if mode == AgentMode::Orca {
+    // 2. Engine selection (skipped when Orca owns agent execution)
+    let engine = if mode.uses_orca() {
         opts.engine.unwrap_or(auto_engine)
     } else if let Some(e) = opts.engine {
         e
@@ -1192,10 +1207,8 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
         default_name.to_string()
     };
 
-    // 5. Optional allow_users (native mode only; Orca manages its own Who-can-ask list)
-    let allow_users = if mode == AgentMode::Orca {
-        opts.allow_users
-    } else if !opts.allow_users.is_empty() {
+    // 5. Optional allow_users (native / orca-hub modes; Orca manages its own Who-can-ask list)
+    let allow_users = if mode == AgentMode::Orca || !opts.allow_users.is_empty() {
         opts.allow_users
     } else if interactive {
         let raw = prompt_line(
@@ -1236,6 +1249,17 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
             st.dim("config"),
             agent_id,
         );
+    } else if mode == AgentMode::OrcaHub {
+        println!(
+            "    {}  id={} · mode=orca-hub · launch=serve (attach-first) · allow_users={}",
+            st.dim("config"),
+            agent_id,
+            if allow_users.is_empty() {
+                "none (quarantine_unknown=true)".to_string()
+            } else {
+                allow_users.join(", ")
+            }
+        );
     } else {
         println!(
             "    {}  id={} · mode=native · engine={} · allow_users={}",
@@ -1258,7 +1282,7 @@ pub async fn run_init(opts: InitOptions) -> Result<()> {
     println!("    {}  {}", st.cyan(&format!("{cmd_doctor:<col_w$}")), st.dim("Verify engines & Feishu connection"));
     println!("    {}  {}", st.cyan(&format!("{cmd_up:<col_w$}")), st.dim("Start foreground daemon"));
     println!("    {}  {}", st.cyan(&format!("{cmd_svc:<col_w$}")), st.dim("Run in background on login"));
-    if mode == AgentMode::Native && allow_users.is_empty() {
+    if mode != AgentMode::Orca && allow_users.is_empty() {
         println!(
             "    {}",
             st.dim("Tip: send a DM to your bot and run `namo inbox` to inspect/release your open_id.")
@@ -1294,7 +1318,7 @@ fn write_agent_bundle(
             r#"[agent]
 id = "{agent_id}"
 display_name = "{display_name}"
-# "native" (Namo Feishu/cards/memory/engines) | "orca" (handoff Feishu bot directly to Orca)
+# "native" (Namo engines/memory) | "orca-hub" (Namo Feishu hub -> Orca sessions/bots) | "orca" (1:1 handoff to Orca)
 mode = "orca"
 
 [feishu]
@@ -1313,6 +1337,54 @@ disconnect_on_stop = true
 # bot_agent = "codex"
 # Optional: isolate Orca userData directory (leave omitted to share Orca.app's default profile)
 # user_data_path = ""
+"#,
+            agent_id = escape_toml_string(agent_id),
+            display_name = escape_toml_string(display_name),
+            feishu_domain = escape_toml_string(feishu_domain),
+        )
+    } else if mode == AgentMode::OrcaHub {
+        format!(
+            r#"[agent]
+id = "{agent_id}"
+display_name = "{display_name}"
+# "native" (Namo engines/memory) | "orca-hub" (Namo Feishu hub -> Orca sessions/bots) | "orca" (1:1 handoff to Orca)
+mode = "orca-hub"
+concurrency = 4
+
+[access]
+allow_users = [{allow_list}]
+allow_chats = []
+allow_all = false
+require_mention_in_group = true
+quarantine_unknown = true
+
+[feishu]
+credentials = "~/.namo/feishu-creds.json"
+domain = "{feishu_domain}"
+coalesce_ms = 1200
+download_attachments = true
+
+[feishu.card]
+mode = "streaming"
+# Adaptive Light/Dark theme — follows Feishu system appearance automatically!
+theme = "auto"
+accent = "blue"
+header_style = "compact"
+width_mode = "default"
+show_thinking = true
+show_tool_steps = true
+collapse_steps = true
+show_stats = true
+show_engine_badge = true
+streaming_interval_ms = 350
+avatar_size = 56
+
+[orca]
+# Always attaches to any running Orca (Orca.app or `orca serve`) first.
+# If neither is running: "serve" (default) | "desktop" | "none"
+launch = "serve"
+# Optional: default agent when running `/new <project>` in Feishu ("codex" | "claude" | "gemini" | "opencode")
+# bot_agent = "codex"
 "#,
             agent_id = escape_toml_string(agent_id),
             display_name = escape_toml_string(display_name),
@@ -1461,6 +1533,24 @@ mod tests {
         assert_eq!(cfg.agent.mode, AgentMode::Orca);
         assert_eq!(cfg.orca.launch, crate::config::OrcaLaunchPolicy::Serve);
         assert!(cfg.orca.disconnect_on_stop);
+
+        let hub_target = tmp.path().join("orca-hub-entry");
+        write_agent_bundle(
+            &hub_target,
+            "namo-hub",
+            AgentMode::OrcaHub,
+            "🦊 Namo",
+            "codex",
+            "feishu",
+            &["ou_123".into()],
+        )
+        .unwrap();
+        let hub_raw = fs::read_to_string(hub_target.join("agent.toml")).unwrap();
+        let hub_cfg: AgentConfig = toml::from_str(&hub_raw).unwrap();
+        assert_eq!(hub_cfg.agent.mode, AgentMode::OrcaHub);
+        assert_eq!(hub_cfg.access.allow_users, vec!["ou_123"]);
+        assert_eq!(hub_cfg.feishu.unwrap().card.theme, "auto");
+        assert_eq!(hub_cfg.orca.launch, crate::config::OrcaLaunchPolicy::Serve);
     }
 
     #[test]

@@ -175,15 +175,23 @@ streaming_interval_ms = 350
 - 回复完成后，Markdown 表格会自动转换为飞书原生 Card 2.0 `table` 组件（单卡最多 5 个）：2–5 列表格按各列实际视觉宽度动态分配百分比列宽（`row_height: "auto"` 自动换行、保留 `lark_md` 与对齐方式），6 列及以上自动切 `width: "auto"` 支持横滑。
 - `avatar_scale = "fit"`（默认）通过固定列宽 + `fit_horizontal` 实现等比缩放不裁剪，无论是 1:1 头像还是 16:9 宽幅动图都清晰完整；配合 `avatar_position = "right"` 在 400px 窄卡与移动端下也能保持单行整齐排布。
 
-**Orca 接入模式（`mode = "orca"`）**
+**Orca 接入模式（`mode = "orca-hub"` & `mode = "orca"`）**
 
-想完全使用 Orca 原生飞书交互卡片、话题串和桌面端同步体验，同时保留 Namo 作为统一配置/守护入口时，只需把 `[agent].mode` 设为 `"orca"`（或运行 `namo init --mode orca`）：
+Namo 提供两种与 Orca（`orca.dev`）协同的独立运行模式，与原生 `native` 模式完全隔离，且随时可在飞书内通过 `/mode` 或 CLI `namo mode` 热切换：
+
+1. **`mode = "orca-hub"`（推荐：单飞书入口管全局 Orca 控制台）**
+   - Namo 保持持有飞书长连接与 CardKit 2.0 自适应流式卡片，直接通过 Orca 本地 Unix Socket RPC（`orca-runtime.json`）操控所有项目、工作区会话与多个 Orca Bot，免配对且指令零 token 消耗：
+   - `/projects`（`/p`）查看项目与工作区 · `/sessions [关键词]`（`/s`）查看可对话会话 · `/bots`（`/b`）查看所有 Bot
+   - `/use <编号|session_id>` 切换任意项目会话 · `/bot <名称|编号>` 直连任意 Orca Bot · `/new <项目> [agent]` 新建 chat 会话 · `/history [条数]` 查看上下文
+   - 绑定目标后直接发消息即以 Namo 流式卡片实时对话，并与桌面端 `Orca.app` 双向同步。
+2. **`mode = "orca"`（1:1 原生移交）**
+   - Namo 完全旁路自身飞书 WS、CardKit、记忆与引擎，直接通过 `bots.lark.connectManual` 把飞书凭据交给 Orca 原生飞书连接器接管（绑定单个 Orca Bot，完整支持 Orca 原生审批/提问按钮卡片与群聊话题）。
 
 ```toml
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "orca"
+mode = "orca-hub"                           # "native" | "orca-hub" | "orca"
 
 [feishu]
 credentials = "~/.namo/feishu-creds.json"   # 直接复用现有飞书凭据
@@ -193,15 +201,15 @@ domain = "feishu"                           # feishu | lark
 # 始终优先 attach 到已在运行的 Orca（Orca.app 或 orca serve）；两者都没跑时的兜底策略：
 # "serve"（默认：拉起无头 orca serve）| "desktop"（拉起 Orca.app）| "none"（仅 attach）
 launch = "serve"
-disconnect_on_stop = true                   # 退出或热切回 native 模式时自动释放飞书长连接
-# bot_id = ""                               # 可选：绑定指定 Orca Bot ID；留空自动按 app_id/名称匹配或创建
-# bot_agent = "codex"                       # 可选：自动建 Bot 时使用的 Orca Agent
+disconnect_on_stop = true                   # 退出或热切换模式时自动释放 Orca 的飞书长连接（mode = "orca"）
+# bot_id = ""                               # mode = "orca" 可选：绑定指定 Orca Bot ID（或用 `/mode orca <Bot名>`）
+# bot_agent = "codex"                       # 可选：`/new` 新建会话或自动建 Bot 时的默认 Orca Agent
 # user_data_path = ""                       # 可选：留空则与 Orca.app 共用默认配置目录
 # use_orcad = false                         # macOS 无桌面 SSH 环境下可设为 true 走纯 Node orcad
 ```
 
-- `mode = "orca"` 下 Namo 会完全旁路自身飞书 WS、CardKit、记忆与引擎，直接通过 Orca 本地 Unix Socket RPC（`bots.lark.connectManual`）把飞书 Bot 移交 Orca 接管；热编辑 `agent.toml` 在 `native` ↔ `orca` 间切换时也会自动断开旧连接再移交，避免抢事件。
-- 首次手动绑定新 `app_id` 时，Orca 会在日志中输出一次性 `pair <code>`，在飞书私聊该 Bot 发一次即永久完成归属确认；飞书后台需确保已启用长连接回调 `card.action.trigger` 及 Orca 所需基础权限。
+- 在飞书中随时发送 `/mode` 查看当前模式与本机 Orca 检测状态，发送 `/mode native`、`/mode orca-hub`、`/mode orca [Bot名]` 实时互切；若切换失败会自动回退到原模式，不会断联。
+- 仅在 `mode = "orca"` 首次手动绑定新 `app_id` 时，需要在私聊发送一次 `pair <code>` 完成 Orca 归属确认；`mode = "orca-hub"` 直接沿用 Namo 的 `allow_users`/`allow_chats` 白名单，免配对。
 
 ### 3. 开放式引擎注册表（`~/.namo/providers.toml`）
 无需改源码即可扩展或接入任意 CLI、PTY 或 OpenAI 兼容 HTTP 模型（示例见 [examples/providers.toml](examples/providers.toml)）：

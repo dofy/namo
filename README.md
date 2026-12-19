@@ -175,15 +175,22 @@ streaming_interval_ms = 350
 - On finished cards, Markdown tables are automatically converted into native Feishu Card 2.0 `table` components (up to 5 per card): 2–5 column tables receive content-proportional percentage widths (`row_height: "auto"`, `lark_md` formatting, alignment preserved), and 6+ column tables use `width: "auto"` for smooth horizontal scrolling.
 - `avatar_scale = "fit"` (default) uses `fit_horizontal` inside a fixed-width column so square and wide (e.g. 16:9) animated GIFs/PNGs scale proportionally without cropping; `avatar_position = "right"` keeps a single-row header (`flex_mode: "none"`) even on 400px/mobile cards.
 
-**Orca Handoff Mode (`mode = "orca"`)**
+**Orca Modes (`mode = "orca-hub"` & `mode = "orca"`)**
 
-To keep Namo as a thin entry point reusing your existing Feishu bot credentials while handing full Feishu WebSocket, cards, threads, and execution over to Orca (`orca.dev`), set `[agent].mode = "orca"` (or run `namo init --mode orca`):
+Namo provides two isolated Orca (`orca.dev`) modes alongside `mode = "native"`, all live-switchable via Feishu `/mode` or `namo mode`:
+
+1. **`mode = "orca-hub"` (Recommended: single Feishu control plane for all Orca projects, sessions & bots)**
+   - Namo owns the Feishu WebSocket + adaptive CardKit 2.0 streaming cards and talks directly to Orca over its local Unix socket RPC (`orca-runtime.json`) with zero-token slash commands and no pairing step:
+   - `/projects` (`/p`), `/sessions [filter]` (`/s`), `/bots` (`/b`), `/use <index|session_id>`, `/bot <name|index>`, `/new <project> [agent]`, `/history [n]`
+   - Regular messages stream directly into the selected Orca `chat` session or Bot Home Chat while staying live-synced with `Orca.app`.
+2. **`mode = "orca"` (1:1 native Feishu handoff)**
+   - Namo bypasses its own Feishu WebSocket, CardKit renderer, memory, and engines completely, handing the Feishu bot credentials directly to Orca (`bots.lark.connectManual`) for Orca's native single-bot cards, approval buttons, and threads.
 
 ```toml
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "orca"
+mode = "orca-hub"                           # "native" | "orca-hub" | "orca"
 
 [feishu]
 credentials = "~/.namo/feishu-creds.json"   # Reuses your existing Feishu bot credentials
@@ -193,15 +200,15 @@ domain = "feishu"                           # feishu | lark
 # Always attaches to any already-running Orca (Orca.app or `orca serve`) first.
 # Fallback when neither is running: "serve" (default) | "desktop" | "none"
 launch = "serve"
-disconnect_on_stop = true                   # Cleanly disconnects Orca's Lark WS on stop or live switch back to native
-# bot_id = ""                               # Optional: pin an existing Orca Bot ID (auto-matches or creates when omitted)
-# bot_agent = "codex"                       # Optional: Orca agent when auto-creating a bot
+disconnect_on_stop = true                   # Cleanly disconnects Orca's Lark WS on stop or mode switch (mode = "orca")
+# bot_id = ""                               # mode = "orca" optional: pin an Orca Bot ID (or `/mode orca <bot>`)
+# bot_agent = "codex"                       # Optional: default Orca agent for `/new` or bot creation
 # user_data_path = ""                       # Leave omitted to share Orca.app's default profile & settings
 # use_orcad = false                         # Set true on headless SSH macOS to run pure-Node `orcad`
 ```
 
-- In `mode = "orca"`, Namo bypasses its own Feishu WebSocket, CardKit renderer, memory, and engine pipeline completely, delegating over Orca's local Unix socket RPC (`bots.lark.connectManual`). Editing `mode` between `"native"` and `"orca"` in `agent.toml` live-switches cleanly without fighting over Feishu events.
-- On the first manual link of a new `app_id`, Orca prints a one-time `pair <code>` prompt in logs — send it once via DM to your Feishu bot to confirm ownership. Make sure `card.action.trigger` (persistent connection callback) and Orca's required Feishu scopes are enabled in Feishu Developer Console.
+- Use `/mode native`, `/mode orca-hub`, or `/mode orca [bot]` in Feishu to switch live at any time; failed live switches automatically roll back to the previous mode.
+- Only `mode = "orca"` requires one-time `pair <code>` confirmation on first manual link; `mode = "orca-hub"` uses Namo's `allow_users`/`allow_chats` directly.
 
 ### 3. Open Provider Registry (`~/.namo/providers.toml`)
 Add any CLI, PTY agent, or OpenAI-compatible HTTP model without modifying code ([examples/providers.toml](examples/providers.toml)):

@@ -167,7 +167,7 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             .map(|f| (f.card.mode.clone(), f.card.theme.clone()))
             .unwrap_or_else(|| ("none".into(), "auto".into()));
 
-        let orca = if bundle.is_orca_mode() {
+        let orca = if bundle.uses_orca() {
             Some(probe_orca_status(&bundle).await)
         } else {
             None
@@ -228,8 +228,10 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
         println!("agent:");
         println!("  id:        {} ({})", a.id, a.dir);
         println!("  mode:      {}", a.mode);
-        if a.mode != "orca" {
+        if a.mode == "native" {
             println!("  engine:    {}", a.engine);
+        }
+        if a.mode != "orca" {
             println!("  card:      mode={} theme={}", a.card_mode, a.card_theme);
         }
         println!(

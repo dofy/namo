@@ -13,6 +13,10 @@ pub enum AgentMode {
     Native,
     /// Thin entry-point mode: reuses Feishu bot credentials and hands full Feishu handling over to Orca.
     Orca,
+    /// Orca hub/router mode: Namo owns Feishu WS & CardKit 2.0 cards and routes interactively to any
+    /// Orca project, session, or bot via Orca's local Unix socket RPC.
+    #[serde(alias = "hub")]
+    OrcaHub,
 }
 
 impl AgentMode {
@@ -20,7 +24,12 @@ impl AgentMode {
         match self {
             Self::Native => "native",
             Self::Orca => "orca",
+            Self::OrcaHub => "orca-hub",
         }
+    }
+
+    pub fn uses_orca(&self) -> bool {
+        matches!(self, Self::Orca | Self::OrcaHub)
     }
 }
 
@@ -406,6 +415,14 @@ impl AgentBundle {
         self.config.agent.mode == AgentMode::Orca
     }
 
+    pub fn is_orca_hub_mode(&self) -> bool {
+        self.config.agent.mode == AgentMode::OrcaHub
+    }
+
+    pub fn uses_orca(&self) -> bool {
+        self.config.agent.mode.uses_orca()
+    }
+
     pub fn feishu_creds_path(&self, override_path: Option<&Path>) -> Result<PathBuf> {
         if let Some(p) = override_path {
             Ok(p.to_path_buf())
@@ -627,16 +644,16 @@ pub fn set_orca_bot_id_in_toml(raw: &str, bot_id: &str) -> Result<String> {
             out_lines.push(line.to_string());
             continue;
         }
-        if in_orca_section && !replaced {
-            if let Some(rest) = trimmed.strip_prefix("bot_id")
-                && rest.trim_start().starts_with('=')
-            {
-                let indent_len = line.len() - line.trim_start().len();
-                let indent = &line[..indent_len];
-                out_lines.push(format!("{indent}{bot_line}"));
-                replaced = true;
-                continue;
-            }
+        if in_orca_section
+            && !replaced
+            && let Some(rest) = trimmed.strip_prefix("bot_id")
+            && rest.trim_start().starts_with('=')
+        {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            out_lines.push(format!("{indent}{bot_line}"));
+            replaced = true;
+            continue;
         }
         out_lines.push(line.to_string());
     }
@@ -904,5 +921,11 @@ theme = "auto"
         let parsed4: AgentConfig = toml::from_str(&updated_bot).unwrap();
         assert_eq!(parsed4.orca.bot_id.as_deref(), Some("bot_pm_2"));
         assert_eq!(updated_bot.matches("bot_id = ").count(), 1);
+
+        let to_hub = set_agent_mode_in_toml(&updated_bot, AgentMode::OrcaHub).unwrap();
+        let parsed5: AgentConfig = toml::from_str(&to_hub).unwrap();
+        assert_eq!(parsed5.agent.mode, AgentMode::OrcaHub);
+        assert!(parsed5.agent.mode.uses_orca());
+        assert_eq!(parsed5.feishu.as_ref().unwrap().card.mode, "streaming");
     }
 }

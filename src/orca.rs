@@ -26,14 +26,17 @@ use std::collections::HashSet;
 
 const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
 const MAX_LOCAL_RPC_BYTES: usize = 16 * 1024 * 1024;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const LAUNCH_READY_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeExit {
     Shutdown,
-    SwitchToNative { notify_chat_id: Option<String> },
+    SwitchMode {
+        target: AgentMode,
+        notify_chat_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +99,10 @@ pub async fn check_orca_readiness(cfg: &OrcaSection) -> OrcaReadiness {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeishuModeCommand {
     Status,
-    SwitchNative,
+    SwitchMode(AgentMode),
     AlreadyOrca,
 }
 
@@ -120,7 +123,8 @@ pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
     }
     match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("status") => Some(FeishuModeCommand::Status),
-        Some("native") | Some("agent") => Some(FeishuModeCommand::SwitchNative),
+        Some("native") | Some("agent") => Some(FeishuModeCommand::SwitchMode(AgentMode::Native)),
+        Some("orca-hub") | Some("hub") => Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub)),
         Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
         _ => Some(FeishuModeCommand::Status),
     }
@@ -447,14 +451,14 @@ pub async fn try_attach_running(cfg: &OrcaSection) -> Option<OrcaRpcClient> {
     None
 }
 
-struct ManagedOrcaRuntime {
-    client: OrcaRpcClient,
-    managed_child: Option<Child>,
-    attached_existing: bool,
+pub(crate) struct ManagedOrcaRuntime {
+    pub(crate) client: OrcaRpcClient,
+    pub(crate) managed_child: Option<Child>,
+    pub(crate) attached_existing: bool,
 }
 
 impl ManagedOrcaRuntime {
-    async fn stop_managed_child(&mut self) {
+    pub(crate) async fn stop_managed_child(&mut self) {
         let Some(mut child) = self.managed_child.take() else {
             return;
         };
@@ -479,7 +483,7 @@ impl ManagedOrcaRuntime {
 
 /// Always tries to attach to any already-running Orca runtime (Desktop App or `orca serve`) first.
 /// Only launches according to `[orca].launch` when no live runtime is reachable.
-async fn ensure_orca_runtime(cfg: &OrcaSection) -> Result<ManagedOrcaRuntime> {
+pub(crate) async fn ensure_orca_runtime(cfg: &OrcaSection) -> Result<ManagedOrcaRuntime> {
     if let Some(client) = try_attach_running(cfg).await {
         return Ok(ManagedOrcaRuntime {
             client,
@@ -660,6 +664,10 @@ pub struct HandoffBinding {
 pub struct OrcaBotSummary {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
     #[serde(default)]
     pub lark_apps: Vec<OrcaBotLarkLink>,
 }
@@ -865,7 +873,7 @@ fn sanitize_orca_bot_name(display_name: &str, fallback_id: &str) -> String {
     }
 }
 
-async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotSummary>)> {
+pub(crate) async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotSummary>)> {
     let val = client.call("bots.list", None, RPC_TIMEOUT).await?;
     let enabled = val
         .get("botsEnabled")
@@ -879,6 +887,383 @@ async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotSum
         .context("unexpected `bots.list` payload from Orca")?
         .unwrap_or_default();
     Ok((enabled, bots))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct OrcaProject {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct OrcaWorktree {
+    pub id: String,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub is_archived: bool,
+    #[serde(default)]
+    pub last_activity_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaAgentRow {
+    #[serde(default)]
+    pub orca_session_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub worktree_id: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub last_assistant_message: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct OrcaBotChatRow {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: u64,
+    #[serde(default)]
+    pub last_asked: Option<String>,
+    #[serde(default)]
+    pub last_said: Option<String>,
+    #[serde(default)]
+    pub home: bool,
+    #[serde(default)]
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaReadTool {
+    pub name: String,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaReadEntry {
+    pub kind: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub pending: Option<bool>,
+    #[serde(default)]
+    pub tools: Vec<OrcaReadTool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct OrcaAgentReadResult {
+    pub orca_session_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<OrcaReadEntry>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct OrcaAgentSendReceipt {
+    pub request_id: String,
+    pub orca_session_id: String,
+    pub delivery: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrcaAgentWaitOutcome {
+    pub status: String,
+    pub outcome: Option<String>,
+    pub blocked_on: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub(crate) async fn list_orca_projects(client: &OrcaRpcClient) -> Result<Vec<OrcaProject>> {
+    if let Ok(val) = client.call("project.list", None, RPC_TIMEOUT).await
+        && let Some(arr) = val.get("projects").cloned()
+        && let Ok(list) = serde_json::from_value::<Vec<OrcaProject>>(arr)
+    {
+        return Ok(list);
+    }
+    let val = client.call("repo.list", None, RPC_TIMEOUT).await?;
+    let mut out = Vec::new();
+    if let Some(repos) = val.get("repos").and_then(Value::as_array) {
+        for r in repos {
+            let id = r.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let name = r
+                .get("displayName")
+                .or_else(|| r.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let kind = r
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("git")
+                .to_string();
+            if !id.is_empty() {
+                out.push(OrcaProject {
+                    id,
+                    display_name: name,
+                    kind,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn list_orca_worktrees(client: &OrcaRpcClient) -> Result<Vec<OrcaWorktree>> {
+    let val = client
+        .call("worktree.list", Some(json!({ "limit": 100 })), RPC_TIMEOUT)
+        .await?;
+    let list = val
+        .get("worktrees")
+        .cloned()
+        .map(serde_json::from_value::<Vec<OrcaWorktree>>)
+        .transpose()
+        .context("unexpected `worktree.list` payload from Orca")?
+        .unwrap_or_default();
+    Ok(list.into_iter().filter(|w| !w.is_archived).collect())
+}
+
+pub(crate) async fn list_orca_agents(client: &OrcaRpcClient) -> Result<Vec<OrcaAgentRow>> {
+    let val = client
+        .call("agent.list", Some(json!({})), RPC_TIMEOUT)
+        .await?;
+    let mut agents = val
+        .get("agents")
+        .cloned()
+        .map(serde_json::from_value::<Vec<OrcaAgentRow>>)
+        .transpose()
+        .context("unexpected `agent.list` payload from Orca")?
+        .unwrap_or_default();
+    agents.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    Ok(agents)
+}
+
+pub(crate) async fn list_orca_bot_chats(
+    client: &OrcaRpcClient,
+    bot_id: &str,
+    all: bool,
+) -> Result<Vec<OrcaBotChatRow>> {
+    let val = client
+        .call(
+            "bots.chats",
+            Some(json!({ "botId": bot_id, "all": all })),
+            RPC_TIMEOUT,
+        )
+        .await?;
+    let chats = val
+        .get("chats")
+        .cloned()
+        .map(serde_json::from_value::<Vec<OrcaBotChatRow>>)
+        .transpose()
+        .context("unexpected `bots.chats` payload from Orca")?
+        .unwrap_or_default();
+    Ok(chats)
+}
+
+pub(crate) async fn read_orca_agent_session(
+    client: &OrcaRpcClient,
+    orca_session_id: &str,
+    limit: usize,
+) -> Result<OrcaAgentReadResult> {
+    let addr = normalize_orca_session_addr(orca_session_id);
+    let val = client
+        .call(
+            "agent.read",
+            Some(json!({ "id": addr, "limit": limit.clamp(1, 100) })),
+            RPC_TIMEOUT,
+        )
+        .await?;
+    serde_json::from_value::<OrcaAgentReadResult>(val)
+        .context("unexpected `agent.read` payload from Orca")
+}
+
+pub(crate) async fn send_orca_agent_message(
+    client: &OrcaRpcClient,
+    orca_session_id: &str,
+    text: &str,
+    now: bool,
+) -> Result<OrcaAgentSendReceipt> {
+    let addr = normalize_orca_session_addr(orca_session_id);
+    let mut params = serde_json::Map::new();
+    params.insert("id".into(), Value::String(addr));
+    params.insert("text".into(), Value::String(text.to_string()));
+    if now {
+        params.insert("now".into(), Value::Bool(true));
+    }
+    let val = client
+        .call("agent.send", Some(Value::Object(params)), RPC_TIMEOUT)
+        .await?;
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "refused" {
+        let code = val.get("code").and_then(Value::as_str).unwrap_or("refused");
+        let msg = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Orca refused the message");
+        bail!("Orca refused message ({code}): {msg}");
+    }
+    let request_id = val
+        .pointer("/receipt/requestId")
+        .and_then(Value::as_str)
+        .context("Orca `agent.send` response missing receipt.requestId")?
+        .to_string();
+    let sid = val
+        .pointer("/receipt/orcaSessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(orca_session_id)
+        .to_string();
+    let delivery = val
+        .pointer("/receipt/delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("admitted_submitted")
+        .to_string();
+    Ok(OrcaAgentSendReceipt {
+        request_id,
+        orca_session_id: sid,
+        delivery,
+    })
+}
+
+pub(crate) async fn wait_orca_agent_request(
+    client: &OrcaRpcClient,
+    request_id: &str,
+    timeout_secs: u64,
+) -> Result<OrcaAgentWaitOutcome> {
+    let clamped = timeout_secs.clamp(5, 600);
+    let timeout_ms = clamped * 1000;
+    let val = client
+        .call(
+            "agent.wait",
+            Some(json!({ "requestId": request_id, "timeoutMs": timeout_ms })),
+            Duration::from_secs(clamped + 15),
+        )
+        .await?;
+    Ok(OrcaAgentWaitOutcome {
+        status: val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        outcome: val.get("outcome").and_then(Value::as_str).map(String::from),
+        blocked_on: val
+            .get("blockedOn")
+            .and_then(Value::as_str)
+            .map(String::from),
+        reason: val.get("reason").and_then(Value::as_str).map(String::from),
+    })
+}
+
+/// Launches a new Orca chat session in an existing worktree via the bundled `orca` CLI
+/// (reuses Orca's own capability negotiation and worktree selector resolution).
+pub(crate) async fn launch_orca_chat_in_worktree(
+    cfg: &OrcaSection,
+    worktree_selector: &str,
+    agent: &str,
+) -> Result<String> {
+    let bin = resolve_orca_binary(cfg)
+        .context("Orca CLI binary not found; cannot launch new chat session")?;
+    let user_data_path = resolve_orca_user_data_path(cfg)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "agent",
+        "launch",
+        "--agent",
+        agent,
+        "--surface",
+        "chat",
+        "--worktree",
+        worktree_selector,
+        "--json",
+    ]);
+    apply_orca_env(&mut cmd, cfg, &user_data_path, false);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .context("timed out running `orca agent launch`")?
+        .with_context(|| format!("failed to run `{} agent launch`", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let msg = if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        bail!("`orca agent launch` failed: {}", sanitize_orca_log(msg));
+    }
+    let val: Value = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("unexpected JSON from `orca agent launch`: {}", stdout.trim()))?;
+    let sid = val
+        .pointer("/result/orcaSessionId")
+        .or_else(|| val.pointer("/result/outcome/orcaSessionId"))
+        .or_else(|| val.pointer("/result/session/orcaSessionId"))
+        .or_else(|| val.pointer("/result/receipt/orcaSessionId"))
+        .or_else(|| val.get("orcaSessionId"))
+        .and_then(Value::as_str)
+        .map(strip_orca_session_prefix)
+        .filter(|s| !s.is_empty())
+        .context("Orca launched the session, but response did not contain orcaSessionId")?;
+    Ok(sid.to_string())
+}
+
+pub(crate) fn strip_orca_session_prefix(raw: &str) -> &str {
+    raw.trim()
+        .strip_prefix("chat:")
+        .unwrap_or(raw.trim())
+        .strip_prefix("orca_session_id:")
+        .unwrap_or(raw.trim().strip_prefix("chat:").unwrap_or(raw.trim()))
+}
+
+pub(crate) fn normalize_orca_session_addr(raw: &str) -> String {
+    let bare = strip_orca_session_prefix(raw);
+    format!("orca_session_id:{bare}")
 }
 
 async fn fetch_orca_lark_apps(client: &OrcaRpcClient) -> Result<Vec<OrcaLarkAppStatus>> {
@@ -1300,9 +1685,13 @@ pub async fn run_orca_bridge(
                 while reload_rx.try_recv().is_ok() {}
                 match AgentBundle::load(&watch_dir) {
                     Ok(reloaded) => {
-                        if reloaded.config.agent.mode == AgentMode::Native {
-                            info!("agent.toml switched mode to `native`; handing off from Orca to Namo native runtime");
-                            break BridgeExit::SwitchToNative { notify_chat_id: None };
+                        if reloaded.config.agent.mode != AgentMode::Orca {
+                            let target = reloaded.config.agent.mode;
+                            info!(target = %target, "agent.toml switched mode; handing off from Orca");
+                            break BridgeExit::SwitchMode {
+                                target,
+                                notify_chat_id: None,
+                            };
                         }
                         match reloaded.load_feishu_creds(creds_override) {
                             Ok(new_creds) => {
@@ -1401,20 +1790,22 @@ pub async fn run_orca_bridge(
                         .await
                         {
                             match cmd_action {
-                                InboundModeAction::SwitchToNative { chat_id } => {
-                                    info!("received Feishu `/mode native` while in Orca mode; switching back to Namo native runtime");
-                                    if let Err(e) = set_agent_mode_in_dir(&watch_dir, AgentMode::Native) {
-                                        warn!("failed to persist mode=native to agent.toml: {e}");
+                                InboundModeAction::SwitchMode { target, chat_id } => {
+                                    info!(target = %target, "received Feishu `/mode` while in Orca mode; switching runtime");
+                                    if let Err(e) = set_agent_mode_in_dir(&watch_dir, target) {
+                                        warn!("failed to persist mode={target} to agent.toml: {e}");
                                     }
                                     if let Some(cid) = chat_id.as_deref() {
-                                        let _ = current_api
-                                            .send_markdown_post(
-                                                cid,
-                                                "🔄 正在切回 `native` 模式，Namo 原生引擎与卡片即将接管…",
-                                            )
-                                            .await;
+                                        let notice = match target {
+                                            AgentMode::OrcaHub => {
+                                                "🔄 正在切换到 `orca-hub` 路由控制台模式（支持 `/projects` `/sessions` `/bots` `/use` `/bot`）…"
+                                            }
+                                            _ => "🔄 正在切回 `native` 模式，Namo 原生引擎与卡片即将接管…",
+                                        };
+                                        let _ = current_api.send_markdown_post(cid, notice).await;
                                     }
-                                    break BridgeExit::SwitchToNative {
+                                    break BridgeExit::SwitchMode {
+                                        target,
                                         notify_chat_id: chat_id,
                                     };
                                 }
@@ -1488,10 +1879,10 @@ pub async fn run_orca_bridge(
 
     ipc_task.abort();
 
-    // Always disconnect Orca's Lark WS when explicitly switching back to native mode so the
+    // Always disconnect Orca's Lark WS when explicitly switching to another mode so the
     // two runtimes never fight over the same Feishu app_id; on normal shutdown honor `disconnect_on_stop`.
     let should_disconnect = current_bundle.config.orca.disconnect_on_stop
-        || matches!(exit_reason, BridgeExit::SwitchToNative { .. });
+        || matches!(exit_reason, BridgeExit::SwitchMode { .. });
     if should_disconnect {
         match disconnect_feishu_handoff(&managed.client, &binding.bot_id, &binding.app_id).await {
             Ok(()) => info!(
@@ -1509,8 +1900,14 @@ pub async fn run_orca_bridge(
 }
 
 enum InboundModeAction {
-    SwitchToNative { chat_id: Option<String> },
-    Reply { chat_id: String, text: String },
+    SwitchMode {
+        target: AgentMode,
+        chat_id: Option<String>,
+    },
+    Reply {
+        chat_id: String,
+        text: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,13 +1966,14 @@ async fn check_inbound_mode_command(
             if let Some(cmd) = parse_feishu_mode_command(&text) {
                 seen_msg_ids.insert(msg_id);
                 return Some(match cmd {
-                    FeishuModeCommand::SwitchNative => InboundModeAction::SwitchToNative {
+                    FeishuModeCommand::SwitchMode(target) => InboundModeAction::SwitchMode {
+                        target,
                         chat_id: Some(chat_id.to_string()),
                     },
                     FeishuModeCommand::Status => InboundModeAction::Reply {
                         chat_id: chat_id.to_string(),
                         text: format!(
-                            "**当前模式：`orca`**（Bot：`{}`，WS：`{}`）\n当前由 Orca 原生接管飞书会话。\n用法：`/mode native` 切回 Namo 原生模式",
+                            "**当前模式：`orca`**（Bot：`{}`，WS：`{}`）\n当前由 Orca 原生接管飞书会话。\n用法：`/mode orca-hub`（路由控制台）| `/mode native`（Namo 原生）",
                             binding.bot_name, binding.ws_state
                         ),
                     },
@@ -1613,12 +2011,11 @@ async fn check_inbound_mode_command(
             if seen_msg_ids.contains(&key) {
                 continue;
             }
-            if matches!(
-                parse_feishu_mode_command(last_asked),
-                Some(FeishuModeCommand::SwitchNative)
-            ) {
+            if let Some(FeishuModeCommand::SwitchMode(target)) = parse_feishu_mode_command(last_asked)
+            {
                 seen_msg_ids.insert(key);
-                return Some(InboundModeAction::SwitchToNative {
+                return Some(InboundModeAction::SwitchMode {
+                    target,
                     chat_id: watch_chat_id.map(String::from),
                 });
             }
@@ -2104,15 +2501,23 @@ user_data_path = "{}"
         );
         assert_eq!(
             parse_feishu_mode_command("/mode native"),
-            Some(FeishuModeCommand::SwitchNative)
+            Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
         );
         assert_eq!(
             parse_feishu_mode_command("@_user_1 /mode agent"),
-            Some(FeishuModeCommand::SwitchNative)
+            Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
+        );
+        assert_eq!(
+            parse_feishu_mode_command("/mode orca-hub"),
+            Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub))
+        );
+        assert_eq!(
+            parse_feishu_mode_command("/mode hub"),
+            Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub))
         );
         assert_eq!(
             parse_feishu_mode_command("header context\n/mode native"),
-            Some(FeishuModeCommand::SwitchNative)
+            Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
         );
         assert_eq!(
             parse_feishu_mode_command("/mode orca"),
@@ -2162,6 +2567,8 @@ user_data_path = "{}"
         let one = vec![OrcaBotSummary {
             id: "bot_only".into(),
             name: "Engineer".into(),
+            agent: Some("codex".into()),
+            paused: false,
             lark_apps: vec![],
         }];
         match select_existing_orca_bot(&one, &bundle, Some("cli_0123456789abcdef")) {
@@ -2176,11 +2583,15 @@ user_data_path = "{}"
             OrcaBotSummary {
                 id: "bot_pm".into(),
                 name: "PM".into(),
+                agent: Some("claude".into()),
+                paused: false,
                 lark_apps: vec![],
             },
             OrcaBotSummary {
                 id: "bot_eng".into(),
                 name: "Engineer".into(),
+                agent: Some("codex".into()),
+                paused: false,
                 lark_apps: vec![],
             },
         ];

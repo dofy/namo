@@ -6,6 +6,7 @@ mod engine;
 mod feishu;
 mod memory;
 mod orca;
+mod orca_hub;
 mod secrets;
 mod service;
 mod spawn;
@@ -52,7 +53,7 @@ enum Commands {
         /// Agent ID
         #[arg(long)]
         id: Option<String>,
-        /// Runtime mode: native (Namo handles Feishu/cards/engines) or orca (handoff to Orca)
+        /// Runtime mode: native (Namo engines), orca (Orca native Feishu handoff), or orca-hub (Namo Feishu router to Orca sessions/bots)
         #[arg(long, value_enum)]
         mode: Option<CliAgentMode>,
         /// Display name on Feishu cards (defaults to Feishu bot name or "Namo")
@@ -79,7 +80,7 @@ enum Commands {
         allow_users: Vec<String>,
     },
 
-    /// Show or switch the agent's runtime mode (native | orca)
+    /// Show or switch the agent's runtime mode (native | orca | orca-hub)
     Mode {
         /// Target mode (omit to inspect current mode and Orca availability)
         #[arg(value_enum)]
@@ -274,6 +275,8 @@ enum CliAgentMode {
     #[value(alias = "agent")]
     Native,
     Orca,
+    #[value(name = "orca-hub", alias = "hub")]
+    OrcaHub,
 }
 
 impl From<CliAgentMode> for AgentMode {
@@ -281,6 +284,7 @@ impl From<CliAgentMode> for AgentMode {
         match value {
             CliAgentMode::Native => AgentMode::Native,
             CliAgentMode::Orca => AgentMode::Orca,
+            CliAgentMode::OrcaHub => AgentMode::OrcaHub,
         }
     }
 }
@@ -564,7 +568,7 @@ async fn main() -> Result<()> {
                     Ok(())
                 }
                 Some(mode) => {
-                    if mode == AgentMode::Orca && !readiness.can_start() {
+                    if mode.uses_orca() && !readiness.can_start() {
                         bail!("{}", readiness.unavailable_message());
                     }
                     if mode == AgentMode::Orca {

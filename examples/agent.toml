@@ -3,7 +3,7 @@
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-# Runtime mode: "native" (default, Namo Feishu/cards/memory/engines) | "orca" (handoff Feishu bot directly to Orca)
+# Runtime mode: "native" (default, Namo engines/memory) | "orca-hub" (Namo Feishu hub -> Orca sessions/bots) | "orca" (1:1 handoff to Orca)
 mode = "native"
 persona = "agent.md"
 # Built-in engines: "agy" | "claude" | "codex" | "opencode" | "gemini" | or any custom id in ~/.namo/providers.toml
@@ -89,8 +89,8 @@ streaming_interval_ms = 350
 # muted_light     = "rgba(100, 110, 125, 1)"
 # muted_dark      = "rgba(158, 168, 182, 1)"
 
-# Optional: only used when `[agent].mode = "orca"` (Namo acts as a thin entry point,
-# reuses `[feishu]` credentials, and hands full Feishu handling over to Orca).
+# Optional: used when `[agent].mode = "orca"` (1:1 Feishu handoff to Orca) or `"orca-hub"`
+# (Namo owns Feishu WS/CardKit and routes to any Orca project/session/bot via local Unix socket RPC).
 # [orca]
 # # Always attaches to any running Orca (Orca.app or `orca serve`) first.
 # # Fallback when neither is running: "serve" (default) | "desktop" | "none"

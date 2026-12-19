@@ -14,12 +14,16 @@ use crate::feishu::FeishuRuntime;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::ws::run_ws_loop;
 use crate::orca::{BridgeExit, run_orca_bridge};
+use crate::orca_hub::{HubExit, run_orca_hub};
 use crate::triggers::run_trigger_poller;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NativeExit {
     Shutdown,
-    SwitchToOrca { origin_chat_id: Option<String> },
+    SwitchMode {
+        target: AgentMode,
+        origin_chat_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,28 +45,40 @@ pub async fn run_up(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
 ) -> Result<()> {
-    let mut pending_orca_origin_chat: Option<String> = None;
-    let mut pending_native_notify_chat: Option<String> = None;
+    let mut pending_notify_chat: Option<String> = None;
+    let mut rollback_mode: Option<AgentMode> = None;
     loop {
         let initial = AgentBundle::load(agent_dir)?;
         match initial.config.agent.mode {
             AgentMode::Orca => {
-                let origin = pending_orca_origin_chat.take();
+                let origin = pending_notify_chat.take();
+                let prev_mode = rollback_mode.take().unwrap_or(AgentMode::Native);
                 match run_orca_bridge(agent_dir, creds_override, origin.clone(), &extra_allow_users)
                     .await
                 {
                     Ok(BridgeExit::Shutdown) => return Ok(()),
-                    Ok(BridgeExit::SwitchToNative { notify_chat_id }) => {
-                        pending_native_notify_chat = notify_chat_id;
+                    Ok(BridgeExit::SwitchMode {
+                        target: _,
+                        notify_chat_id,
+                    }) => {
+                        pending_notify_chat = notify_chat_id;
+                        rollback_mode = Some(AgentMode::Orca);
                         continue;
                     }
                     Err(e) if origin.is_some() => {
                         // Auto-rollback when a live Feishu `/mode orca` switch fails so the
                         // user is never stranded with an unreachable bot.
-                        error!("Orca handoff failed after Feishu `/mode orca`; rolling back to native mode: {e}");
-                        if let Err(rb_err) = set_agent_mode_in_dir(&initial.dir, AgentMode::Native)
-                        {
-                            error!("failed to revert agent.toml to mode=native: {rb_err}");
+                        let fallback = if prev_mode == AgentMode::Orca {
+                            AgentMode::Native
+                        } else {
+                            prev_mode
+                        };
+                        error!(
+                            fallback = %fallback,
+                            "Orca handoff failed after Feishu `/mode orca`; rolling back: {e}"
+                        );
+                        if let Err(rb_err) = set_agent_mode_in_dir(&initial.dir, fallback) {
+                            error!("failed to revert agent.toml to mode={fallback}: {rb_err}");
                             return Err(e);
                         }
                         if let (Some(cid), Ok(creds)) =
@@ -70,7 +86,55 @@ pub async fn run_up(
                         {
                             let api = FeishuApi::new(initial.feishu_api_host(), creds);
                             let msg = format!(
-                                "❌ 切换到 `orca` 模式失败，已自动回退到 `native` 模式：\n`{e}`"
+                                "❌ 切换到 `orca` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
+                            );
+                            let _ = api.send_markdown_post(cid, &msg).await;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            AgentMode::OrcaHub => {
+                let origin = pending_notify_chat.take();
+                let prev_mode = rollback_mode.take().unwrap_or(AgentMode::Native);
+                match run_orca_hub(
+                    agent_dir,
+                    creds_override,
+                    extra_allow_users.clone(),
+                    origin.clone(),
+                )
+                .await
+                {
+                    Ok(HubExit::Shutdown) => return Ok(()),
+                    Ok(HubExit::SwitchMode {
+                        target: _,
+                        origin_chat_id,
+                    }) => {
+                        pending_notify_chat = origin_chat_id;
+                        rollback_mode = Some(AgentMode::OrcaHub);
+                        continue;
+                    }
+                    Err(e) if origin.is_some() => {
+                        let fallback = if prev_mode == AgentMode::OrcaHub {
+                            AgentMode::Native
+                        } else {
+                            prev_mode
+                        };
+                        error!(
+                            fallback = %fallback,
+                            "Orca Hub failed after Feishu `/mode orca-hub`; rolling back: {e}"
+                        );
+                        if let Err(rb_err) = set_agent_mode_in_dir(&initial.dir, fallback) {
+                            error!("failed to revert agent.toml to mode={fallback}: {rb_err}");
+                            return Err(e);
+                        }
+                        if let (Some(cid), Ok(creds)) =
+                            (origin.as_deref(), initial.load_feishu_creds(creds_override))
+                        {
+                            let api = FeishuApi::new(initial.feishu_api_host(), creds);
+                            let msg = format!(
+                                "❌ 切换到 `orca-hub` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
                             );
                             let _ = api.send_markdown_post(cid, &msg).await;
                         }
@@ -80,7 +144,8 @@ pub async fn run_up(
                 }
             }
             AgentMode::Native => {
-                let notify_chat = pending_native_notify_chat.take();
+                let notify_chat = pending_notify_chat.take();
+                let _ = rollback_mode.take();
                 match run_native_up(
                     agent_dir,
                     creds_override,
@@ -90,8 +155,12 @@ pub async fn run_up(
                 .await?
                 {
                     NativeExit::Shutdown => return Ok(()),
-                    NativeExit::SwitchToOrca { origin_chat_id } => {
-                        pending_orca_origin_chat = origin_chat_id;
+                    NativeExit::SwitchMode {
+                        target: _,
+                        origin_chat_id,
+                    } => {
+                        pending_notify_chat = origin_chat_id;
+                        rollback_mode = Some(AgentMode::Native);
                         continue;
                     }
                 }
@@ -129,7 +198,8 @@ async fn run_native_up(
         "namo up starting (single-process Rust runtime)"
     );
 
-    let (mode_switch_tx, mut mode_switch_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (mode_switch_tx, mut mode_switch_rx) =
+        mpsc::unbounded_channel::<(AgentMode, Option<String>)>();
     let pending_mode_origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let bundle_lock = Arc::new(RwLock::new(initial));
@@ -192,10 +262,10 @@ async fn run_native_up(
             info!("received SIGTERM, shutting down namo");
             NativeExit::Shutdown
         }
-        Some(origin_chat_id) = mode_switch_rx.recv() => {
+        Some((target, origin_chat_id)) = mode_switch_rx.recv() => {
             let resolved_origin = origin_chat_id.or(pending_mode_origin.lock().await.take());
-            info!("agent.toml switched mode to `orca`; closing native Feishu WS before Orca handoff");
-            NativeExit::SwitchToOrca { origin_chat_id: resolved_origin }
+            info!(target = %target, "agent.toml switched mode; closing native Feishu WS before mode transition");
+            NativeExit::SwitchMode { target, origin_chat_id: resolved_origin }
         }
         _ = dispatch_task => {
             NativeExit::Shutdown
@@ -231,7 +301,7 @@ async fn sigterm_wait() {
 fn start_hot_reload_watcher(
     dir: std::path::PathBuf,
     bundle_lock: Arc<RwLock<AgentBundle>>,
-    mode_switch_tx: mpsc::UnboundedSender<Option<String>>,
+    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -258,8 +328,8 @@ fn start_hot_reload_watcher(
             while rx.try_recv().is_ok() {}
             match AgentBundle::load(&dir) {
                 Ok(reloaded) => {
-                    if reloaded.config.agent.mode == AgentMode::Orca {
-                        let _ = mode_switch_tx.send(None);
+                    if reloaded.config.agent.mode != AgentMode::Native {
+                        let _ = mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
                     *bundle_lock.write().await = reloaded;
