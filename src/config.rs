@@ -597,6 +597,92 @@ pub fn set_agent_mode_in_toml(raw: &str, mode: AgentMode) -> Result<String> {
     Ok(updated)
 }
 
+/// Updates `[orca].bot_id` in raw TOML text without disturbing comments or other tables.
+pub fn set_orca_bot_id_in_toml(raw: &str, bot_id: &str) -> Result<String> {
+    let escaped = bot_id.replace('\\', "\\\\").replace('"', "\\\"");
+    let bot_line = format!("bot_id = \"{escaped}\"");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_orca_section = false;
+    let mut saw_orca_section = false;
+    let mut replaced = false;
+    let mut insert_idx: Option<usize> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let is_table_header =
+            (trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']'))
+                || trimmed.starts_with("[[");
+        if is_table_header {
+            let section = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            if in_orca_section && !replaced && insert_idx.is_none() {
+                insert_idx = Some(out_lines.len());
+            }
+            in_orca_section = section == "orca";
+            if in_orca_section {
+                saw_orca_section = true;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_orca_section && !replaced {
+            if let Some(rest) = trimmed.strip_prefix("bot_id")
+                && rest.trim_start().starts_with('=')
+            {
+                let indent_len = line.len() - line.trim_start().len();
+                let indent = &line[..indent_len];
+                out_lines.push(format!("{indent}{bot_line}"));
+                replaced = true;
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !saw_orca_section {
+        if !out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[orca]".to_string());
+        out_lines.push(bot_line);
+    } else if !replaced {
+        if let Some(idx) = insert_idx {
+            out_lines.insert(idx, bot_line);
+        } else {
+            out_lines.push(bot_line);
+        }
+    }
+
+    let mut updated = out_lines.join("\n");
+    if raw.ends_with('\n') || !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    let parsed: AgentConfig = toml::from_str(&updated)
+        .context("updated agent.toml failed validation after setting [orca].bot_id")?;
+    if parsed.orca.bot_id.as_deref() != Some(bot_id) {
+        bail!("failed to update [orca].bot_id");
+    }
+    Ok(updated)
+}
+
+/// Atomically updates `[orca].bot_id` in `<agent_dir>/agent.toml`.
+pub fn set_orca_bot_id_in_dir(agent_dir: &Path, bot_id: &str) -> Result<()> {
+    let config_path = agent_dir.join("agent.toml");
+    let raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let updated = set_orca_bot_id_in_toml(&raw, bot_id)?;
+    let tmp_path = agent_dir.join(format!(".agent.toml.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, updated)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &config_path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to replace {}", config_path.display())
+    })?;
+    Ok(())
+}
+
 /// Atomically updates `[agent].mode` in `<agent_dir>/agent.toml`.
 pub fn set_agent_mode_in_dir(agent_dir: &Path, mode: AgentMode) -> Result<()> {
     let config_path = agent_dir.join("agent.toml");
@@ -808,5 +894,15 @@ theme = "auto"
         assert_eq!(parsed2.feishu.as_ref().unwrap().card.mode, "streaming");
         // Ensure no duplicate `mode =` lines were added inside [agent].
         assert_eq!(back_native.matches("mode = ").count(), 2);
+
+        let with_bot = set_orca_bot_id_in_toml(&to_orca, "bot_eng_1").unwrap();
+        let parsed3: AgentConfig = toml::from_str(&with_bot).unwrap();
+        assert_eq!(parsed3.orca.bot_id.as_deref(), Some("bot_eng_1"));
+        assert_eq!(parsed3.feishu.as_ref().unwrap().card.mode, "streaming");
+
+        let updated_bot = set_orca_bot_id_in_toml(&with_bot, "bot_pm_2").unwrap();
+        let parsed4: AgentConfig = toml::from_str(&updated_bot).unwrap();
+        assert_eq!(parsed4.orca.bot_id.as_deref(), Some("bot_pm_2"));
+        assert_eq!(updated_bot.matches("bot_id = ").count(), 1);
     }
 }

@@ -3,6 +3,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -656,17 +657,165 @@ pub struct HandoffBinding {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrcaBotRecord {
-    id: String,
-    name: String,
+pub struct OrcaBotSummary {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    lark_apps: Vec<OrcaBotLarkLink>,
+    pub lark_apps: Vec<OrcaBotLarkLink>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrcaBotLarkLink {
-    app_id: String,
+pub struct OrcaBotLarkLink {
+    pub app_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BotTargetResolution {
+    Matched { id: String, name: String },
+    Ambiguous { available: Vec<OrcaBotSummary> },
+    NoBots,
+    RuntimeUnavailable,
+}
+
+/// Inspects a running Orca runtime to resolve which Orca Bot a Namo agent should bind to
+/// (optionally given an explicit bot name or ID selector from `/mode orca <bot>` or `--bot`).
+pub async fn preview_orca_bot_target(
+    bundle: &AgentBundle,
+    app_id: Option<&str>,
+    selector: Option<&str>,
+) -> Result<BotTargetResolution> {
+    let Some(client) = try_attach_running(&bundle.config.orca).await else {
+        return Ok(BotTargetResolution::RuntimeUnavailable);
+    };
+    let (bots_enabled, bots) = fetch_orca_bots(&client).await?;
+    if !bots_enabled {
+        bail!("Orca Bots feature is disabled on this Orca host; enable Bots in Orca first");
+    }
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = find_bot_by_selector(&bots, sel) {
+            return Ok(BotTargetResolution::Matched {
+                id: found.id.clone(),
+                name: found.name.clone(),
+            });
+        }
+        return Ok(BotTargetResolution::Ambiguous { available: bots });
+    }
+    Ok(select_existing_orca_bot(&bots, bundle, app_id))
+}
+
+fn find_bot_by_selector<'a>(
+    bots: &'a [OrcaBotSummary],
+    selector: &str,
+) -> Option<&'a OrcaBotSummary> {
+    let sel_lower = selector.to_lowercase();
+    bots.iter()
+        .find(|b| b.id == selector)
+        .or_else(|| bots.iter().find(|b| b.name.to_lowercase() == sel_lower))
+}
+
+fn select_existing_orca_bot(
+    bots: &[OrcaBotSummary],
+    bundle: &AgentBundle,
+    app_id: Option<&str>,
+) -> BotTargetResolution {
+    if let Some(explicit_id) = bundle
+        .config
+        .orca
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(found) = find_bot_by_selector(bots, explicit_id) {
+            return BotTargetResolution::Matched {
+                id: found.id.clone(),
+                name: found.name.clone(),
+            };
+        }
+        return BotTargetResolution::Ambiguous {
+            available: bots.to_vec(),
+        };
+    }
+
+    if let Some(aid) = app_id
+        && let Some(found) = bots
+            .iter()
+            .find(|b| b.lark_apps.iter().any(|l| l.app_id == aid))
+    {
+        return BotTargetResolution::Matched {
+            id: found.id.clone(),
+            name: found.name.clone(),
+        };
+    }
+
+    let wanted_name = sanitize_orca_bot_name(
+        &bundle.config.agent.display_name,
+        &bundle.config.agent.id,
+    );
+    let wanted_lower = wanted_name.to_lowercase();
+    let id_lower = bundle.config.agent.id.to_lowercase();
+    if let Some(found) = bots.iter().find(|b| {
+        let n = b.name.to_lowercase();
+        n == wanted_lower || n == id_lower
+    }) {
+        return BotTargetResolution::Matched {
+            id: found.id.clone(),
+            name: found.name.clone(),
+        };
+    }
+
+    if bots.len() == 1 {
+        return BotTargetResolution::Matched {
+            id: bots[0].id.clone(),
+            name: bots[0].name.clone(),
+        };
+    }
+
+    if bots.is_empty() {
+        BotTargetResolution::NoBots
+    } else {
+        BotTargetResolution::Ambiguous {
+            available: bots.to_vec(),
+        }
+    }
+}
+
+pub fn format_bot_selection_help(
+    wanted_name: &str,
+    available: &[OrcaBotSummary],
+    for_feishu: bool,
+) -> String {
+    if available.is_empty() {
+        return format!(
+            "⚠️ 当前 Orca 中还没有可用的 Bot，且 Orca 不允许通过本地 Socket 自动创建新 Bot。\n\
+             请先在 Orca 桌面端创建一个 Bot（例如命名为 `{wanted_name}`）后再切换到 `orca` 模式。"
+        );
+    }
+    let list = available
+        .iter()
+        .map(|b| {
+            if for_feishu {
+                format!("- `/mode orca {}`（ID: `{}`）", b.name, b.id)
+            } else {
+                format!("  - {} (bot_id = \"{}\")", b.name, b.id)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if for_feishu {
+        format!(
+            "⚠️ Orca 中未找到与 `{wanted_name}` 同名的 Bot（且 Orca 限制本地 CLI 自动建 Bot）。\n\
+             请直接回复以下命令指定要接管的已有 Orca Bot：\n{list}\n\n\
+             或在 Orca 桌面端新建名为 `{wanted_name}` 的 Bot 后再发 `/mode orca`。"
+        )
+    } else {
+        format!(
+            "no Orca bot matched `{wanted_name}` and Orca disallows creating bots over the local CLI socket.\n\
+             Available Orca bots:\n{list}\n\
+             Set `[orca].bot_id = \"<id>\"` in agent.toml, run `namo mode orca --bot <name|id>`, or create a bot named `{wanted_name}` in Orca.app."
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -716,7 +865,7 @@ fn sanitize_orca_bot_name(display_name: &str, fallback_id: &str) -> String {
     }
 }
 
-async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotRecord>)> {
+async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotSummary>)> {
     let val = client.call("bots.list", None, RPC_TIMEOUT).await?;
     let enabled = val
         .get("botsEnabled")
@@ -725,7 +874,7 @@ async fn fetch_orca_bots(client: &OrcaRpcClient) -> Result<(bool, Vec<OrcaBotRec
     let bots = val
         .get("bots")
         .cloned()
-        .map(serde_json::from_value::<Vec<OrcaBotRecord>>)
+        .map(serde_json::from_value::<Vec<OrcaBotSummary>>)
         .transpose()
         .context("unexpected `bots.list` payload from Orca")?
         .unwrap_or_default();
@@ -766,43 +915,44 @@ async fn resolve_or_create_orca_bot(
         bail!("Orca Bots feature is disabled on this Orca host; enable Bots in Orca first");
     }
 
-    if let Some(explicit_id) = bundle
-        .config
-        .orca
-        .bot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(found) = bots.iter().find(|b| b.id == explicit_id) {
-            return Ok((found.id.clone(), found.name.clone()));
-        }
-        bail!("configured [orca].bot_id `{explicit_id}` was not found in Orca");
-    }
-
-    // 1. Prefer any existing Orca bot already linked to this Feishu app_id.
-    if let Some(found) = bots
-        .iter()
-        .find(|b| b.lark_apps.iter().any(|l| l.app_id == app_id))
-    {
-        return Ok((found.id.clone(), found.name.clone()));
-    }
-
-    // 2. Next match by display_name or agent.id (case-insensitive).
     let wanted_name = sanitize_orca_bot_name(
         &bundle.config.agent.display_name,
         &bundle.config.agent.id,
     );
-    let wanted_lower = wanted_name.to_lowercase();
-    let id_lower = bundle.config.agent.id.to_lowercase();
-    if let Some(found) = bots.iter().find(|b| {
-        let n = b.name.to_lowercase();
-        n == wanted_lower || n == id_lower
-    }) {
-        return Ok((found.id.clone(), found.name.clone()));
+
+    match select_existing_orca_bot(&bots, bundle, Some(app_id)) {
+        BotTargetResolution::Matched { id, name } => {
+            if bundle.config.orca.bot_id.is_none()
+                && bots.len() == 1
+                && !bots[0].lark_apps.iter().any(|l| l.app_id == app_id)
+                && bots[0].name.to_lowercase() != wanted_name.to_lowercase()
+                && bots[0].name.to_lowercase() != bundle.config.agent.id.to_lowercase()
+            {
+                info!(
+                    bot_id = %id,
+                    bot_name = %name,
+                    "auto-selected the single existing Orca bot for Feishu handoff"
+                );
+            }
+            return Ok((id, name));
+        }
+        BotTargetResolution::Ambiguous { available } if bundle.config.orca.bot_id.is_some() => {
+            let explicit = bundle.config.orca.bot_id.as_deref().unwrap_or("");
+            bail!(
+                "configured [orca].bot_id `{explicit}` was not found in Orca.\n{}",
+                format_bot_selection_help(&wanted_name, &available, false)
+            );
+        }
+        BotTargetResolution::Ambiguous { available } => {
+            // Multiple existing bots with no name/app_id match; avoid failing opaquely on
+            // Orca's `ownerOnly` bots.create gate and give an actionable bot list instead.
+            bail!("{}", format_bot_selection_help(&wanted_name, &available, false));
+        }
+        BotTargetResolution::NoBots | BotTargetResolution::RuntimeUnavailable => {}
     }
 
-    // 3. Auto-create a dedicated Orca bot for this Namo entry point.
+    // No bots exist yet: try `bots.create` (works on runtimes that allow local creation;
+    // on Orca >=1.4.313 where local-cli is refused by `ownerOnly`, surface a clear guide).
     let mut create_params = serde_json::Map::new();
     create_params.insert("name".into(), Value::String(wanted_name.clone()));
     if let Some(agent) = bundle
@@ -815,9 +965,22 @@ async fn resolve_or_create_orca_bot(
     {
         create_params.insert("agent".into(), Value::String(agent.to_string()));
     }
-    let created = client
+    let created = match client
         .call("bots.create", Some(Value::Object(create_params)), RPC_TIMEOUT)
-        .await?;
+        .await
+    {
+        Ok(val) => val,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("can’t create a bot")
+                || msg.contains("can't create a bot")
+                || msg.contains("invalid_argument")
+            {
+                bail!("{}", format_bot_selection_help(&wanted_name, &bots, false));
+            }
+            return Err(e);
+        }
+    };
     let bot_id = created
         .pointer("/bot/id")
         .and_then(Value::as_str)
@@ -1517,10 +1680,18 @@ fn log_handoff_binding(b: &HandoffBinding) {
         "Feishu bot handed off to Orca"
     );
     if let Some(code) = &b.pairing_code {
-        warn!(
-            app_id = %b.app_id,
-            "Orca requires one-time Feishu ownership confirmation: DM your Feishu bot with `pair {code}`"
-        );
+        // Never persist plaintext pairing codes into daemon log files; only print on interactive TTY.
+        if std::io::stderr().is_terminal() {
+            eprintln!(
+                "[namo] Orca requires one-time Feishu ownership confirmation: DM your Feishu bot with `pair {code}`"
+            );
+        } else {
+            warn!(
+                app_id = %b.app_id,
+                pairing_required = true,
+                "Orca requires one-time Feishu ownership confirmation (code withheld from log file; check Orca UI or Feishu switch notice)"
+            );
+        }
     }
     if b.status == "pending_admin" {
         warn!(
@@ -1735,8 +1906,22 @@ user_data_path = "{}"
             user_data.display(),
             extra_orca_toml
         );
-        fs::write(dir.join("agent.toml"), toml).unwrap();
-        AgentBundle::load(dir).unwrap()
+        fs::write(dir.join("agent.toml"), &toml).unwrap();
+        let config: crate::config::AgentConfig = toml::from_str(&toml).unwrap();
+        let state_dir = dir.join(".state");
+        let attachments_dir = state_dir.join("attachments");
+        let memory_dir = dir.join("memory");
+        fs::create_dir_all(&attachments_dir).unwrap();
+        fs::create_dir_all(&memory_dir).unwrap();
+        AgentBundle {
+            dir: dir.to_path_buf(),
+            config,
+            persona_text: String::new(),
+            db_path: state_dir.join("namo.db"),
+            ipc_socket: state_dir.join("daemon.sock"),
+            attachments_dir,
+            memory_dir,
+        }
     }
 
     #[tokio::test]
@@ -1948,5 +2133,50 @@ user_data_path = "{}"
             launch: OrcaLaunchPolicy::Serve,
         };
         assert!(install_ok.can_start());
+    }
+
+    #[test]
+    fn select_existing_orca_bot_handles_single_and_ambiguous_bots() {
+        let tmp = TempDir::new().unwrap();
+        let orca_dir = tmp.path().join("orca-data");
+        let agent_dir = tmp.path().join("agent");
+        fs::create_dir_all(&orca_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        let bundle = make_test_bundle(&agent_dir, &orca_dir, "");
+
+        let one = vec![OrcaBotSummary {
+            id: "bot_only".into(),
+            name: "Engineer".into(),
+            lark_apps: vec![],
+        }];
+        match select_existing_orca_bot(&one, &bundle, Some("cli_0123456789abcdef")) {
+            BotTargetResolution::Matched { id, name } => {
+                assert_eq!(id, "bot_only");
+                assert_eq!(name, "Engineer");
+            }
+            other => panic!("expected single-bot auto-match, got {other:?}"),
+        }
+
+        let many = vec![
+            OrcaBotSummary {
+                id: "bot_pm".into(),
+                name: "PM".into(),
+                lark_apps: vec![],
+            },
+            OrcaBotSummary {
+                id: "bot_eng".into(),
+                name: "Engineer".into(),
+                lark_apps: vec![],
+            },
+        ];
+        match select_existing_orca_bot(&many, &bundle, Some("cli_0123456789abcdef")) {
+            BotTargetResolution::Ambiguous { available } => {
+                assert_eq!(available.len(), 2);
+                let help = format_bot_selection_help("🍯 MiMi", &available, true);
+                assert!(help.contains("/mode orca PM"));
+                assert!(help.contains("/mode orca Engineer"));
+            }
+            other => panic!("expected Ambiguous for multiple unmatched bots, got {other:?}"),
+        }
     }
 }

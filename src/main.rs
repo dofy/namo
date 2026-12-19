@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{
     AgentBundle, AgentMode, expand_tilde, load_providers, resolve_agent_dir, set_agent_mode_in_dir,
+    set_orca_bot_id_in_dir,
 };
 use crate::daemon::{IpcRequest, send_ipc};
 use crate::db::Store;
@@ -83,6 +84,9 @@ enum Commands {
         /// Target mode (omit to inspect current mode and Orca availability)
         #[arg(value_enum)]
         target: Option<CliAgentMode>,
+        /// Optional Orca bot name or ID to bind when switching to `orca` mode
+        #[arg(long)]
+        bot: Option<String>,
         #[arg(long)]
         dir: Option<PathBuf>,
     },
@@ -549,7 +553,7 @@ async fn main() -> Result<()> {
             let d = resolve_agent_dir(dir.as_deref())?;
             daemon::run_up(&d, feishu.as_deref(), allow_users).await
         }
-        Commands::Mode { target, dir } => {
+        Commands::Mode { target, bot, dir } => {
             let d = resolve_agent_dir(dir.as_deref())?;
             let bundle = AgentBundle::load(&d)?;
             let readiness = orca::check_orca_readiness(&bundle.config.orca).await;
@@ -563,7 +567,52 @@ async fn main() -> Result<()> {
                     if mode == AgentMode::Orca && !readiness.can_start() {
                         bail!("{}", readiness.unavailable_message());
                     }
-                    if bundle.config.agent.mode == mode {
+                    if mode == AgentMode::Orca {
+                        let app_id = bundle
+                            .load_feishu_creds(None)
+                            .ok()
+                            .map(|c| c.app_id.trim().to_string());
+                        match orca::preview_orca_bot_target(
+                            &bundle,
+                            app_id.as_deref(),
+                            bot.as_deref(),
+                        )
+                        .await?
+                        {
+                            orca::BotTargetResolution::Matched { id, name } => {
+                                if bot.is_some() {
+                                    set_orca_bot_id_in_dir(&bundle.dir, &id)?;
+                                    println!("bound [orca].bot_id to `{name}` ({id})");
+                                }
+                            }
+                            orca::BotTargetResolution::Ambiguous { available } => {
+                                bail!(
+                                    "{}",
+                                    orca::format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &available,
+                                        false
+                                    )
+                                );
+                            }
+                            orca::BotTargetResolution::NoBots => {
+                                bail!(
+                                    "{}",
+                                    orca::format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &[],
+                                        false
+                                    )
+                                );
+                            }
+                            orca::BotTargetResolution::RuntimeUnavailable => {
+                                if let Some(sel) = bot.as_deref() {
+                                    set_orca_bot_id_in_dir(&bundle.dir, sel)?;
+                                }
+                            }
+                        }
+                    }
+                    if bundle.config.agent.mode == mode && bot.is_none() {
                         println!("already in `{}` mode", mode.as_str());
                         return Ok(());
                     }

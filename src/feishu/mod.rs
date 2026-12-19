@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{AgentBundle, AgentMode, CardConfig, load_providers, set_agent_mode_in_dir};
+use crate::config::{
+    AgentBundle, AgentMode, CardConfig, load_providers, set_agent_mode_in_dir,
+    set_orca_bot_id_in_dir,
+};
 use crate::db::Store;
 use crate::engine::{
     self, MAX_OUTBOUND_IMAGE_BYTES, OutboundImage, StreamEvent, ToolStepInfo, TurnRequest,
@@ -22,7 +25,9 @@ use crate::engine::{
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{BODY_ELEMENT_ID, CardPhase, CardRenderState, build_card_json};
 use crate::memory::load_memory_context;
-use crate::orca::check_orca_readiness;
+use crate::orca::{
+    BotTargetResolution, check_orca_readiness, format_bot_selection_help, preview_orca_bot_target,
+};
 use crate::secrets::EnvStore;
 
 #[derive(Debug, Clone)]
@@ -580,9 +585,60 @@ impl FeishuRuntime {
                     }
                     Some("native") | Some("agent") => ok("当前已是 `native` 模式。".into()),
                     Some("orca") => {
+                        let bot_selector = parts.collect::<Vec<_>>().join(" ");
+                        let bot_selector = (!bot_selector.trim().is_empty())
+                            .then_some(bot_selector.trim().to_string());
                         let readiness = check_orca_readiness(&bundle.config.orca).await;
                         if !readiness.can_start() {
                             return ok(readiness.unavailable_message());
+                        }
+                        // Pre-check Orca bot target when Orca is already running so multi-bot
+                        // hosts get immediate `/mode orca <Bot名>` guidance instead of a failed switch.
+                        let app_id = bundle
+                            .load_feishu_creds(None)
+                            .ok()
+                            .map(|c| c.app_id.trim().to_string());
+                        if let Ok(resolution) = preview_orca_bot_target(
+                            &bundle,
+                            app_id.as_deref(),
+                            bot_selector.as_deref(),
+                        )
+                        .await
+                        {
+                            match resolution {
+                                BotTargetResolution::Matched { id, .. } => {
+                                    if bot_selector.is_some()
+                                        && let Err(e) = set_orca_bot_id_in_dir(&bundle.dir, &id)
+                                    {
+                                        return ok(format!(
+                                            "切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"
+                                        ));
+                                    }
+                                }
+                                BotTargetResolution::Ambiguous { available } => {
+                                    return ok(format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &available,
+                                        true,
+                                    ));
+                                }
+                                BotTargetResolution::NoBots => {
+                                    return ok(format_bot_selection_help(
+                                        &bundle.config.agent.display_name,
+                                        &[],
+                                        true,
+                                    ));
+                                }
+                                BotTargetResolution::RuntimeUnavailable => {
+                                    if let Some(sel) = bot_selector.as_deref()
+                                        && let Err(e) = set_orca_bot_id_in_dir(&bundle.dir, sel)
+                                    {
+                                        return ok(format!(
+                                            "切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         if let Err(e) = set_agent_mode_in_dir(&bundle.dir, AgentMode::Orca) {
                             return ok(format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"));
