@@ -119,6 +119,7 @@ enum HubNlIntent {
     ListBots,
     ListSessions { filter: Option<String> },
     History { limit: usize },
+    CurrentTarget,
     Status,
     NewSession {
         selector: String,
@@ -814,6 +815,9 @@ impl OrcaHubRuntime {
             HubNlIntent::History { limit } => Some(HubSlashAction::ReplyOnly(
                 self.cmd_history(chat_id, limit).await,
             )),
+            HubNlIntent::CurrentTarget => Some(HubSlashAction::ReplyOnly(
+                self.cmd_current_target(chat_id).await,
+            )),
             HubNlIntent::Status => {
                 Some(HubSlashAction::ReplyOnly(self.cmd_status(chat_id).await))
             }
@@ -1439,14 +1443,28 @@ impl OrcaHubRuntime {
         lines.join("\n")
     }
 
+    async fn cmd_current_target(&self, chat_id: &str) -> String {
+        let Some(target) = self.resolve_active_target(chat_id).await else {
+            return "当前尚未绑定任何 Orca 会话。\n可直接说「有哪些会话」或「有哪些 bot」查看并切换目标。"
+                .to_string();
+        };
+        let client = self.orca_client().await;
+        let state = read_orca_agent_session(&client, &target.orca_session_id, 1)
+            .await
+            .ok()
+            .and_then(|r| r.state)
+            .unwrap_or_else(|| "idle".to_string());
+        format!(
+            "当前会话：**{}**（`{}` · {state} · `{}`）\n直接发消息即可继续对话；说「看看最近记录」可查上下文，或说「有哪些会话 / 切到 <名称>」切换目标。",
+            target.label,
+            target.agent,
+            short_id(&target.orca_session_id)
+        )
+    }
+
     async fn cmd_show_current_or_sessions(&self, chat_id: &str) -> String {
-        if let Some(target) = self.resolve_active_target(chat_id).await {
-            format!(
-                "当前对话目标：**{}**（`{}` · `{}`）\n直接发消息即可与该会话对话；发送 `/history` 查看最近记录，`/sessions` 或 `/bots` 切换目标。",
-                target.label,
-                target.agent,
-                short_id(&target.orca_session_id)
-            )
+        if self.resolve_active_target(chat_id).await.is_some() {
+            self.cmd_current_target(chat_id).await
         } else {
             self.cmd_sessions(chat_id, None).await
         }
@@ -2737,18 +2755,16 @@ fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
         return Some(HubNlIntent::History { limit });
     }
 
-    // 8. Status / current target
+    // 8. Current session / target query vs full runtime status
     if matches!(
         compact.as_str(),
-        "当前状态"
-            | "查看状态"
-            | "看下状态"
-            | "现在在哪个会话"
+        "现在在哪个会话"
             | "当前在哪个会话"
             | "在哪个会话"
             | "当前是哪个会话"
             | "现在是哪个会话"
             | "是哪个会话"
+            | "当前会话"
             | "当前连的是谁"
             | "现在连的是谁"
             | "连的是谁"
@@ -2762,6 +2778,10 @@ fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
             | "currentsession"
             | "whoamitalkingto"
     ) {
+        return Some(HubNlIntent::CurrentTarget);
+    }
+
+    if matches!(compact.as_str(), "当前状态" | "查看状态" | "看下状态") {
         return Some(HubNlIntent::Status);
     }
 
@@ -3649,6 +3669,10 @@ mod tests {
         );
         assert_eq!(
             parse_nl_hub_intent("现在在哪个会话？"),
+            Some(HubNlIntent::CurrentTarget)
+        );
+        assert_eq!(
+            parse_nl_hub_intent("查看状态"),
             Some(HubNlIntent::Status)
         );
         assert_eq!(
