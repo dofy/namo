@@ -278,23 +278,23 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
     ];
     const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给", "use "];
 
-    let mut matched_rest: Option<(&str, bool)> = None;
+    let mut matched_rest: Option<(&str, &str, bool)> = None;
     for verb in STRICT_SWITCH_VERBS {
         if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
-            matched_rest = Some((rest, *verb != "回"));
+            matched_rest = Some((*verb, rest, *verb != "回"));
             break;
         }
     }
     if matched_rest.is_none() {
         for verb in SOFT_USE_VERBS {
             if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
-                matched_rest = Some((rest, false));
+                matched_rest = Some((*verb, rest, false));
                 break;
             }
         }
     }
 
-    let (raw_target, allow_bot_selector) = matched_rest?;
+    let (matched_verb, raw_target, allow_bot_selector) = matched_rest?;
     let target_trimmed = raw_target
         .trim()
         .trim_start_matches("一下")
@@ -311,7 +311,13 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         .to_ascii_lowercase()
         .replace([' ', '\t'], "");
 
-    // Native targets
+    // Native targets (bare "默认" is restricted to explicit mode-return verbs so "改成默认"/
+    // "换成默认"/"恢复默认"/"用默认" are never misread as switching out of orca-hub; bare "namo"
+    // is excluded because "namo" is a real project repo name in Orca).
+    let allow_bare_default = matches!(
+        matched_verb,
+        "切回" | "切换回" | "切到" | "切换到" | "回到" | "回"
+    );
     if matches!(
         target_compact.as_str(),
         "native"
@@ -320,15 +326,14 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             | "原生模式"
             | "本地模式"
             | "普通模式"
-            | "默认"
             | "默认模式"
-            | "namo"
             | "namo模式"
             | "namo原生"
             | "namo原生模式"
             | "agent"
             | "agent模式"
-    ) {
+    ) || (allow_bare_default && target_compact == "默认")
+    {
         return Some(NlModeCommand::Switch {
             target: AgentMode::Native,
             bot_selector: None,
@@ -508,33 +513,22 @@ pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
 }
 
 pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if prefix.is_ascii() {
-        let bytes = prefix.len();
-        if s.len() >= bytes
-            && s.is_char_boundary(bytes)
-            && s[..bytes].eq_ignore_ascii_case(prefix)
-        {
-            return Some(&s[bytes..]);
-        }
-        None
-    } else {
-        s.strip_prefix(prefix)
+    let bytes = prefix.len();
+    if s.len() >= bytes
+        && s.is_char_boundary(bytes)
+        && s[..bytes].eq_ignore_ascii_case(prefix)
+    {
+        return Some(&s[bytes..]);
     }
+    None
 }
 
 pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if suffix.is_ascii() {
-        let bytes = suffix.len();
-        if s.len() >= bytes
-            && s.is_char_boundary(s.len() - bytes)
-            && s[s.len() - bytes..].eq_ignore_ascii_case(suffix)
-        {
-            return Some(&s[..s.len() - bytes]);
-        }
-        None
-    } else {
-        s.strip_suffix(suffix)
+    let start = s.len().checked_sub(suffix.len())?;
+    if s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix) {
+        return Some(&s[..start]);
     }
+    None
 }
 
 pub(crate) fn strip_leading_feishu_mentions(mut s: &str) -> &str {
@@ -2095,6 +2089,14 @@ pub async fn run_orca_bridge(
         };
         if let Err(e) = feishu_api.send_markdown_post(cid, &notice).await {
             warn!("failed to send Orca switch confirmation to Feishu: {e}");
+        } else if let Ok(store) = Store::open(&initial.db_path) {
+            let _ = store.record_message(
+                &format!("out_{}", Uuid::new_v4()),
+                cid,
+                &initial.config.agent.id,
+                "out",
+                &notice,
+            );
         }
     }
 
@@ -2263,22 +2265,23 @@ pub async fn run_orca_bridge(
                                     if let Err(e) = set_agent_mode_in_dir(&watch_dir, target) {
                                         warn!("failed to persist mode={target} to agent.toml: {e}");
                                     }
-                                    if let Some(cid) = chat_id.as_deref() {
-                                        let notice = match target {
-                                            AgentMode::OrcaHub => {
-                                                "🔄 正在切换到 `orca-hub` 路由控制台模式（支持 `/projects` `/sessions` `/bots` `/use` `/bot`）…"
-                                            }
-                                            _ => "🔄 正在切回 `native` 模式，Namo 原生引擎与卡片即将接管…",
-                                        };
-                                        let _ = current_api.send_markdown_post(cid, notice).await;
-                                    }
                                     break BridgeExit::SwitchMode {
                                         target,
                                         notify_chat_id: chat_id,
                                     };
                                 }
                                 InboundModeAction::Reply { chat_id, text } => {
-                                    let _ = current_api.send_markdown_post(&chat_id, &text).await;
+                                    if current_api.send_markdown_post(&chat_id, &text).await.is_ok()
+                                        && let Ok(store) = Store::open(&current_bundle.db_path)
+                                    {
+                                        let _ = store.record_message(
+                                            &format!("out_{}", Uuid::new_v4()),
+                                            &chat_id,
+                                            &current_bundle.config.agent.id,
+                                            "out",
+                                            &text,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3154,6 +3157,20 @@ user_data_path = "{}"
             })
         );
         assert_eq!(
+            parse_nl_mode_command("切到 Orca 原生 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 Orca 模式 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
             parse_nl_mode_command("switch to orca-hub"),
             Some(NlModeCommand::Switch {
                 target: AgentMode::OrcaHub,
@@ -3207,6 +3224,27 @@ user_data_path = "{}"
         assert_eq!(parse_nl_mode_command("切到 orca foo for bar"), None);
         assert_eq!(parse_nl_mode_command("切到 orca one two three four"), None);
         assert_eq!(parse_nl_mode_command("帮我把主题切换到 dark 模式"), None);
+        assert_eq!(parse_nl_mode_command("改成默认"), None);
+        assert_eq!(parse_nl_mode_command("换成默认"), None);
+        assert_eq!(parse_nl_mode_command("恢复默认"), None);
+        assert_eq!(parse_nl_mode_command("用默认"), None);
+        assert_eq!(parse_nl_mode_command("使用默认"), None);
+        assert_eq!(parse_nl_mode_command("切到 namo"), None);
+        assert_eq!(parse_nl_mode_command("use namo"), None);
+        assert_eq!(
+            parse_nl_mode_command("恢复默认模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切回 namo 模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
         assert_eq!(
             parse_nl_mode_command("我觉得切换到 orca-hub 模式会更好，你怎么看？"),
             None
