@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  English · <a href="README.zh-CN.md">中文</a>
+  <a href="https://namo.phpz.org">Website</a> · English · <a href="README.zh-CN.md">中文</a>
 </p>
 
 ![Namo Feishu CardKit 2.0 card states](assets/feishu-cards-preview.en.png)

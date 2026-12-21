@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · 中文
+  <a href="https://namo.phpz.org/zh/">官网</a> · <a href="README.md">English</a> · 中文
 </p>
 
 ![Namo 飞书 CardKit 2.0 卡片状态](assets/feishu-cards-preview.zh-CN.png)
