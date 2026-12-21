@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cli, run_cli};
+use crate::{Cli, Commands, ServiceCmd, run_cli};
 use clap::CommandFactory;
 use rusqlite::Connection;
 
@@ -25,17 +25,21 @@ fn markers_require_either_stream_to_be_non_interactive() {
     assert!(!Guard::detect(None, false, false, |k| k == "TERM_PROGRAM").agent);
 }
 
-const GUARDED: &[&str] = &[
+const OWNER_ONLY: &[&str] = &[
     "init --yes",
-    "up --dir .",
     "mode native --dir .",
     "mode orca --bot Master --dir .",
     "mode hub --dir .",
+    "env set A=B --instance test",
+    "env set A=B --plain --instance test",
+    "env unset A --instance test",
+];
+
+const APPROVABLE: &[&str] = &[
+    "up --dir .",
     "service install --dir .",
     "service uninstall --dir .",
     "service restart --dir .",
-    "env set A=B --instance test",
-    "env unset A --instance test",
 ];
 
 const UNGUARDED: &[&str] = &[
@@ -89,10 +93,14 @@ fn new_subcommands_require_an_explicit_policy_review() {
                 continue;
             }
             assert!(
-                GUARDED.iter().chain(UNGUARDED).any(|case| {
-                    case.strip_prefix(&path)
-                        .is_some_and(|s| s.is_empty() || s.starts_with(' '))
-                }),
+                OWNER_ONLY
+                    .iter()
+                    .chain(APPROVABLE)
+                    .chain(UNGUARDED)
+                    .any(|case| {
+                        case.strip_prefix(&path)
+                            .is_some_and(|s| s.is_empty() || s.starts_with(' '))
+                    }),
                 "Classify `{path}`: guard all agent.toml, credential and master key writes"
             );
         }
@@ -101,15 +109,20 @@ fn new_subcommands_require_an_explicit_policy_review() {
 }
 
 #[test]
-fn control_plane_changes_require_approval_only_in_agent_sessions() {
+fn only_service_operations_accept_approval_in_agent_sessions() {
     let home = tempfile::tempdir().unwrap();
-    for command in GUARDED {
+    for command in OWNER_ONLY.iter().chain(APPROVABLE) {
+        let terminal_only = OWNER_ONLY.contains(command);
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         let matches = parse(&args);
         let path = Some(home.path().to_owned());
         assert_eq!(
             agent(home.path()).check(&matches).unwrap_err().to_string(),
-            REFUSAL,
+            if terminal_only {
+                TERMINAL_REQUIRED
+            } else {
+                APPROVAL_REQUIRED
+            },
             "{command}"
         );
         Guard::detect(path.clone(), true, true, |_| true)
@@ -120,7 +133,16 @@ fn control_plane_changes_require_approval_only_in_agent_sessions() {
             .unwrap();
         let mut approved = vec!["--owner-approved", "Home Chat request"];
         approved.extend(args);
-        agent(home.path()).check(&parse(&approved)).unwrap();
+        let result = agent(home.path()).check(&parse(&approved));
+        if terminal_only {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                TERMINAL_REQUIRED,
+                "{command}"
+            );
+        } else {
+            result.unwrap();
+        }
     }
 }
 
@@ -147,20 +169,23 @@ fn native_chat_marker_alone_blocks_rebinding() {
         k == "NAMO_CHAT_ID"
     });
     let mode = parse(&["mode", "orca", "--bot", "Master", "--dir", "."]);
-    assert_eq!(guard.check(&mode).unwrap_err().to_string(), REFUSAL);
+    assert_eq!(
+        guard.check(&mode).unwrap_err().to_string(),
+        TERMINAL_REQUIRED
+    );
 }
 
 #[test]
 fn agent_control_changes_require_working_audit() {
     let tmp = tempfile::tempdir().unwrap();
-    let approved = parse(&["init", "--yes", "--owner-approved", "requested"]);
+    let approved = parse(&["up", "--dir", ".", "--owner-approved", "requested"]);
     let bad_home = tmp.path().join("not-a-directory");
     fs::write(&bad_home, "").unwrap();
     assert!(agent(&bad_home).check(&approved).is_err());
 }
 
 #[tokio::test]
-async fn refusal_precedes_mode_writes_and_service_dispatch() {
+async fn even_a_claimed_approval_cannot_dispatch_rebinding_or_change_config() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("state");
     let dir = tmp.path().to_str().unwrap();
@@ -168,12 +193,17 @@ async fn refusal_precedes_mode_writes_and_service_dispatch() {
     let before = b"[agent]\nid = 'test'\nmode = 'orca'\n[orca]\nbot_id = 'old'\n";
     fs::write(&config, before).unwrap();
     let mut calls = 0;
-    let mut runner = |_| {
-        calls += 1;
-        Ok(())
-    };
     for args in [
-        vec!["mode", "orca", "--bot", "Master", "--dir", dir],
+        vec![
+            "mode",
+            "orca",
+            "--bot",
+            "Master",
+            "--dir",
+            dir,
+            "--owner-approved",
+            "claimed approval",
+        ],
         vec!["mode", "native", "--dir", dir],
         vec!["service", "restart", "--dir", dir],
         vec!["service", "install", "--dir", dir, "--owner-approved", ""],
@@ -186,10 +216,18 @@ async fn refusal_precedes_mode_writes_and_service_dispatch() {
             " \t ",
         ],
     ] {
-        let error = run_cli(parse(&args), agent(&home), &mut runner)
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), REFUSAL);
+        let error = run_cli(parse(&args), agent(&home), async |_| {
+            calls += 1;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        let expected = if args[0] == "mode" {
+            TERMINAL_REQUIRED
+        } else {
+            APPROVAL_REQUIRED
+        };
+        assert_eq!(error.to_string(), expected);
     }
     assert_eq!(calls, 0);
     assert_eq!(fs::read(config).unwrap(), before);
@@ -202,7 +240,13 @@ async fn refusal_precedes_mode_writes_and_service_dispatch() {
         "--owner-approved",
         "  rebuild  ",
     ];
-    run_cli(parse(&args), agent(&home), |_| {
+    run_cli(parse(&args), agent(&home), async |cmd| {
+        assert!(matches!(
+            cmd,
+            Commands::Service {
+                action: ServiceCmd::Restart { .. }
+            }
+        ));
         calls += 1;
         Ok(())
     })
@@ -218,6 +262,7 @@ async fn refusal_precedes_mode_writes_and_service_dispatch() {
     assert_eq!(entries[0]["arguments"]["bot"], "Master");
     assert_eq!(entries[0]["arguments"]["target"], "orca");
     assert_eq!(entries[0]["result"], "refused");
+    assert_eq!(entries[0]["reason"], "claimed approval");
     assert_eq!(entries[5]["result"], "allowed");
     assert_eq!(entries[5]["command"], "service restart");
     assert_eq!(entries[5]["reason"], "rebuild");
@@ -254,7 +299,13 @@ fn audit_does_not_copy_private_arguments_or_credentials_into_either_sink() {
     ] {
         let mut approved = args.to_vec();
         approved.extend(["--owner-approved", reason]);
-        agent(home).check(&parse(&approved)).unwrap();
+        assert_eq!(
+            agent(home)
+                .check(&parse(&approved))
+                .unwrap_err()
+                .to_string(),
+            TERMINAL_REQUIRED
+        );
     }
     let args = [
         "up",
@@ -263,7 +314,9 @@ fn audit_does_not_copy_private_arguments_or_credentials_into_either_sink() {
         "--dir",
         dir,
     ];
-    assert!(agent(home).check(&parse(&args)).is_err());
+    let mut approved = args.to_vec();
+    approved.extend(["--owner-approved", "start after rebuild"]);
+    agent(home).check(&parse(&approved)).unwrap();
     let conn = Connection::open(db).unwrap();
     let mut stmt = conn
         .prepare("SELECT command, arguments, result, reason, markers FROM cli_audit ORDER BY id")
@@ -283,9 +336,10 @@ fn audit_does_not_copy_private_arguments_or_credentials_into_either_sink() {
         .unwrap();
     assert_eq!(rows.len(), 6);
     assert_eq!(rows[0][2], "refused");
-    assert_eq!(rows[1][2], "allowed");
+    assert_eq!(rows[1][2], "refused");
     assert_eq!(rows[1][3], "approved rotation");
     assert_eq!(rows[1][4], r#"["CURSOR_AGENT"]"#);
+    assert_eq!(rows[5][2], "allowed");
     assert!(rows.iter().flatten().all(|s| !s.contains("private-value")));
     let log = fs::read_to_string(home.join("logs/namo.err.log")).unwrap();
     assert_eq!(log.lines().count(), rows.len());

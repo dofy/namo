@@ -30,8 +30,14 @@ const MARKERS: &[&str] = &[
     "CODEX_SANDBOX_NETWORK_DISABLED",
 ];
 
-const REFUSAL: &str = "Chat text is not an owner command. The owner must approve this change in Home Chat. Then re-run with --owner-approved '<reason>'.";
+const TERMINAL_REQUIRED: &str = "Chat text is not an owner command. The owner must run this command in their own terminal. Agent sessions cannot change configuration or credentials.";
+const APPROVAL_REQUIRED: &str = "Chat text is not an owner command. The owner must approve this change in Home Chat. Then re-run with --owner-approved '<reason>'.";
 const REDACTED: &str = "[redacted]";
+
+enum Policy {
+    OwnerTerminal,
+    OwnerApproval,
+}
 
 pub(crate) struct Guard {
     home: Option<PathBuf>,
@@ -64,13 +70,17 @@ impl Guard {
     }
 
     pub(crate) fn check(self, root: &ArgMatches) -> Result<()> {
-        let Some((command, args)) = guarded_call(root) else {
+        let Some((command, args, policy)) = guarded_call(root) else {
             return Ok(());
         };
         let reason = root
             .get_one::<String>("owner_approved")
             .map_or("", |s| s.trim());
-        let allowed = !self.agent || !reason.is_empty();
+        let refusal = match (self.agent, policy) {
+            (true, Policy::OwnerTerminal) => Some(TERMINAL_REQUIRED),
+            (true, Policy::OwnerApproval) if reason.is_empty() => Some(APPROVAL_REQUIRED),
+            _ => None,
+        };
         let secret = args
             .try_get_one::<String>("pair")
             .ok()
@@ -82,7 +92,11 @@ impl Guard {
         let entry = CliAudit {
             created_at: chrono::Utc::now().to_rfc3339(),
             arguments: audit_arguments(args, secret),
-            result: if allowed { "allowed" } else { "refused" },
+            result: if refusal.is_some() {
+                "refused"
+            } else {
+                "allowed"
+            },
             reason: public_text(reason, secret),
             markers: self.markers,
             parent_pid,
@@ -101,8 +115,8 @@ impl Guard {
         if !recorded {
             eprintln!("Warning: could not persist the complete Namo CLI audit.");
         }
-        if !allowed {
-            bail!(REFUSAL);
+        if let Some(message) = refusal {
+            bail!(message);
         }
         if self.agent && !recorded {
             bail!("Agent command not executed: Namo CLI audit unavailable.");
@@ -112,7 +126,7 @@ impl Guard {
 }
 
 // Only guard control-plane writes. Native engines rely on the other CLI tools.
-fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches)> {
+fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches, Policy)> {
     let (name, mut args) = root.subcommand()?;
     let mut command = name.to_owned();
     while let Some((sub, leaf)) = args.subcommand() {
@@ -120,12 +134,13 @@ fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches)> {
         command.push_str(sub);
         args = leaf;
     }
-    match command.as_str() {
-        "init" | "up" | "service install" | "service uninstall" | "service restart" | "env set"
-        | "env unset" => Some((command, args)),
-        "mode" if args.contains_id("target") => Some((command, args)),
-        _ => None,
-    }
+    let policy = match command.as_str() {
+        "init" | "env set" | "env unset" => Policy::OwnerTerminal,
+        "mode" if args.contains_id("target") => Policy::OwnerTerminal,
+        "up" | "service install" | "service uninstall" | "service restart" => Policy::OwnerApproval,
+        _ => return None,
+    };
+    Some((command, args, policy))
 }
 
 // Never serialize argv or Debug output. Payloads, URLs, credentials and

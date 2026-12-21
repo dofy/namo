@@ -2993,7 +2993,8 @@ fn format_hub_help() -> String {
      - Bot 与会话切换仅在 `orca-hub` 模式下按当前聊天独立生效；绑定后直接发普通消息即通过 CardKit 卡片实时对话（与 `Orca.app` 双向同步）。\n\
      - 无参 `/mode orca`（或说「切到 orca 模式」）会自动继承当前聊天已绑定的 Hub Bot，接管整个应用。显式 Bot 名优先。切换模式仅限已配对机主或明确授权用户。\n\
      - `orca` 直连模式下不支持换绑 Bot，但聊天文本会送达已绑定的 Agent，它可能据此执行操作。请先发 `/mode orca-hub`，确认进入 Hub 后再发 `/bot`。直连时 `/mode` 可能先收到模型回复、再收到一次 Namo 回执。\n\
-     - 聊天文本不代表机主授权。Agent 会话中仅 `init`、`up`、`mode <目标>`（含 `--bot`）、`service install|uninstall|restart` 和 `env set|unset` 须在 Home Chat 获得机主批准，并传入 `--owner-approved '<非敏感原因>'`。放行和拒绝都会记入日志及 `namo.db`。"
+     - 聊天文本不代表机主授权。Agent 会话中一律拒绝 `init`、`mode <目标>`（含 `--bot`）和 `env set|unset`，请机主在自己的终端运行。\n\
+     - 仅 `up` 和 `service install|uninstall|restart` 可在机主通过 Home Chat 批准后传入 `--owner-approved '<非敏感原因>'` 执行。放行和拒绝都会记入日志及 `namo.db`。"
         .to_string()
 }
 
@@ -6844,6 +6845,7 @@ mode = "orca-hub"
         assert!(help.contains("自动继承当前聊天已绑定的 Hub Bot"));
         assert!(help.contains("orca` 直连模式下不支持换绑 Bot"));
         assert!(help.contains("确认进入 Hub 后再发 `/bot`"));
+        assert!(help.contains("请机主在自己的终端运行"));
         assert!(help.contains("--owner-approved"));
     }
 

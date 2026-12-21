@@ -41,7 +41,7 @@ use crate::triggers::{create_cron, create_wait, parse_human_duration};
     about = "Ultra-lean Rust local AI assistant runtime, open multi-engine harness & adaptive Feishu daemon"
 )]
 struct Cli {
-    /// Home Chat approval reason for agent-run init, up, mode changes, service install/uninstall/restart or env set/unset. Never include secrets.
+    /// Non-secret Home Chat approval reason for agent-run up or service install/uninstall/restart. Does not permit configuration changes.
     #[arg(
         long, global = true, value_name = "REASON",
         num_args = 0..=1, default_missing_value = ""
@@ -530,7 +530,7 @@ async fn main() -> Result<()> {
     run_cli(
         Cli::command().get_matches(),
         cli_guard::Guard::current(),
-        cmd_service,
+        dispatch,
     )
     .await
 }
@@ -538,13 +538,17 @@ async fn main() -> Result<()> {
 async fn run_cli(
     mut matches: clap::ArgMatches,
     guard: cli_guard::Guard,
-    service_runner: impl FnOnce(ServiceCmd) -> Result<()>,
+    runner: impl AsyncFnOnce(Commands) -> Result<()>,
 ) -> Result<()> {
     guard.check(&matches)?;
     let cli = Cli::from_arg_matches_mut(&mut matches)?;
     let Some(command) = cli.command else {
         return ui::print_welcome().await;
     };
+    runner(command).await
+}
+
+async fn dispatch(command: Commands) -> Result<()> {
     match command {
         Commands::Version => {
             println!("namo {} (rust single-binary)", env!("CARGO_PKG_VERSION"));
@@ -803,7 +807,7 @@ async fn run_cli(
             Ok(())
         }
         Commands::Doctor { dir, json: as_json } => doctor::run_doctor(dir.as_deref(), as_json).await,
-        Commands::Service { action } => service_runner(action),
+        Commands::Service { action } => cmd_service(action),
         Commands::SpawnWorker { id } => spawn::run_spawn_worker(&id),
     }
 }
@@ -904,9 +908,10 @@ async fn cmd_chat(
             ui::print_chat_info(
                 "Feishu direct mode forwards text to the bound agent, which may act on it. \
                  Send /mode orca-hub and wait for Hub before /bot. \
-                 Only init, up, mode <target> (including --bot), service install/uninstall/restart \
-                 and env set/unset require Home Chat approval and --owner-approved '<reason>' \
-                 in agent sessions. Namo records approvals and refusals in its log and namo.db.",
+                 In agent sessions, init, mode <target> (including --bot) and env set/unset are \
+                 blocked even with a reason. The owner must run them in their own terminal. \
+                 Only up and service install/uninstall/restart can use --owner-approved '<reason>' \
+                 after Home Chat approval. Namo records both decisions in its log and namo.db.",
             );
             continue;
         }

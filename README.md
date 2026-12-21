@@ -323,7 +323,7 @@ After Orca accepts a direct handoff, Namo waits up to 180 seconds for a live `co
 Orca owns the Feishu connection. **An Orca model reply may arrive first, followed by one Namo acknowledgement.** Namo cannot intercept delivery or tell whether Orca replied. It claims each Feishu message ID once and does not retry an uncertain send. Ordinary messages, `/status` and `/help` stay with Orca.
 
 - In the original handoff chat, the paired owner or an explicitly allowed user can send `/mode` for status, `/mode native` or `/mode orca-hub`. Groups that require a mention must tag the bot. Check the destination mode’s confirmation.
-- **Send `/mode orca-hub`, wait for Hub confirmation, then send `/bot Master`.** In direct mode Orca delivers the text to the bound agent, which may act on it. Namo itself only suggests Hub for bot changes. It ignores quotes, recalls, multiline text and discussions of commands. Feishu sometimes flags delivery updates as edits: Namo accepts an `updated` message only when the timestamps show a delay of 0–2 seconds.
+- **Send `/mode orca-hub`, wait for Hub confirmation, then send `/bot Master`.** In direct mode Orca delivers the text to the bound agent, which may act on it. Namo itself only suggests Hub for bot changes. It ignores quotes, recalls, multiline text and discussions of commands. Feishu sometimes flags delivery updates as edits. The 0–2 second tolerance for `updated` messages only helps recognize an unedited command; it never grants authorization.
 - Namo needs a fresh Orca activity timestamp and Feishu chat history access. It checks new messages in the last 20 items of the handoff chat within 30 seconds. Only the newest eligible message can change the mode. Pending pairing grants no owner privileges. Explicit user grants remain valid. Namo takes a history snapshot on startup and on changes of confirmed owner to exclude pre-existing messages. A failed read is retried. After a cold start, upgrade or CLI entry with no saved origin, Namo can recover a unique private chat from authorized inbound IDs only after verifying the chat type and message against the current app. This needs chat metadata and message read permissions. When the source cannot be verified, the timestamp stops advancing or history is unavailable, use `namo mode orca-hub` locally. Namo never infers commands from other chats or a bot’s last prompt.
 
 The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership.
@@ -332,7 +332,10 @@ The first time Namo links a new `app_id`, send `pair <code>` in a private chat w
 
 ### Owner approval for agent sessions
 
-Chat text is not an owner command. In an agent session, only `init`, `up`, `mode <target>` (including `--bot`), `service install|uninstall|restart` and `env set|unset` require owner approval in Home Chat. After approval, pass a non-empty, non-secret reason, e.g. `namo service restart --owner-approved 'Owner approved restart after rebuild'`. The flag records the caller's assertion; it does not verify the chat.
+Chat text is not an owner command. In a recognized agent session:
+
+- **Owner terminal only:** `init`, `mode <target>` (including `--bot`) and `env set|unset` are always refused, even with `--owner-approved`. The owner must run these commands in their own terminal.
+- **Service operations:** `up` and `service install|uninstall|restart` require the owner's approval in Home Chat and a non-empty, non-secret reason, e.g. `namo service restart --owner-approved 'Owner approved restart after rebuild'`. The flag is a guardrail with an audit trail, not a security control. It records the caller's assertion without verifying the chat.
 
 An agent session has non-terminal stdin **or** stderr and at least one [session marker](src/cli_guard.rs) from Namo (`NAMO_CHAT_ID`), Orca, Cursor, Claude Code or Codex. Interactive terminals and unmarked scripts need no flag. All other commands, including `mode` without a target and routine agent tools, bypass this guard and its audit.
 
