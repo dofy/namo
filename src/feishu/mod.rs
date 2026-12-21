@@ -42,6 +42,24 @@ pub struct InboundMessage {
 pub(crate) mod mode;
 pub(crate) use mode::ModeOrigin;
 
+pub(crate) fn message_time_ms(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn is_edited(item: &Value) -> bool {
+    // Feishu can flag delivery metadata as an edit (+93 ms observed). Allow
+    // two seconds of delivery jitter, but require a coherent pair of times.
+    const GRACE_MS: u64 = 2_000;
+    match item.get("updated") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => message_time_ms(&item["update_time"])
+            .zip(message_time_ms(&item["create_time"]))
+            .and_then(|(updated, created)| updated.checked_sub(created))
+            .is_none_or(|elapsed| elapsed > GRACE_MS),
+        _ => true,
+    }
+}
+
 /// Strict extraction for app-wide transitions. Do not flatten a rich quote or
 /// remove an arbitrary @mention as the ordinary conversation parser can do.
 pub(crate) fn standalone_control_text(
@@ -50,9 +68,8 @@ pub(crate) fn standalone_control_text(
     kind: &str,
     raw: &str,
 ) -> Option<String> {
-    if ["deleted", "updated"]
-        .iter()
-        .any(|key| item.get(*key).is_some_and(|v| v != false))
+    if item.get("deleted").is_some_and(|v| v != false)
+        || is_edited(item)
         || ["parent_id", "root_id", "thread_id"]
             .iter()
             .any(|key| item.get(*key).is_some_and(|v| !v.is_null() && v != ""))
@@ -1649,6 +1666,26 @@ mod tests {
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn control_text_allows_delivery_updates_but_not_late_or_unverifiable_edits() {
+        let mut item = json!({"updated": true, "create_time": "10000"});
+        let parse = |item: &Value| {
+            standalone_control_text(item, None, "text", r#"{"text":"/bot Master"}"#)
+        };
+        assert_eq!(parse(&item), None);
+        for at in [json!("10093"), json!(12000)] {
+            item["update_time"] = at;
+            assert_eq!(parse(&item).as_deref(), Some("/bot Master"));
+        }
+        for at in [json!("12001"), json!(9999), json!("bad"), Value::Null] {
+            item["update_time"] = at;
+            assert_eq!(parse(&item), None);
+        }
+        item["update_time"] = json!(10093);
+        item["deleted"] = json!(true);
+        assert_eq!(parse(&item), None);
+    }
 
     #[test]
     fn splits_utf8_chunks_without_breaking_multibyte_chars() {

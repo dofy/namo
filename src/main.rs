@@ -1,3 +1,4 @@
+mod cli_guard;
 mod config;
 mod daemon;
 mod db;
@@ -15,7 +16,7 @@ mod ui;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -40,6 +41,12 @@ use crate::triggers::{create_cron, create_wait, parse_human_duration};
     about = "Ultra-lean Rust local AI assistant runtime, open multi-engine harness & adaptive Feishu daemon"
 )]
 struct Cli {
+    /// Non-secret Home Chat approval reason for agent-run up or service install/uninstall/restart. Does not permit configuration changes.
+    #[arg(
+        long, global = true, value_name = "REASON",
+        num_args = 0..=1, default_missing_value = ""
+    )]
+    owner_approved: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -520,10 +527,28 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    run_cli(
+        Cli::command().get_matches(),
+        cli_guard::Guard::current(),
+        dispatch,
+    )
+    .await
+}
+
+async fn run_cli(
+    mut matches: clap::ArgMatches,
+    guard: cli_guard::Guard,
+    runner: impl AsyncFnOnce(Commands) -> Result<()>,
+) -> Result<()> {
+    guard.check(&matches)?;
+    let cli = Cli::from_arg_matches_mut(&mut matches)?;
     let Some(command) = cli.command else {
         return ui::print_welcome().await;
     };
+    runner(command).await
+}
+
+async fn dispatch(command: Commands) -> Result<()> {
     match command {
         Commands::Version => {
             println!("namo {} (rust single-binary)", env!("CARGO_PKG_VERSION"));
@@ -782,29 +807,24 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Doctor { dir, json: as_json } => doctor::run_doctor(dir.as_deref(), as_json).await,
-        Commands::Service { action } => match action {
-            ServiceCmd::Install { dir, allow_users } => {
-                let d = resolve_agent_dir(dir.as_deref())?;
-                service::install_service(&d, &allow_users)
-            }
-            ServiceCmd::Uninstall { dir } => {
-                let d = resolve_agent_dir(dir.as_deref())?;
-                service::uninstall_service(&d)
-            }
-            ServiceCmd::Restart { dir } => {
-                let d = resolve_agent_dir(dir.as_deref())?;
-                service::restart_service(&d)
-            }
-            ServiceCmd::Status { dir } => {
-                let d = resolve_agent_dir(dir.as_deref())?;
-                service::status_service(&d)
-            }
-            ServiceCmd::Logs { dir, lines } => {
-                let d = resolve_agent_dir(dir.as_deref())?;
-                service::tail_logs(&d, lines)
-            }
-        },
+        Commands::Service { action } => cmd_service(action),
         Commands::SpawnWorker { id } => spawn::run_spawn_worker(&id),
+    }
+}
+
+fn cmd_service(action: ServiceCmd) -> Result<()> {
+    match action {
+        ServiceCmd::Install { dir, allow_users } => {
+            service::install_service(&resolve_agent_dir(dir.as_deref())?, &allow_users)
+        }
+        ServiceCmd::Uninstall { dir } => {
+            service::uninstall_service(&resolve_agent_dir(dir.as_deref())?)
+        }
+        ServiceCmd::Restart { dir } => service::restart_service(&resolve_agent_dir(dir.as_deref())?),
+        ServiceCmd::Status { dir } => service::status_service(&resolve_agent_dir(dir.as_deref())?),
+        ServiceCmd::Logs { dir, lines } => {
+            service::tail_logs(&resolve_agent_dir(dir.as_deref())?, lines)
+        }
     }
 }
 
@@ -885,6 +905,14 @@ async fn cmd_chat(
         }
         if trimmed == "/help" {
             ui::print_chat_info("Commands: /status · /reset · /quit");
+            ui::print_chat_info(
+                "Feishu direct mode forwards text to the bound agent, which may act on it. \
+                 Send /mode orca-hub and wait for Hub before /bot. \
+                 In agent sessions, init, mode <target> (including --bot) and env set/unset are \
+                 blocked even with a reason. The owner must run them in their own terminal. \
+                 Only up and service install/uninstall/restart can use --owner-approved '<reason>' \
+                 after Home Chat approval. Namo records both decisions in its log and namo.db.",
+            );
             continue;
         }
         if trimmed == "/status" {

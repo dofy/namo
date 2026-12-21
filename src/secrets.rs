@@ -45,18 +45,17 @@ impl EnvStore {
         })
     }
 
+    fn load_key(&self) -> Result<[u8; 32]> {
+        let raw = fs::read_to_string(&self.key_path)?;
+        B64.decode(raw.trim())
+            .context("corrupted ~/.namo/master.key")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("master.key has invalid length"))
+    }
+
     fn load_or_create_key(&self) -> Result<[u8; 32]> {
-        if self.key_path.exists() {
-            let raw = fs::read_to_string(&self.key_path)?;
-            let bytes = B64
-                .decode(raw.trim())
-                .context("corrupted ~/.namo/master.key")?;
-            if bytes.len() != 32 {
-                bail!("master.key has invalid length");
-            }
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes);
-            return Ok(key);
+        if self.key_path.try_exists()? {
+            return self.load_key();
         }
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
@@ -132,7 +131,7 @@ impl EnvStore {
                 let cipher = match &cipher_opt {
                     Some(c) => c,
                     None => {
-                        let master = self.load_or_create_key()?;
+                        let master = self.load_key()?;
                         cipher_opt = Some(ChaCha20Poly1305::new((&master).into()));
                         cipher_opt.as_ref().unwrap()
                     }
@@ -181,6 +180,20 @@ pub fn set_dir_mode_700(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolving_encrypted_env_never_replaces_a_missing_master_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EnvStore {
+            instance: "test".into(),
+            store_path: tmp.path().join("env.json"),
+            key_path: tmp.path().join("master.key"),
+        };
+        store.set("EXAMPLE", "fixture", false).unwrap();
+        fs::remove_file(&store.key_path).unwrap();
+        assert!(store.resolve_all().is_err());
+        assert!(!store.key_path.exists());
+    }
 
     #[test]
     fn roundtrips_encrypted_and_plain_env() {

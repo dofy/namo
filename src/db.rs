@@ -10,6 +10,19 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct CliAudit {
+    pub created_at: String,
+    pub command: String,
+    pub arguments: serde_json::Value,
+    pub result: &'static str,
+    pub reason: String,
+    pub markers: Vec<&'static str>,
+    pub parent_pid: i32,
+    pub parent_process: String,
+    pub cwd: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub chat_id: String,
@@ -94,6 +107,26 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub(crate) fn record_cli_audit(&self, entry: &CliAudit) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO cli_audit
+             (created_at, command, arguments, result, reason, markers, parent_pid, parent_process, cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.created_at,
+                entry.command,
+                entry.arguments.to_string(),
+                entry.result,
+                entry.reason,
+                serde_json::to_string(&entry.markers)?,
+                entry.parent_pid,
+                entry.parent_process,
+                entry.cwd,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Returns true if newly inserted, false if already seen (idempotent dedup).
@@ -643,6 +676,19 @@ impl Store {
 }
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS cli_audit (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    command TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    result TEXT NOT NULL CHECK (result IN ('allowed', 'refused')),
+    reason TEXT NOT NULL,
+    markers TEXT NOT NULL,
+    parent_pid INTEGER NOT NULL,
+    parent_process TEXT NOT NULL,
+    cwd TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     chat_id TEXT NOT NULL,

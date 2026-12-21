@@ -226,12 +226,11 @@ impl ModePoll {
             if Some(created) == self.since_feishu_ms && !self.boundary_ids.insert(id.to_owned()) {
                 continue;
             }
-            let text = crate::feishu::standalone_control_text(
-                &item,
-                app.bot_open_id.as_deref(),
-                item["msg_type"].as_str()?,
-                item["body"]["content"].as_str()?,
-            )?;
+            let Some(text) = control_text(&item, app.bot_open_id.as_deref()) else {
+                // A newer eligible message still supersedes an older switch.
+                newest = false;
+                continue;
+            };
             if !self.origin.private
                 && bundle.config.access.require_mention_in_group
                 && !text.starts_with("@_user_")
@@ -394,8 +393,16 @@ pub(crate) async fn send_notice(
 }
 
 fn created_at(item: &Value) -> Option<u64> {
-    let at = &item["create_time"];
-    at.as_u64().or_else(|| at.as_str()?.parse().ok())
+    crate::feishu::message_time_ms(&item["create_time"])
+}
+
+fn control_text(item: &Value, bot: Option<&str>) -> Option<String> {
+    crate::feishu::standalone_control_text(
+        item,
+        bot,
+        item["msg_type"].as_str()?,
+        item["body"]["content"].as_str()?,
+    )
 }
 
 fn source<'a>(
