@@ -188,27 +188,34 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
     if matches!(
         compact.as_str(),
         "当前模式"
+            | "当前模式是什么"
             | "现在是什么模式"
             | "现在什么模式"
             | "当前是什么模式"
             | "目前是什么模式"
+            | "目前什么模式"
+            | "我在什么模式"
             | "是什么模式"
             | "什么模式"
             | "查看模式"
             | "查看当前模式"
             | "看下模式"
+            | "看下当前模式"
             | "看看模式"
+            | "看看当前模式"
             | "模式状态"
             | "whichmode"
             | "currentmode"
             | "whatmode"
+            | "whatmodeamiin"
             | "modestatus"
+            | "mode"
     ) {
         return Some(NlModeCommand::Status);
     }
 
     // 2. Explicit exit-Orca phrases -> Native
-    for exit_verb in ["退出", "关闭", "离开", "exit ", "leave "] {
+    for exit_verb in ["退出", "关闭", "关掉", "离开", "exit ", "leave "] {
         if let Some(rest) = strip_prefix_ci(&cleaned, exit_verb) {
             let rest_compact = rest.trim().to_ascii_lowercase().replace([' ', '\t'], "");
             if matches!(
@@ -259,7 +266,9 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         "改到",
         "改为",
         "改成",
+        "回",
         "switch back to ",
+        "go back to ",
         "switch to ",
         "change mode to ",
         "set mode to ",
@@ -267,25 +276,25 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         "back to ",
         "enter ",
     ];
-    const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给"];
+    const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给", "use "];
 
-    let mut matched_rest: Option<(&str, bool)> = None;
+    let mut matched_rest: Option<(&str, &str, bool)> = None;
     for verb in STRICT_SWITCH_VERBS {
         if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
-            matched_rest = Some((rest, true));
+            matched_rest = Some((*verb, rest, *verb != "回"));
             break;
         }
     }
     if matched_rest.is_none() {
         for verb in SOFT_USE_VERBS {
             if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
-                matched_rest = Some((rest, false));
+                matched_rest = Some((*verb, rest, false));
                 break;
             }
         }
     }
 
-    let (raw_target, allow_bot_selector) = matched_rest?;
+    let (matched_verb, raw_target, allow_bot_selector) = matched_rest?;
     let target_trimmed = raw_target
         .trim()
         .trim_start_matches("一下")
@@ -295,11 +304,20 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         return None;
     }
 
-    let target_compact = target_trimmed
+    let target_no_en_mode = strip_suffix_ci(target_trimmed, " mode")
+        .unwrap_or(target_trimmed)
+        .trim();
+    let target_compact = target_no_en_mode
         .to_ascii_lowercase()
         .replace([' ', '\t'], "");
 
-    // Native targets
+    // Native targets (bare "默认" is restricted to explicit mode-return verbs so "改成默认"/
+    // "换成默认"/"恢复默认"/"用默认" are never misread as switching out of orca-hub; bare "namo"
+    // is excluded because "namo" is a real project repo name in Orca).
+    let allow_bare_default = matches!(
+        matched_verb,
+        "切回" | "切换回" | "切到" | "切换到" | "回到" | "回"
+    );
     if matches!(
         target_compact.as_str(),
         "native"
@@ -309,13 +327,13 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             | "本地模式"
             | "普通模式"
             | "默认模式"
-            | "namo"
             | "namo模式"
             | "namo原生"
             | "namo原生模式"
             | "agent"
             | "agent模式"
-    ) {
+    ) || (allow_bare_default && target_compact == "默认")
+    {
         return Some(NlModeCommand::Switch {
             target: AgentMode::Native,
             bot_selector: None,
@@ -363,7 +381,7 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         });
     }
 
-    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切换到 orca 原生 PM"
+    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切到 orca 机器人 Master"
     if allow_bot_selector {
         for prefix in [
             "orca原生模式",
@@ -375,22 +393,22 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             "orca ",
         ] {
             if let Some(after) = strip_prefix_ci(target_trimmed, prefix) {
-                let bot = after
+                let mut raw_bot = after
                     .trim()
                     .trim_start_matches('的')
                     .trim_end_matches("模式")
                     .trim();
-                if !bot.is_empty()
-                    && bot.chars().count() <= 24
-                    && !bot.contains(char::is_whitespace)
-                    && !matches!(
-                        bot.to_ascii_lowercase().as_str(),
-                        "hub" | "控制台" | "中控" | "路由" | "项目" | "会话" | "session" | "bot"
-                    )
-                {
+                for noun_prefix in ["机器人", "角色", "bot ", "bot"] {
+                    if let Some(stripped) = strip_prefix_ci(raw_bot, noun_prefix) {
+                        raw_bot = stripped.trim();
+                        break;
+                    }
+                }
+                let bot: String = raw_bot.split_whitespace().collect::<Vec<_>>().join(" ");
+                if is_valid_nl_mode_bot_selector(&bot) {
                     return Some(NlModeCommand::Switch {
                         target: AgentMode::Orca,
-                        bot_selector: Some(bot.to_string()),
+                        bot_selector: Some(bot),
                     });
                 }
             }
@@ -400,11 +418,57 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
     None
 }
 
+fn is_valid_nl_mode_bot_selector(bot: &str) -> bool {
+    if bot.is_empty() || bot.chars().count() > 24 {
+        return false;
+    }
+    if bot.contains([
+        '，', ',', '。', '；', ';', '？', '?', '！', '!', ':', '：', '`', '/', '\\', '"', '\'',
+        '(', ')', '[', ']', '{', '}',
+    ]) {
+        return false;
+    }
+    let words: Vec<&str> = bot.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    let lower = bot.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "hub" | "控制台" | "中控" | "路由" | "项目" | "会话" | "session" | "bot" | "模式"
+    ) {
+        return false;
+    }
+    // Reject obvious clause verbs or English prepositions/conjunctions inside multi-word tails.
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "帮我", "跑一下", "看看", "测试", "一下", "什么", "怎么", "为什么",
+    ];
+    if FORBIDDEN_SUBSTRINGS.iter().any(|w| bot.contains(w)) {
+        return false;
+    }
+    if words.iter().any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "for" | "to" | "with" | "in" | "on" | "at" | "from" | "and" | "or" | "instead" | "the"
+        )
+    }) {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     const LEADING: &[&str] = &[
         "请帮我",
         "麻烦帮我",
+        "请问一下",
+        "请问下",
+        "请问",
+        "麻烦问一下",
+        "麻烦问下",
+        "想问一下",
+        "想问下",
         "帮我",
         "请给我",
         "给我",
@@ -449,36 +513,25 @@ pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
 }
 
 pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if prefix.is_ascii() {
-        let bytes = prefix.len();
-        if s.len() >= bytes
-            && s.is_char_boundary(bytes)
-            && s[..bytes].eq_ignore_ascii_case(prefix)
-        {
-            return Some(&s[bytes..]);
-        }
-        None
-    } else {
-        s.strip_prefix(prefix)
+    let bytes = prefix.len();
+    if s.len() >= bytes
+        && s.is_char_boundary(bytes)
+        && s[..bytes].eq_ignore_ascii_case(prefix)
+    {
+        return Some(&s[bytes..]);
     }
+    None
 }
 
 pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if suffix.is_ascii() {
-        let bytes = suffix.len();
-        if s.len() >= bytes
-            && s.is_char_boundary(s.len() - bytes)
-            && s[s.len() - bytes..].eq_ignore_ascii_case(suffix)
-        {
-            return Some(&s[..s.len() - bytes]);
-        }
-        None
-    } else {
-        s.strip_suffix(suffix)
+    let start = s.len().checked_sub(suffix.len())?;
+    if s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix) {
+        return Some(&s[..start]);
     }
+    None
 }
 
-fn strip_leading_feishu_mentions(mut s: &str) -> &str {
+pub(crate) fn strip_leading_feishu_mentions(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("@_user_") {
@@ -1091,10 +1144,36 @@ fn find_bot_by_selector<'a>(
     bots: &'a [OrcaBotSummary],
     selector: &str,
 ) -> Option<&'a OrcaBotSummary> {
-    let sel_lower = selector.to_lowercase();
-    bots.iter()
+    let normalized: String = selector
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sel_lower = normalized.to_lowercase();
+    if let Some(exact) = bots
+        .iter()
         .find(|b| b.id == selector)
-        .or_else(|| bots.iter().find(|b| b.name.to_lowercase() == sel_lower))
+        .or_else(|| {
+            bots.iter().find(|b| {
+                b.name
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+                    == sel_lower
+            })
+        })
+    {
+        return Some(exact);
+    }
+    let partial: Vec<&OrcaBotSummary> = bots
+        .iter()
+        .filter(|b| b.name.to_lowercase().contains(&sel_lower) || b.id.starts_with(selector))
+        .collect();
+    if partial.len() == 1 {
+        Some(partial[0])
+    } else {
+        None
+    }
 }
 
 fn select_existing_orca_bot(
@@ -2010,6 +2089,14 @@ pub async fn run_orca_bridge(
         };
         if let Err(e) = feishu_api.send_markdown_post(cid, &notice).await {
             warn!("failed to send Orca switch confirmation to Feishu: {e}");
+        } else if let Ok(store) = Store::open(&initial.db_path) {
+            let _ = store.record_message(
+                &format!("out_{}", Uuid::new_v4()),
+                cid,
+                &initial.config.agent.id,
+                "out",
+                &notice,
+            );
         }
     }
 
@@ -2178,22 +2265,23 @@ pub async fn run_orca_bridge(
                                     if let Err(e) = set_agent_mode_in_dir(&watch_dir, target) {
                                         warn!("failed to persist mode={target} to agent.toml: {e}");
                                     }
-                                    if let Some(cid) = chat_id.as_deref() {
-                                        let notice = match target {
-                                            AgentMode::OrcaHub => {
-                                                "🔄 正在切换到 `orca-hub` 路由控制台模式（支持 `/projects` `/sessions` `/bots` `/use` `/bot`）…"
-                                            }
-                                            _ => "🔄 正在切回 `native` 模式，Namo 原生引擎与卡片即将接管…",
-                                        };
-                                        let _ = current_api.send_markdown_post(cid, notice).await;
-                                    }
                                     break BridgeExit::SwitchMode {
                                         target,
                                         notify_chat_id: chat_id,
                                     };
                                 }
                                 InboundModeAction::Reply { chat_id, text } => {
-                                    let _ = current_api.send_markdown_post(&chat_id, &text).await;
+                                    if current_api.send_markdown_post(&chat_id, &text).await.is_ok()
+                                        && let Ok(store) = Store::open(&current_bundle.db_path)
+                                    {
+                                        let _ = store.record_message(
+                                            &format!("out_{}", Uuid::new_v4()),
+                                            &chat_id,
+                                            &current_bundle.config.agent.id,
+                                            "out",
+                                            &text,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3027,12 +3115,96 @@ user_data_path = "{}"
             })
         );
         assert_eq!(
+            parse_nl_mode_command("切到 orca Engineer Codex"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer Codex".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切换到 orca 原生 Engineer AGY"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer AGY".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 orca   Engineer   Codex"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer Codex".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("switch to orca Engineer AGY"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer AGY".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 orca 机器人 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 orca bot Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 Orca 原生 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 Orca 模式 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
             parse_nl_mode_command("switch to orca-hub"),
             Some(NlModeCommand::Switch {
                 target: AgentMode::OrcaHub,
                 bot_selector: None,
             })
         );
+        for (phrase, expected) in [
+            ("switch to native mode", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("switch to orca-hub mode", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("switch to orca mode", NlModeCommand::Switch { target: AgentMode::Orca, bot_selector: None }),
+            ("switch to hub mode", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("use native", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("use orca-hub", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("use orca", NlModeCommand::Switch { target: AgentMode::Orca, bot_selector: None }),
+            ("go back to native", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("回原生模式", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("回原生", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("切回默认", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("切到默认", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("关掉 orca 模式", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("what mode am i in", NlModeCommand::Status),
+            ("mode", NlModeCommand::Status),
+            ("当前模式是什么", NlModeCommand::Status),
+            ("目前什么模式", NlModeCommand::Status),
+            ("我在什么模式", NlModeCommand::Status),
+            ("看看当前模式", NlModeCommand::Status),
+            ("请问现在是什么模式？", NlModeCommand::Status),
+        ] {
+            assert_eq!(
+                parse_nl_mode_command(phrase),
+                Some(expected),
+                "mode command failed for `{phrase}`"
+            );
+        }
         assert_eq!(
             parse_nl_mode_command("现在是什么模式？"),
             Some(NlModeCommand::Status)
@@ -3048,7 +3220,31 @@ user_data_path = "{}"
 
         // False-positive guards
         assert_eq!(parse_nl_mode_command("用 orca 帮我跑一下测试"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca 帮我跑一下测试"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca foo for bar"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca one two three four"), None);
         assert_eq!(parse_nl_mode_command("帮我把主题切换到 dark 模式"), None);
+        assert_eq!(parse_nl_mode_command("改成默认"), None);
+        assert_eq!(parse_nl_mode_command("换成默认"), None);
+        assert_eq!(parse_nl_mode_command("恢复默认"), None);
+        assert_eq!(parse_nl_mode_command("用默认"), None);
+        assert_eq!(parse_nl_mode_command("使用默认"), None);
+        assert_eq!(parse_nl_mode_command("切到 namo"), None);
+        assert_eq!(parse_nl_mode_command("use namo"), None);
+        assert_eq!(
+            parse_nl_mode_command("恢复默认模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切回 namo 模式"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Native,
+                bot_selector: None,
+            })
+        );
         assert_eq!(
             parse_nl_mode_command("我觉得切换到 orca-hub 模式会更好，你怎么看？"),
             None
@@ -3057,5 +3253,44 @@ user_data_path = "{}"
             parse_feishu_mode_command("第一行讨论一下\n切回原生模式"),
             None
         );
+    }
+
+    #[test]
+    fn find_bot_by_selector_supports_multi_word_case_insensitive_and_unique_partial() {
+        let bots = vec![
+            OrcaBotSummary {
+                id: "bot_master".into(),
+                name: "Master".into(),
+                agent: Some("claude".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+            OrcaBotSummary {
+                id: "bot_codex".into(),
+                name: "Engineer Codex".into(),
+                agent: Some("codex".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+            OrcaBotSummary {
+                id: "bot_agy".into(),
+                name: "Engineer AGY".into(),
+                agent: Some("agy".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+        ];
+        assert_eq!(find_bot_by_selector(&bots, "master").unwrap().id, "bot_master");
+        assert_eq!(
+            find_bot_by_selector(&bots, "engineer codex").unwrap().id,
+            "bot_codex"
+        );
+        assert_eq!(
+            find_bot_by_selector(&bots, "Engineer  Codex").unwrap().id,
+            "bot_codex"
+        );
+        assert_eq!(find_bot_by_selector(&bots, "agy").unwrap().id, "bot_agy");
+        // Ambiguous partial match ("engineer" matches both Engineer Codex & Engineer AGY)
+        assert!(find_bot_by_selector(&bots, "engineer").is_none());
     }
 }

@@ -88,7 +88,17 @@ pub async fn run_up(
                             let msg = format!(
                                 "❌ 切换到 `orca` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
                             );
-                            let _ = api.send_markdown_post(cid, &msg).await;
+                            if api.send_markdown_post(cid, &msg).await.is_ok()
+                                && let Ok(store) = Store::open(&initial.db_path)
+                            {
+                                let _ = store.record_message(
+                                    &format!("out_{}", uuid::Uuid::new_v4()),
+                                    cid,
+                                    &initial.config.agent.id,
+                                    "out",
+                                    &msg,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -136,7 +146,17 @@ pub async fn run_up(
                             let msg = format!(
                                 "❌ 切换到 `orca-hub` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
                             );
-                            let _ = api.send_markdown_post(cid, &msg).await;
+                            if api.send_markdown_post(cid, &msg).await.is_ok()
+                                && let Ok(store) = Store::open(&initial.db_path)
+                            {
+                                let _ = store.record_message(
+                                    &format!("out_{}", uuid::Uuid::new_v4()),
+                                    cid,
+                                    &initial.config.agent.id,
+                                    "out",
+                                    &msg,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -242,6 +262,15 @@ async fn run_native_up(
         );
         if let Err(e) = api.send_markdown_post(cid, &notice).await {
             warn!("failed to send native mode confirmation to Feishu: {e}");
+        } else {
+            let agent_id = bundle_lock.read().await.config.agent.id.clone();
+            let _ = store.record_message(
+                &format!("out_{}", uuid::Uuid::new_v4()),
+                cid,
+                &agent_id,
+                "out",
+                &notice,
+            );
         }
     }
 
