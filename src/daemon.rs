@@ -11,6 +11,7 @@ use tracing::{error, info, warn};
 use crate::config::{AgentBundle, AgentMode, set_agent_mode_in_dir};
 use crate::db::Store;
 use crate::feishu::FeishuRuntime;
+use crate::feishu::ModeOrigin;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::ws::run_ws_loop;
 use crate::orca::{BridgeExit, run_orca_bridge};
@@ -22,7 +23,7 @@ enum NativeExit {
     Shutdown,
     SwitchMode {
         target: AgentMode,
-        origin_chat_id: Option<String>,
+        origin: Option<ModeOrigin>,
     },
 }
 
@@ -45,23 +46,28 @@ pub async fn run_up(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
 ) -> Result<()> {
-    let mut pending_notify_chat: Option<String> = None;
+    let mut pending_notify_chat: Option<ModeOrigin> = None;
     let mut rollback_mode: Option<AgentMode> = None;
+    let mut hub_change = None;
     loop {
         let initial = AgentBundle::load(agent_dir)?;
+        let change = hub_change.take();
         match initial.config.agent.mode {
             AgentMode::Orca => {
                 let origin = pending_notify_chat.take();
                 let prev_mode = rollback_mode.take().unwrap_or(AgentMode::Native);
-                match run_orca_bridge(agent_dir, creds_override, origin.clone(), &extra_allow_users)
-                    .await
+                match run_orca_bridge(
+                    agent_dir,
+                    creds_override,
+                    origin.as_ref(),
+                    &extra_allow_users,
+                    change.as_ref(),
+                )
+                .await
                 {
                     Ok(BridgeExit::Shutdown) => return Ok(()),
-                    Ok(BridgeExit::SwitchMode {
-                        target: _,
-                        notify_chat_id,
-                    }) => {
-                        pending_notify_chat = notify_chat_id;
+                    Ok(BridgeExit::SwitchMode { target: _, origin }) => {
+                        pending_notify_chat = origin;
                         rollback_mode = Some(AgentMode::Orca);
                         continue;
                     }
@@ -75,18 +81,23 @@ pub async fn run_up(
                         };
                         error!(
                             fallback = %fallback,
-                            "Orca handoff failed after Feishu `/mode orca`; rolling back: {e}"
+                            "Orca handoff failed after Feishu `/mode orca`; rolling back"
                         );
-                        if let Err(rb_err) = set_agent_mode_in_dir(&initial.dir, fallback) {
+                        let restored = match change {
+                            Some(change) => change.rollback(&initial.dir),
+                            None => set_agent_mode_in_dir(&initial.dir, fallback),
+                        };
+                        if let Err(rb_err) = restored {
                             error!("failed to revert agent.toml to mode={fallback}: {rb_err}");
                             return Err(e);
                         }
-                        if let (Some(cid), Ok(creds)) =
-                            (origin.as_deref(), initial.load_feishu_creds(creds_override))
-                        {
+                        if let (Some(cid), Ok(creds)) = (
+                            origin.as_ref().map(|o| o.chat_id.as_str()),
+                            initial.load_feishu_creds(creds_override),
+                        ) {
                             let api = FeishuApi::new(initial.feishu_api_host(), creds);
                             let msg = format!(
-                                "❌ 切换到 `orca` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
+                                "❌ 切换到 `orca` 模式失败，已自动回退到 `{fallback}` 模式。"
                             );
                             if api.send_markdown_post(cid, &msg).await.is_ok()
                                 && let Ok(store) = Store::open(&initial.db_path)
@@ -112,16 +123,18 @@ pub async fn run_up(
                     agent_dir,
                     creds_override,
                     extra_allow_users.clone(),
-                    origin.clone(),
+                    origin.as_ref().map(|o| o.chat_id.clone()),
                 )
                 .await
                 {
                     Ok(HubExit::Shutdown) => return Ok(()),
                     Ok(HubExit::SwitchMode {
                         target: _,
-                        origin_chat_id,
+                        origin,
+                        handoff,
                     }) => {
-                        pending_notify_chat = origin_chat_id;
+                        pending_notify_chat = origin;
+                        hub_change = handoff;
                         rollback_mode = Some(AgentMode::OrcaHub);
                         continue;
                     }
@@ -139,9 +152,10 @@ pub async fn run_up(
                             error!("failed to revert agent.toml to mode={fallback}: {rb_err}");
                             return Err(e);
                         }
-                        if let (Some(cid), Ok(creds)) =
-                            (origin.as_deref(), initial.load_feishu_creds(creds_override))
-                        {
+                        if let (Some(cid), Ok(creds)) = (
+                            origin.as_ref().map(|o| o.chat_id.as_str()),
+                            initial.load_feishu_creds(creds_override),
+                        ) {
                             let api = FeishuApi::new(initial.feishu_api_host(), creds);
                             let msg = format!(
                                 "❌ 切换到 `orca-hub` 模式失败，已自动回退到 `{fallback}` 模式：\n`{e}`"
@@ -164,7 +178,7 @@ pub async fn run_up(
                 }
             }
             AgentMode::Native => {
-                let notify_chat = pending_notify_chat.take();
+                let notify_chat = pending_notify_chat.take().map(|o| o.chat_id);
                 let _ = rollback_mode.take();
                 match run_native_up(
                     agent_dir,
@@ -175,11 +189,8 @@ pub async fn run_up(
                 .await?
                 {
                     NativeExit::Shutdown => return Ok(()),
-                    NativeExit::SwitchMode {
-                        target: _,
-                        origin_chat_id,
-                    } => {
-                        pending_notify_chat = origin_chat_id;
+                    NativeExit::SwitchMode { target: _, origin } => {
+                        pending_notify_chat = origin;
                         rollback_mode = Some(AgentMode::Native);
                         continue;
                     }
@@ -219,8 +230,8 @@ async fn run_native_up(
     );
 
     let (mode_switch_tx, mut mode_switch_rx) =
-        mpsc::unbounded_channel::<(AgentMode, Option<String>)>();
-    let pending_mode_origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        mpsc::unbounded_channel::<(AgentMode, Option<ModeOrigin>)>();
+    let pending_mode_origin: Arc<Mutex<Option<ModeOrigin>>> = Arc::new(Mutex::new(None));
 
     let bundle_lock = Arc::new(RwLock::new(initial));
     let api = FeishuApi::new(api_host.clone(), creds.clone());
@@ -294,7 +305,7 @@ async fn run_native_up(
         Some((target, origin_chat_id)) = mode_switch_rx.recv() => {
             let resolved_origin = origin_chat_id.or(pending_mode_origin.lock().await.take());
             info!(target = %target, "agent.toml switched mode; closing native Feishu WS before mode transition");
-            NativeExit::SwitchMode { target, origin_chat_id: resolved_origin }
+            NativeExit::SwitchMode { target, origin: resolved_origin }
         }
         _ = dispatch_task => {
             NativeExit::Shutdown
@@ -330,7 +341,7 @@ async fn sigterm_wait() {
 fn start_hot_reload_watcher(
     dir: std::path::PathBuf,
     bundle_lock: Arc<RwLock<AgentBundle>>,
-    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
+    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {

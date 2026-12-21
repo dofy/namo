@@ -42,6 +42,87 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
 }
 
+/// Preserve chat type across handoffs. A group must never receive a pairing code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeOrigin {
+    pub chat_id: String,
+    pub private: bool,
+}
+
+impl From<&InboundMessage> for ModeOrigin {
+    fn from(msg: &InboundMessage) -> Self {
+        Self {
+            chat_id: msg.chat_id.clone(),
+            private: msg.chat_type == "p2p",
+        }
+    }
+}
+
+/// Strict extraction for app-wide transitions. Do not flatten a rich quote or
+/// remove an arbitrary @mention as the ordinary conversation parser can do.
+pub(crate) fn standalone_control_text(
+    item: &Value,
+    bot: Option<&str>,
+    kind: &str,
+    raw: &str,
+) -> Option<String> {
+    if ["deleted", "updated"]
+        .iter()
+        .any(|key| item.get(*key).is_some_and(|v| v != false))
+        || ["parent_id", "root_id", "thread_id"]
+            .iter()
+            .any(|key| item.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+    {
+        return None;
+    }
+    let body: Value = serde_json::from_str(raw).ok()?;
+    let text = match kind {
+        "text" => body["text"].as_str()?,
+        "post" => {
+            let body = body
+                .get("zh_cn")
+                .or_else(|| body.get("en_us"))
+                .unwrap_or(&body);
+            // Only a single plain paragraph, never a flattened quote, link or code block.
+            let [line] = body["content"].as_array()?.as_slice() else {
+                return None;
+            };
+            let [span] = line.as_array()?.as_slice() else {
+                return None;
+            };
+            if body["title"].as_str().is_some_and(|t| !t.is_empty())
+                || span["tag"] != "text"
+                || span["style"].as_array().is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            span["text"].as_str()?
+        }
+        _ => return None,
+    }
+    .trim();
+    if text.is_empty() || text.contains(['\n', '\r', '`', '“', '”', '"', '「', '」', '?', '？'])
+    {
+        return None;
+    }
+    if text.starts_with("@_user_") || item["mentions"].as_array().is_some_and(|m| !m.is_empty()) {
+        let [mention] = item["mentions"].as_array()?.as_slice() else {
+            return None;
+        };
+        let key = mention["key"].as_str()?;
+        if !key.starts_with("@_user_")
+            || mention["id"]
+                .as_str()
+                .or_else(|| mention["id"]["open_id"].as_str())?
+                != bot?
+            || crate::orca::strip_leading_feishu_mentions(text) != text.strip_prefix(key)?.trim()
+        {
+            return None;
+        }
+    }
+    Some(text.to_owned())
+}
+
 enum SlashAction {
     ReplyOnly(String),
     SwitchMode {
@@ -62,8 +143,8 @@ pub struct FeishuRuntime {
     pub concurrency_sem: Arc<Semaphore>,
     pub engine_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub model_overrides: Arc<Mutex<HashMap<String, String>>>,
-    pub mode_switch_tx: Option<mpsc::UnboundedSender<(AgentMode, Option<String>)>>,
-    pub pending_mode_origin: Arc<Mutex<Option<String>>>,
+    pub mode_switch_tx: Option<mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>>,
+    pub pending_mode_origin: Arc<Mutex<Option<ModeOrigin>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub in_flight: Arc<AtomicUsize>,
     pub in_flight_notify: Arc<Notify>,
@@ -98,8 +179,8 @@ impl FeishuRuntime {
 
     pub fn with_mode_switch(
         mut self,
-        tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
-        pending_origin: Arc<Mutex<Option<String>>>,
+        tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+        pending_origin: Arc<Mutex<Option<ModeOrigin>>>,
     ) -> Self {
         self.mode_switch_tx = Some(tx);
         self.pending_mode_origin = pending_origin;
@@ -270,7 +351,7 @@ impl FeishuRuntime {
                     self.send_plain_reply(&msg, &reply).await?;
                     // 2. Record origin_chat_id in shared slot BEFORE persisting agent.toml so
                     //    even if the file watcher fires first, `origin_chat_id` is preserved.
-                    *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
+                    *self.pending_mode_origin.lock().await = Some(ModeOrigin::from(&msg));
                     if let Some(bid) = bot_id_to_save.as_deref()
                         && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
                     {
@@ -292,7 +373,7 @@ impl FeishuRuntime {
                         return Ok(());
                     }
                     if let Some(tx) = &self.mode_switch_tx {
-                        let _ = tx.send((target, Some(msg.chat_id.clone())));
+                        let _ = tx.send((target, Some(ModeOrigin::from(&msg))));
                     }
                 }
             }
@@ -769,7 +850,7 @@ impl FeishuRuntime {
                 Some(SlashAction::SwitchMode {
                     target: AgentMode::Orca,
                     reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
-                            （随时发送 `/mode orca-hub`、`/mode native` 或直接说「切回原生模式」即可切回）"
+                            （直连接管整个应用，原聊天可尝试 `/mode orca-hub` 或 `/mode native`，Orca 可能先给出模型回复。）"
                         .into(),
                     bot_id_to_save,
                 })

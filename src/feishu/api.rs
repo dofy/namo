@@ -30,6 +30,10 @@ impl FeishuApi {
         }
     }
 
+    pub(crate) fn app_id(&self) -> &str {
+        self.creds.app_id.trim()
+    }
+
     pub async fn tenant_token(&self) -> Result<String> {
         {
             let guard = self.token_cache.lock().await;

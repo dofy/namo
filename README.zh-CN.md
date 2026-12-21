@@ -38,7 +38,7 @@
 
 - **一个目录就是一个 Agent。** `agent.toml`、`agent.md` 和 `memory/` 定义全部行为。保存文件即热重载，飞书连接不断开。没有 Web UI。
 - **自带引擎。** 内置 `agy`、`claude`、`codex` 流式驱动。在 `~/.namo/providers.toml` 里可以接入任意 PTY 或单次 CLI（`opencode`、`gemini` 等）以及 OpenAI 兼容 HTTP 接口。
-- **一个机器人，三种运行模式。** 在飞书里（`/mode …` 或直接说）或 CLI 里（`namo mode …`）随时在 `native`、`orca-hub`、`orca` 之间切换，切换失败自动回退。
+- **一个机器人，三种运行模式。** 在飞书里用 `/mode …` 或在 CLI 里用 `namo mode …` 切换模式。直连时，飞书切回指令依赖消息历史权限。
 - **自适应飞书卡片。** CardKit 2.0 流式卡片跟随飞书浅色/深色模式，按内容自动调整宽度，把 Markdown 表格转成原生表格，支持按状态切换 PNG/GIF 头像。
 - **单进程。** `namo up` 在一个约 7.4 MB 的二进制里跑完纯 Rust 飞书长连接（`pbbp2`）、卡片流式渲染、附件下载、Unix IPC、热重载和持久化 `wait` / `cron` 触发器。
 - **并行编码 Agent。** `namo run` 单次调用任意引擎；`namo spawn --worktree` 在隔离的 Git worktree 里启动后台编码会话。
@@ -271,9 +271,9 @@ api_key_env = "GATEWAY_API_KEY"
 
 ## 飞书聊天指令
 
-聊天指令不消耗 token。Namo 在消息到达引擎或 Orca 会话之前处理它们。
+在 `native` 和 `orca-hub` 中，Namo 在投递给引擎或 Orca 会话前处理支持的指令。直连 `orca` 时，指令也可能进入模型并消耗 token。
 
-### 模式切换（所有模式）
+### 模式切换
 
 | 指令 | 自然语言示例 |
 |---|---|
@@ -282,7 +282,9 @@ api_key_env = "GATEWAY_API_KEY"
 | `/mode orca-hub` | 「切到 orca-hub」 |
 | `/mode orca [Bot名]` | 「切到 orca 模式」「切换到 orca Engineer」 |
 
-切换到 Orca 模式前，Namo 会检查本机 Orca 是否可用。切换失败时自动回退到原模式，并在聊天中报告错误。`orca` 模式下 Namo 会读取 Orca Bot 会话里的 `/mode`，因此随时可以切回。
+**只想给当前聊天换 Bot 时，请留在 Hub，用 `/bot Master`。** `/mode` 会影响整个实例。明确列在 `allow_users` 或启动参数 `--allow-user` 中的用户在 Hub 单独发送 `/mode orca` 或说「切到 orca 模式」时，会把整个飞书应用交给当前聊天选中的有效 Bot。显式指定的名称或 ID 优先。目标缺失、已暂停、已关闭或不唯一时保留 Hub。普通启动不继承聊天目标。
+
+Namo 将模式和 Bot ID 一起写入。交接报错时尝试恢复原配置。如果文件已被其他人改动，Namo 会停止回滚，保留外部修改。
 
 ### `native` 模式
 
@@ -314,7 +316,13 @@ api_key_env = "GATEWAY_API_KEY"
 
 ### `orca` 模式
 
-对话由 Orca 处理，使用 Orca 自己的指令和卡片。Namo 首次绑定新的 `app_id` 时，需要在与机器人的私聊中发送 `pair <code>` 确认归属。在飞书中用 `/mode orca` 切换时，Namo 会把配对码发到当前会话。
+Orca 独占飞书连接。**可能先收到 Orca 模型回复，再收到一次 Namo 回执。** Namo 无法拦截投递或判断 Orca 是否已回复。同一飞书消息 ID 只认领一次，发送结果不确定时不重发。普通对话、`/status` 和 `/help` 由 Orca 处理。
+
+- 原交接聊天中的已配对机主或明确授权用户可单独发送 `/mode` 查看状态、`/mode native` 切回原生或 `/mode orca-hub` 回到 Hub。要求 @ 的群聊需同时提及机器人。以目标模式的确认回执为准。
+- `/bot Master`、`/mode orca Master`、明确的自然语言换 Bot 请求只提示先进入 Hub，保留原绑定。讨论指令、引用、编辑、撤回和多行内容不触发切换。
+- Namo 需要 Orca 的新消息时间和飞书历史读取权限，只检查原聊天最近 20 条中的新消息（30 秒内），仅最新一条符合来源条件的消息能改变模式。没有可信交接记录、时间未更新或历史不可读时，使用本机 `namo mode orca-hub`。不会根据其他聊天或 Bot 的最后提问猜测指令。
+
+Namo 首次绑定新的 `app_id` 时，需要在与机器人的私聊中发送 `pair <code>` 确认归属。
 
 ## CLI 参考
 
