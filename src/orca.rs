@@ -188,27 +188,34 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
     if matches!(
         compact.as_str(),
         "当前模式"
+            | "当前模式是什么"
             | "现在是什么模式"
             | "现在什么模式"
             | "当前是什么模式"
             | "目前是什么模式"
+            | "目前什么模式"
+            | "我在什么模式"
             | "是什么模式"
             | "什么模式"
             | "查看模式"
             | "查看当前模式"
             | "看下模式"
+            | "看下当前模式"
             | "看看模式"
+            | "看看当前模式"
             | "模式状态"
             | "whichmode"
             | "currentmode"
             | "whatmode"
+            | "whatmodeamiin"
             | "modestatus"
+            | "mode"
     ) {
         return Some(NlModeCommand::Status);
     }
 
     // 2. Explicit exit-Orca phrases -> Native
-    for exit_verb in ["退出", "关闭", "离开", "exit ", "leave "] {
+    for exit_verb in ["退出", "关闭", "关掉", "离开", "exit ", "leave "] {
         if let Some(rest) = strip_prefix_ci(&cleaned, exit_verb) {
             let rest_compact = rest.trim().to_ascii_lowercase().replace([' ', '\t'], "");
             if matches!(
@@ -259,7 +266,9 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         "改到",
         "改为",
         "改成",
+        "回",
         "switch back to ",
+        "go back to ",
         "switch to ",
         "change mode to ",
         "set mode to ",
@@ -267,12 +276,12 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         "back to ",
         "enter ",
     ];
-    const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给"];
+    const SOFT_USE_VERBS: &[&str] = &["使用", "用", "交给", "use "];
 
     let mut matched_rest: Option<(&str, bool)> = None;
     for verb in STRICT_SWITCH_VERBS {
         if let Some(rest) = strip_prefix_ci(&cleaned, verb) {
-            matched_rest = Some((rest, true));
+            matched_rest = Some((rest, *verb != "回"));
             break;
         }
     }
@@ -295,7 +304,10 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         return None;
     }
 
-    let target_compact = target_trimmed
+    let target_no_en_mode = strip_suffix_ci(target_trimmed, " mode")
+        .unwrap_or(target_trimmed)
+        .trim();
+    let target_compact = target_no_en_mode
         .to_ascii_lowercase()
         .replace([' ', '\t'], "");
 
@@ -308,6 +320,7 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             | "原生模式"
             | "本地模式"
             | "普通模式"
+            | "默认"
             | "默认模式"
             | "namo"
             | "namo模式"
@@ -363,7 +376,7 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         });
     }
 
-    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切到 orca Engineer Codex"
+    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切到 orca 机器人 Master"
     if allow_bot_selector {
         for prefix in [
             "orca原生模式",
@@ -375,11 +388,17 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             "orca ",
         ] {
             if let Some(after) = strip_prefix_ci(target_trimmed, prefix) {
-                let raw_bot = after
+                let mut raw_bot = after
                     .trim()
                     .trim_start_matches('的')
                     .trim_end_matches("模式")
                     .trim();
+                for noun_prefix in ["机器人", "角色", "bot ", "bot"] {
+                    if let Some(stripped) = strip_prefix_ci(raw_bot, noun_prefix) {
+                        raw_bot = stripped.trim();
+                        break;
+                    }
+                }
                 let bot: String = raw_bot.split_whitespace().collect::<Vec<_>>().join(" ");
                 if is_valid_nl_mode_bot_selector(&bot) {
                     return Some(NlModeCommand::Switch {
@@ -438,6 +457,13 @@ pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
     const LEADING: &[&str] = &[
         "请帮我",
         "麻烦帮我",
+        "请问一下",
+        "请问下",
+        "请问",
+        "麻烦问一下",
+        "麻烦问下",
+        "想问一下",
+        "想问下",
         "帮我",
         "请给我",
         "给我",
@@ -3114,12 +3140,54 @@ user_data_path = "{}"
             })
         );
         assert_eq!(
+            parse_nl_mode_command("切到 orca 机器人 Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 orca bot Master"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Master".into()),
+            })
+        );
+        assert_eq!(
             parse_nl_mode_command("switch to orca-hub"),
             Some(NlModeCommand::Switch {
                 target: AgentMode::OrcaHub,
                 bot_selector: None,
             })
         );
+        for (phrase, expected) in [
+            ("switch to native mode", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("switch to orca-hub mode", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("switch to orca mode", NlModeCommand::Switch { target: AgentMode::Orca, bot_selector: None }),
+            ("switch to hub mode", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("use native", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("use orca-hub", NlModeCommand::Switch { target: AgentMode::OrcaHub, bot_selector: None }),
+            ("use orca", NlModeCommand::Switch { target: AgentMode::Orca, bot_selector: None }),
+            ("go back to native", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("回原生模式", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("回原生", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("切回默认", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("切到默认", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("关掉 orca 模式", NlModeCommand::Switch { target: AgentMode::Native, bot_selector: None }),
+            ("what mode am i in", NlModeCommand::Status),
+            ("mode", NlModeCommand::Status),
+            ("当前模式是什么", NlModeCommand::Status),
+            ("目前什么模式", NlModeCommand::Status),
+            ("我在什么模式", NlModeCommand::Status),
+            ("看看当前模式", NlModeCommand::Status),
+            ("请问现在是什么模式？", NlModeCommand::Status),
+        ] {
+            assert_eq!(
+                parse_nl_mode_command(phrase),
+                Some(expected),
+                "mode command failed for `{phrase}`"
+            );
+        }
         assert_eq!(
             parse_nl_mode_command("现在是什么模式？"),
             Some(NlModeCommand::Status)
