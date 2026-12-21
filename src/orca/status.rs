@@ -6,8 +6,8 @@ use super::{
 use crate::engine::status_name;
 use std::time::Duration;
 
-// Must stay below doctor::daemon_detail's PROBE_TIMEOUT so IPC still replies on a stalled RPC.
-const IPC_CATALOG_TIMEOUT: Duration = Duration::from_millis(1200);
+// Must stay below ui::print_welcome's 200ms Ping budget (and doctor::daemon_detail's PROBE_TIMEOUT).
+const IPC_CATALOG_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(super) enum BindingConfig {
@@ -45,6 +45,10 @@ fn resolve_bot_name(
     target_id: &str,
     fallback: Option<&str>,
 ) -> Option<String> {
+    let target_id = target_id.trim();
+    if target_id.is_empty() {
+        return None;
+    }
     if let Some(catalog) = bots {
         return catalog
             .iter()
@@ -375,6 +379,213 @@ mod tests {
         let cli_missing_cfg = binding.format_cli_status(Some(&bots[1..]));
         assert!(cli_missing_cfg.contains("configured=bot_missing "));
         assert!(cli_missing_cfg.contains("linked=Catalog Live (bot_live)"));
+
+        // Mismatch target ID with surrounding whitespace still resolves in catalog lookup.
+        binding.configured = BindingConfig::Mismatch {
+            id: "  bot_cfg  ".into(),
+            name: "unknown".into(),
+        };
+        let chat_trimmed = binding.format_chat_status(&app, Some(&bots));
+        assert!(chat_trimmed.contains("配置 Bot：Catalog Configured (bot_cfg)"));
+        assert!(chat_trimmed.contains("实际绑定：Catalog Live (bot_live)"));
+        let cli_trimmed = binding.format_cli_status(Some(&bots));
+        assert!(cli_trimmed.contains("configured=Catalog Configured (bot_cfg)"));
+        assert!(cli_trimmed.contains("linked=Catalog Live (bot_live)"));
+    }
+
+    #[tokio::test]
+    async fn ping_falls_back_within_200ms_caller_budget_when_catalog_stalls_and_updates_on_rename()
+    {
+        use crate::daemon::{IpcRequest, send_ipc};
+        use tokio::sync::oneshot;
+
+        let f = Fixture::new().await;
+        let creds = f.bundle.load_feishu_creds(None).unwrap();
+        *f.catalog.lock().unwrap() = json!({
+            "botsEnabled": true,
+            "bots": [{
+                "id": "bot_alpha",
+                "name": "Alpha Worker",
+                "larkApps": [{ "appId": creds.app_id }]
+            }]
+        });
+
+        let binding = HandoffBinding {
+            configured: BindingConfig::Matched,
+            bot_id: "bot_alpha".into(),
+            bot_name: "Alpha Worker".into(),
+            app_id: creds.app_id.clone(),
+            feishu_app_name: Some("Feishu App Display".into()),
+            region: "feishu".into(),
+            ws_state: "connected".into(),
+            pairing_code: None,
+            status: "connected".into(),
+        };
+
+        // 1. Healthy catalog succeeds within the 200ms `print_welcome` budget and separates names.
+        let listener = UnixListener::bind(&f.bundle.ipc_socket).unwrap();
+        let ipc_state = Arc::new(RwLock::new(OrcaIpcState::new(
+            binding.clone(),
+            Some(f.client.clone()),
+        )));
+        let (resp, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                send_ipc(&f.bundle.ipc_socket, &IpcRequest::Ping),
+            ),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_orca_ipc_conn(stream, ipc_state.clone())
+                    .await
+                    .unwrap();
+            }
+        );
+        let resp = resp.expect("healthy Ping exceeded 200ms budget").unwrap();
+        assert!(resp.ok);
+        assert!(resp.message.contains("configured=Alpha Worker (bot_alpha)"));
+        assert!(resp.message.contains("linked=Alpha Worker (bot_alpha)"));
+        assert!(resp.message.contains("feishu_app=Feishu App Display"));
+
+        // 2. Catalog rename is reflected in both `/status` and `Ping` without mutating `binding`.
+        *f.catalog.lock().unwrap() = json!({
+            "botsEnabled": true,
+            "bots": [{
+                "id": "bot_alpha",
+                "name": "Alpha Renamed",
+                "larkApps": [{ "appId": creds.app_id }]
+            }]
+        });
+        let app = lark_app(&creds.app_id, "bot_alpha", Some("Feishu App Display"));
+        let chat_renamed = binding.resolve_chat_status(&f.client, &app).await;
+        assert!(chat_renamed.contains("直连 Alpha Renamed"));
+        assert!(chat_renamed.contains("配置 Bot：Alpha Renamed (bot_alpha)"));
+        assert!(chat_renamed.contains("实际绑定：Alpha Renamed (bot_alpha)"));
+        assert!(chat_renamed.contains("飞书应用：Feishu App Display"));
+
+        let (resp_renamed, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                send_ipc(&f.bundle.ipc_socket, &IpcRequest::Ping),
+            ),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_orca_ipc_conn(stream, ipc_state.clone())
+                    .await
+                    .unwrap();
+            }
+        );
+        let resp_renamed = resp_renamed
+            .expect("renamed Ping exceeded 200ms budget")
+            .unwrap();
+        assert!(resp_renamed.ok);
+        assert!(
+            resp_renamed
+                .message
+                .contains("configured=Alpha Renamed (bot_alpha)")
+        );
+        assert!(
+            resp_renamed
+                .message
+                .contains("linked=Alpha Renamed (bot_alpha)")
+        );
+        assert!(
+            resp_renamed
+                .message
+                .contains("feishu_app=Feishu App Display")
+        );
+
+        // 3. Controllable unfinished `bots.list` still lets `Ping` reply within 200ms.
+        let stalled_dir = tempfile::tempdir().unwrap();
+        let stalled_sock = stalled_dir.path().join("stalled-ping.sock");
+        let stalled_listener = UnixListener::bind(&stalled_sock).unwrap();
+        std::fs::write(
+            stalled_dir.path().join("orca-runtime.json"),
+            serde_json::to_string(&json!({
+                "runtimeId": "stalled-ping-rt",
+                "pid": std::process::id(),
+                "transports": [{ "kind": "unix", "endpoint": stalled_sock.display().to_string() }],
+                "authToken": "tok-stalled-ping"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let stalled_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut release_rx = Some(release_rx);
+            loop {
+                tokio::select! {
+                    Ok((stream, _)) = stalled_listener.accept() => {
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line).await;
+                        held.push(reader);
+                    }
+                    _ = async {
+                        if let Some(rx) = release_rx.take() {
+                            let _ = rx.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => break,
+                }
+            }
+        });
+        let stalled_client = OrcaRpcClient::from_user_data_dir(stalled_dir.path()).unwrap();
+
+        let mismatch_binding = HandoffBinding {
+            configured: BindingConfig::Mismatch {
+                id: "bot_cfg".into(),
+                name: "unknown".into(),
+            },
+            bot_id: "bot_alpha".into(),
+            bot_name: "Alpha Worker".into(),
+            app_id: creds.app_id,
+            feishu_app_name: Some("Feishu App Display".into()),
+            region: "feishu".into(),
+            ws_state: "connected".into(),
+            pairing_code: None,
+            status: "connected".into(),
+        };
+        ipc_state.write().await.binding = mismatch_binding;
+        ipc_state.write().await.client = Some(stalled_client);
+
+        let (resp_stalled, server_res) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                send_ipc(&f.bundle.ipc_socket, &IpcRequest::Ping),
+            ),
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_orca_ipc_conn(stream, ipc_state).await
+            }
+        );
+        let _ = release_tx.send(());
+        stalled_server.abort();
+
+        let resp_stalled = resp_stalled
+            .expect("stalled catalog caused Ping to miss 200ms caller budget")
+            .unwrap();
+        server_res.unwrap();
+        assert!(resp_stalled.ok);
+        assert!(resp_stalled.message.contains("configured=bot_cfg "));
+        assert!(
+            resp_stalled
+                .message
+                .contains("linked=Alpha Worker (bot_alpha)")
+        );
+        assert!(
+            resp_stalled
+                .message
+                .contains("feishu_app=Feishu App Display")
+        );
+        assert!(!resp_stalled.message.contains("configured=Alpha Worker"));
+        assert!(
+            !resp_stalled
+                .message
+                .contains("configured=Feishu App Display")
+        );
+        assert!(!resp_stalled.message.contains("linked=Feishu App Display"));
     }
 
     #[tokio::test]
