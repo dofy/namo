@@ -41,7 +41,7 @@ use crate::triggers::{create_cron, create_wait, parse_human_duration};
     about = "Ultra-lean Rust local AI assistant runtime, open multi-engine harness & adaptive Feishu daemon"
 )]
 struct Cli {
-    /// State changes in an agent session require owner approval in Home Chat. Use a non-secret audit reason.
+    /// Home Chat approval reason for agent-run init, up, mode changes, service install/uninstall/restart or env set/unset. Never include secrets.
     #[arg(
         long, global = true, value_name = "REASON",
         num_args = 0..=1, default_missing_value = ""
@@ -904,8 +904,9 @@ async fn cmd_chat(
             ui::print_chat_info(
                 "Feishu direct mode forwards text to the bound agent, which may act on it. \
                  Send /mode orca-hub and wait for Hub before /bot. \
-                 Agent CLI changes require Home Chat approval and --owner-approved '<reason>'; \
-                 Namo records approvals and refusals in its log and namo.db.",
+                 Only init, up, mode <target> (including --bot), service install/uninstall/restart \
+                 and env set/unset require Home Chat approval and --owner-approved '<reason>' \
+                 in agent sessions. Namo records approvals and refusals in its log and namo.db.",
             );
             continue;
         }

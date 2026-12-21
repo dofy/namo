@@ -25,43 +25,85 @@ fn markers_require_either_stream_to_be_non_interactive() {
     assert!(!Guard::detect(None, false, false, |k| k == "TERM_PROGRAM").agent);
 }
 
+const GUARDED: &[&str] = &[
+    "init --yes",
+    "up --dir .",
+    "mode native --dir .",
+    "mode orca --bot Master --dir .",
+    "mode hub --dir .",
+    "service install --dir .",
+    "service uninstall --dir .",
+    "service restart --dir .",
+    "env set A=B --instance test",
+    "env unset A --instance test",
+];
+
+const UNGUARDED: &[&str] = &[
+    "",
+    "mode",
+    "doctor",
+    "version",
+    "service status",
+    "service logs",
+    "ls",
+    "attach id",
+    "diff id",
+    "env list",
+    "wait list",
+    "cron list",
+    "inbox --all",
+    "memory lint",
+    "recall",
+    "card preview",
+    "chat",
+    "run codex -- test",
+    "ask test",
+    "send --image image.png --reply-to om_test",
+    "card preview --send",
+    "card upload-image file",
+    "wait timer --in 2m --prompt test",
+    "wait gh-ci --pr 1 --prompt test",
+    "wait gh-run --run-id 1 --prompt test",
+    "wait http --url test --prompt test",
+    "wait file --path test --prompt test",
+    "wait cancel id",
+    "cron add @morning --prompt test",
+    "cron pause id",
+    "cron resume id",
+    "cron rm id",
+    "inbox --release id",
+    "spawn --worktree --prompt test",
+    "_spawn-worker id",
+    "steer id test",
+    "pr id",
+    "rm id",
+];
+
 #[test]
-fn every_mutation_requires_approval_only_in_agent_sessions() {
+fn new_subcommands_require_an_explicit_policy_review() {
+    fn visit(cmd: &clap::Command, prefix: &str) {
+        for child in cmd.get_subcommands() {
+            let path = format!("{prefix}{}", child.get_name());
+            if child.has_subcommands() {
+                visit(child, &format!("{path} "));
+                continue;
+            }
+            assert!(
+                GUARDED.iter().chain(UNGUARDED).any(|case| {
+                    case.strip_prefix(&path)
+                        .is_some_and(|s| s.is_empty() || s.starts_with(' '))
+                }),
+                "Classify `{path}`: guard all agent.toml, credential and master key writes"
+            );
+        }
+    }
+    visit(&Cli::command(), "");
+}
+
+#[test]
+fn control_plane_changes_require_approval_only_in_agent_sessions() {
     let home = tempfile::tempdir().unwrap();
-    for command in [
-        "init --yes",
-        "up --dir .",
-        "mode native --dir .",
-        "mode orca --bot Master --dir .",
-        "mode hub --dir .",
-        "service install --dir .",
-        "service uninstall --dir .",
-        "service restart --dir .",
-        "env set A=B --instance test",
-        "env unset A --instance test",
-        "chat --dir .",
-        "run codex -- test",
-        "ask test --dir .",
-        "send test --dir .",
-        "card preview --send --dir .",
-        "card upload-image file --dir .",
-        "wait timer --in 2m --prompt test --dir .",
-        "wait gh-ci --pr 1 --prompt test --dir .",
-        "wait gh-run --run-id 1 --prompt test --dir .",
-        "wait http --url test --prompt test --dir .",
-        "wait file --path test --prompt test --dir .",
-        "wait cancel id --dir .",
-        "cron add @morning --prompt test --dir .",
-        "cron pause id --dir .",
-        "cron resume id --dir .",
-        "cron rm id --dir .",
-        "inbox --release id --dir .",
-        "spawn --prompt test",
-        "_spawn-worker id",
-        "steer id test",
-        "pr id",
-        "rm id",
-    ] {
+    for command in GUARDED {
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         let matches = parse(&args);
         let path = Some(home.path().to_owned());
@@ -83,42 +125,35 @@ fn every_mutation_requires_approval_only_in_agent_sessions() {
 }
 
 #[test]
-fn inspections_neither_require_approval_nor_write_audits() {
+fn agent_tools_and_inspections_neither_require_approval_nor_write_audits() {
     let home = tempfile::tempdir().unwrap();
-    for command in [
-        "",
-        "mode",
-        "doctor",
-        "version",
-        "service status",
-        "service logs",
-        "ls",
-        "attach id",
-        "diff id",
-        "env list",
-        "wait list",
-        "cron list",
-        "inbox --all",
-        "memory lint",
-        "recall",
-        "card preview",
-    ] {
+    for command in UNGUARDED {
         let args: Vec<_> = command.split_ascii_whitespace().collect();
-        agent(home.path()).check(&parse(&args)).unwrap();
+        let matches = parse(&args);
+        agent(home.path()).check(&matches).unwrap();
+        Guard::detect(Some(home.path().into()), false, false, |k| {
+            k == "NAMO_CHAT_ID"
+        })
+        .check(&matches)
+        .unwrap();
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[test]
-fn prompt_text_is_not_approval_and_agent_changes_require_working_audit() {
+fn native_chat_marker_alone_blocks_rebinding() {
     let tmp = tempfile::tempdir().unwrap();
-    let prompt = parse(&["run", "codex", "--", "--owner-approved", "requested"]);
-    assert_eq!(
-        agent(tmp.path()).check(&prompt).unwrap_err().to_string(),
-        REFUSAL
-    );
+    let guard = Guard::detect(Some(tmp.path().into()), false, false, |k| {
+        k == "NAMO_CHAT_ID"
+    });
+    let mode = parse(&["mode", "orca", "--bot", "Master", "--dir", "."]);
+    assert_eq!(guard.check(&mode).unwrap_err().to_string(), REFUSAL);
+}
 
-    let approved = parse(&["spawn", "--prompt", "test", "--owner-approved", "requested"]);
+#[test]
+fn agent_control_changes_require_working_audit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let approved = parse(&["init", "--yes", "--owner-approved", "requested"]);
     let bad_home = tmp.path().join("not-a-directory");
     fs::write(&bad_home, "").unwrap();
     assert!(agent(&bad_home).check(&approved).is_err());
@@ -222,12 +257,9 @@ fn audit_does_not_copy_private_arguments_or_credentials_into_either_sink() {
         agent(home).check(&parse(&approved)).unwrap();
     }
     let args = [
-        "wait",
-        "http",
-        "--url",
+        "up",
+        "--feishu",
         "https://user:private-value@example.org",
-        "--prompt",
-        "private-value",
         "--dir",
         dir,
     ];

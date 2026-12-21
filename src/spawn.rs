@@ -101,8 +101,6 @@ fn create_spawn_in_home(
     let child = StdCommand::new(exe)
         .arg("_spawn-worker")
         .arg(&id)
-        // Detaching drops both TTYs. Carry the parent's decision, not its private reason.
-        .args(["--owner-approved", "Continuation of guarded namo spawn"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

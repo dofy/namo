@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 // Presence only. Orca exports ORCA_AGENT_SESSION_ID; ORCA_SESSION_ID is a
 // compatibility spelling. Do not treat general IDE or model settings as sessions.
 const MARKERS: &[&str] = &[
+    "NAMO_CHAT_ID",
     "ORCA_TERMINAL_HANDLE",
     "ORCA_AGENT_SESSION_ID",
     "ORCA_SESSION_ID",
@@ -110,7 +111,7 @@ impl Guard {
     }
 }
 
-// Only exempt inspections. New subcommands require approval by default.
+// Only guard control-plane writes. Native engines rely on the other CLI tools.
 fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches)> {
     let (name, mut args) = root.subcommand()?;
     let mut command = name.to_owned();
@@ -120,12 +121,10 @@ fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches)> {
         args = leaf;
     }
     match command.as_str() {
-        "doctor" | "version" | "service status" | "service logs" | "env list" | "wait list"
-        | "cron list" | "recall" | "memory lint" | "ls" | "attach" | "diff" => None,
-        "mode" if !args.contains_id("target") => None,
-        "inbox" if !args.contains_id("release") => None,
-        "card preview" if !args.get_flag("send") => None,
-        _ => Some((command, args)),
+        "init" | "up" | "service install" | "service uninstall" | "service restart" | "env set"
+        | "env unset" => Some((command, args)),
+        "mode" if args.contains_id("target") => Some((command, args)),
+        _ => None,
     }
 }
 
@@ -138,8 +137,7 @@ fn audit_arguments(args: &ArgMatches, secret: Option<&str>) -> Value {
             continue;
         }
         out[id] = match id {
-            "target" | "mode" | "phase" | "expect_status" | "yes" | "plain" | "draft"
-            | "worktree" | "send" | "card" | "bot" | "id" | "instance" | "dir" | "engine" => {
+            "target" | "mode" | "yes" | "plain" | "bot" | "id" | "instance" | "dir" | "engine" => {
                 let value = args
                     .get_raw(id)
                     .and_then(|mut v| v.next())
@@ -190,23 +188,14 @@ fn public_text(text: &str, secret: Option<&str>) -> String {
 // Resolve only the instance id. AgentBundle::load creates directories and
 // config diagnostics can contain source text; neither belongs on a refusal path.
 fn audit_instance(command: &str, args: &ArgMatches) -> Option<String> {
-    let id = match command {
-        "init" => args.get_one::<String>("id")?.clone(),
-        "run" => args.get_one::<String>("instance")?.clone(),
-        "spawn" | "_spawn-worker" | "steer" | "pr" | "rm" => return None,
-        _ => {
-            if let Ok(Some(id)) = args.try_get_one::<String>("instance") {
-                id.clone()
-            } else {
-                let dir = args
-                    .try_get_one::<PathBuf>("dir")
-                    .ok()?
-                    .map(PathBuf::as_path);
-                let raw =
-                    fs::read_to_string(resolve_agent_dir(dir).ok()?.join("agent.toml")).ok()?;
-                toml::from_str::<AgentConfig>(&raw).ok()?.agent.id
-            }
-        }
+    let id = if command == "init" {
+        args.get_one::<String>("id")?.clone()
+    } else if let Ok(Some(id)) = args.try_get_one::<String>("instance") {
+        id.clone()
+    } else {
+        let dir = args.get_one::<PathBuf>("dir").map(PathBuf::as_path);
+        let raw = fs::read_to_string(resolve_agent_dir(dir).ok()?.join("agent.toml")).ok()?;
+        toml::from_str::<AgentConfig>(&raw).ok()?.agent.id
     };
     (Path::new(&id).file_name()? == id.as_str()).then_some(id)
 }

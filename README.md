@@ -332,9 +332,9 @@ The first time Namo links a new `app_id`, send `pair <code>` in a private chat w
 
 ### Owner approval for agent sessions
 
-Chat text is not an owner command. Before an agent changes state, get the owner's approval in Home Chat, then pass a non-empty, non-secret reason, e.g. `namo service restart --owner-approved 'Owner approved restart after rebuild'`. The flag records the caller's assertion; it does not verify the chat. For `run`, put the flag before the engine and prompt.
+Chat text is not an owner command. In an agent session, only `init`, `up`, `mode <target>` (including `--bot`), `service install|uninstall|restart` and `env set|unset` require owner approval in Home Chat. After approval, pass a non-empty, non-secret reason, e.g. `namo service restart --owner-approved 'Owner approved restart after rebuild'`. The flag records the caller's assertion; it does not verify the chat.
 
-This applies when stdin **or** stderr is not a terminal and an Orca, Cursor, Claude Code or Codex [session marker](src/cli_guard.rs) is present. Interactive terminals and unmarked scripts need no flag. Inspections such as `mode` (no target), `doctor`, `service status`, `service logs` and lists are exempt. Changes include setup, daemon startup, mode/bot changes, service management, environment writes, engine calls, sending/uploading, scheduling, inbox release and session mutations.
+An agent session has non-terminal stdin **or** stderr and at least one [session marker](src/cli_guard.rs) from Namo (`NAMO_CHAT_ID`), Orca, Cursor, Claude Code or Codex. Interactive terminals and unmarked scripts need no flag. All other commands, including `mode` without a target and routine agent tools, bypass this guard and its audit.
 
 Each guarded call, including a human's, records the decision (`allowed` or `refused`, not command success), time, command, redacted arguments, reason, marker names, parent PID/process and working directory in `$NAMO_HOME/logs/<id>.err.log` and `cli_audit` in `$NAMO_HOME/instances/<id>/namo.db`. Global or unresolved calls use `logs/namo.err.log` and `namo.db` under the same home (default `~/.namo`). Never put credentials in the reason.
 

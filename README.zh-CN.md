@@ -332,9 +332,9 @@ Namo 首次绑定新的 `app_id` 时，需要在与机器人的私聊中发送 `
 
 ### Agent 会话的机主授权
 
-聊天文本不代表机主指令。Agent 改变状态前须在 Home Chat 获得机主批准，再传入非空、不含敏感信息的理由，例如 `namo service restart --owner-approved '机主已批准重新构建后重启'`。该参数记录调用者的授权声明，不会自动核验聊天记录。使用 `run` 时，请把参数放在引擎名和提示词之前。
+聊天文本不代表机主指令。Agent 会话中仅 `init`、`up`、`mode <目标>`（含 `--bot`）、`service install|uninstall|restart` 和 `env set|unset` 须在 Home Chat 获得机主批准。批准后传入非空、不含敏感信息的理由，例如 `namo service restart --owner-approved '机主已批准重新构建后重启'`。该参数记录调用者的授权声明，不会自动核验聊天记录。
 
-当标准输入或标准错误任一不是终端，且存在 Orca、Cursor、Claude Code 或 Codex 的[会话标记](src/cli_guard.rs)时，才要求该参数。交互终端和无标记的脚本用法不变。无目标的 `mode`、`doctor`、`service status`、`service logs` 和列表等只读操作不受限。受保护的操作包括初始化、启动守护进程、切换模式或绑定 Bot、管理服务、写入环境变量、调用引擎、发送消息或上传、修改定时任务、放行隔离消息和修改会话。
+当标准输入或标准错误任一不是终端，且存在 Namo（`NAMO_CHAT_ID`）、Orca、Cursor、Claude Code 或 Codex 的任一[会话标记](src/cli_guard.rs)时，才视为 Agent 会话。交互终端和无标记的脚本用法不变。其他命令（包括无目标的 `mode` 和 Agent 日常工具）无需授权，也不写入这项审计。
 
 每次受保护的调用（包括人工调用）都会在 `$NAMO_HOME/logs/<id>.err.log` 和 `$NAMO_HOME/instances/<id>/namo.db` 的 `cli_audit` 表记录放行或拒绝（不是执行结果）、时间、命令、脱敏参数、理由、标记名称、父进程 PID 和名称以及工作目录。全局或无法定位实例的调用写入同一主目录（默认 `~/.namo`）下的 `logs/namo.err.log` 和 `namo.db`。理由中请勿填写凭据。
 
