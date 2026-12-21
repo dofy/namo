@@ -3495,11 +3495,9 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
     let (matched_verb, after_raw, is_english_verb) =
         if let Some((v, rest)) = strip_any_prefix_ci_with_match(verb_head, ZH_SWITCH_VERBS) {
             (v, rest.trim(), false)
-        } else if let Some((v, rest)) = strip_any_prefix_ci_with_match(verb_head, EN_SWITCH_VERBS)
-        {
-            (v, rest.trim(), true)
         } else {
-            return None;
+            let (v, rest) = strip_any_prefix_ci_with_match(verb_head, EN_SWITCH_VERBS)?;
+            (v, rest.trim(), true)
         };
 
     let after_verb = if !is_english_verb {
@@ -3804,10 +3802,9 @@ fn parse_en_topic_prefixed_switch(head: &str, follow_up: Option<String>) -> Opti
         (r.trim_start(), SwitchTargetHint::PreferBot)
     } else if let Some(r) = strip_prefix_ci(s, "session ") {
         (r.trim_start(), SwitchTargetHint::PreferSession)
-    } else if let Some(r) = strip_any_prefix_ci(s, &["target ", "binding "]) {
-        (r.trim_start(), SwitchTargetHint::ExplicitAny)
     } else {
-        return None;
+        let r = strip_any_prefix_ci(s, &["target ", "binding "])?;
+        (r.trim_start(), SwitchTargetHint::ExplicitAny)
     };
 
     let target_raw = strip_prefix_ci(after_noun, "to ")
