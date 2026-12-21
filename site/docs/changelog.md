@@ -1,0 +1,51 @@
+# Changelog
+
+Full notes, assets, and checksums for each version are on [GitHub Releases](https://github.com/dofy/namo/releases). The current version is **v%NAMO_VERSION%**.
+
+## v2.0.7 {#v2-0-7}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.7)
+
+- Add the `orca` and `orca-hub` run modes with live `/mode` switching and automatic rollback.
+- Switch modes, sessions, and Orca bots in plain language, for example "switch to PM, how is the release going?".
+
+## v2.0.6 {#v2-0-6}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.6)
+
+- Upload images that a reply references to Feishu, for every engine.
+- Complete the reference for adaptive cards, avatars, and providers.
+
+## v2.0.5 {#v2-0-5}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.5)
+
+- Stream HTTP provider responses, and support gateways that reject `stream_options`.
+
+## v2.0.4 {#v2-0-4}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.4)
+
+- Adaptive card width, native Feishu tables, and flexible avatar layout.
+
+## v2.0.3 {#v2-0-3}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.3)
+
+- Welcome screen, guided `namo init`, and the interactive terminal chat UI.
+
+## v2.0.2 {#v2-0-2}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.2)
+
+- Transparent Feishu avatars, more robust card delivery, and cron in local time.
+
+## v2.0.1 {#v2-0-1}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.1)
+
+- First Homebrew release (`brew install dofy/tap/namo`), stable service `PATH`, and the release workflow.
+
+## Older versions
+
+The TypeScript and web UI line ended at [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0). See [all releases](https://github.com/dofy/namo/releases).
