@@ -87,6 +87,12 @@ enum Commands {
         allow_users: Vec<String>,
     },
 
+    /// Show the local daemon's status and direct Orca binding
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
     /// Show or switch the agent's runtime mode (native | orca | orca-hub)
     Mode {
         /// Target mode (omit to inspect current mode and Orca availability)
@@ -582,6 +588,11 @@ async fn dispatch(command: Commands) -> Result<()> {
             let d = resolve_agent_dir(dir.as_deref())?;
             daemon::run_up(&d, feishu.as_deref(), allow_users).await
         }
+        Commands::Status { dir } => {
+            let bundle = AgentBundle::load(&resolve_agent_dir(dir.as_deref())?)?;
+            println!("{}", doctor::daemon_status(&bundle).await);
+            Ok(())
+        }
         Commands::Mode { target, bot, dir } => {
             let d = resolve_agent_dir(dir.as_deref())?;
             let bundle = AgentBundle::load(&d)?;
@@ -867,7 +878,7 @@ async fn cmd_chat(
         let eng_label = resolved.name.clone();
         let h = tokio::spawn(async move { ui::render_terminal_turn(rx, display_name, eng_label).await });
         let summary = engine::run_turn(&resolved, req, tx).await?;
-        let printed = h.await.unwrap_or(false);
+        let (printed, _) = h.await.unwrap_or_default();
         if !printed && !summary.text.is_empty() {
             println!("{}", summary.text);
         }
@@ -885,6 +896,7 @@ async fn cmd_chat(
         effective_model.as_deref(),
     );
     let mut session_id: Option<String> = None;
+    let mut reported_model = None;
     let mut turns: usize = 0;
     let mut editor = ui::ChatEditor::new();
     loop {
@@ -916,8 +928,14 @@ async fn cmd_chat(
             continue;
         }
         if trimmed == "/status" {
+            let model = engine::model_status(
+                model_override,
+                bundle.config.agent.model.as_deref(),
+                resolved.model.as_deref(),
+                reported_model.as_deref(),
+            );
             ui::print_chat_info(&format!(
-                "engine={} · turns={} · workdir={}",
+                "engine={} · model={model} · turns={} · workdir={}",
                 resolved.name,
                 turns,
                 bundle.effective_workdir().display()
@@ -926,6 +944,7 @@ async fn cmd_chat(
         }
         if trimmed == "/reset" || trimmed == "/new" {
             session_id = None;
+            reported_model = None;
             turns = 0;
             ui::print_chat_info("Session cleared — next message starts a fresh conversation.");
             continue;
@@ -948,7 +967,10 @@ async fn cmd_chat(
         let h = tokio::spawn(async move { ui::render_terminal_turn(rx, display_name, eng_label).await });
         match engine::run_turn(&resolved, req, tx).await {
             Ok(summary) => {
-                let printed = h.await.unwrap_or(false);
+                let (printed, report) = h.await.unwrap_or_default();
+                if report.is_some() || summary.session_id != session_id {
+                    reported_model = report;
+                }
                 if !printed && !summary.text.is_empty() {
                     println!("{}", summary.text);
                 }
@@ -995,7 +1017,7 @@ async fn cmd_run(
     let eng_label = resolved.name.clone();
     let h = tokio::spawn(async move { ui::render_terminal_turn(rx, None, eng_label).await });
     let summary = engine::run_turn(&resolved, req, tx).await?;
-    let printed = h.await.unwrap_or(false);
+    let (printed, _) = h.await.unwrap_or_default();
     if !printed && !summary.text.is_empty() {
         println!("{}", summary.text);
     }

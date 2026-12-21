@@ -166,6 +166,7 @@ mod tests {
             None,
         );
         let target = HandoffBinding {
+            configured: super::super::BindingConfig::Matched,
             bot_id: "master".into(),
             bot_name: "Master".into(),
             app_id: f.api.app_id().into(),

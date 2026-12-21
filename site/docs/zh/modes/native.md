@@ -57,11 +57,13 @@ namo cron add "@morning" --prompt "发送每日站会摘要"
 
 | 指令 | 作用 |
 |---|---|
-| `/status` | 查看模式、引擎、会话轮数、卡片配置和工作目录。 |
+| `/status` | 查看模式、引擎、模型及来源、会话轮数、卡片配置和工作目录。 |
 | `/engine <name>` | 为当前会话切换引擎（`agy`、`claude`、`codex` 或自定义 provider）。 |
 | `/model <name\|default>` | 设置或恢复当前会话的模型。 |
 | `/reset`、`/new` | 清空当前会话上下文。 |
 | `/mode …` | 切换模式，见[切换模式](./#switch-modes)。 |
+
+模型依次取当前聊天的 `/model` 设置、`[agent].model`、引擎默认值（未提供名称时显示 `unknown`）。如果引擎在会话初始化时报告了实际模型，`/status` 优先显示它；与请求值不同时，两者都会显示。
 
 ## 在终端里使用
 

@@ -14,7 +14,8 @@ Namo runs one Feishu/Lark bot in one of three modes. All three use the same bot 
 | Access control | `[access]` allowlist and quarantine | `[access]` allowlist and quarantine | Orca pairing (`pair <code>`) |
 | `wait` / `cron` triggers | Yes | No | No |
 | `namo ask`, `namo inbox` | Yes | Yes | No |
-| Chat commands | `/status` `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca's own |
+| `/status` | Engine, model and source | Selected agent and model, or `unknown` | Configured and linked bots; any reload mismatch |
+| Other chat commands | `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca's own, plus verified `/mode` |
 
 ## Which mode to use
 
@@ -33,7 +34,7 @@ namo mode orca --bot PM         # hand the bot to one Orca bot and save [orca].b
 namo mode native
 ```
 
-From Feishu, with a command or plain language. Mode commands work in every mode and cost no tokens:
+From Feishu, with a command or plain language. Namo handles mode commands without tokens, but in direct mode Orca can still pass the message to the bot. [Switch to Hub before using `/bot`](./orca#direct-commands).
 
 | Command | Natural language examples |
 |---|---|
@@ -46,7 +47,7 @@ From Feishu, with a command or plain language. Mode commands work in every mode 
 
 ### Rollback {#rollback}
 
-Before it switches to an Orca mode, Namo checks that Orca is available. If the switch fails, Namo rolls back to the previous mode and reports the error in the chat. In `orca` mode, Namo still reads `/mode` from the Orca bot chat, so you can always switch back.
+Before switching to an Orca mode, Namo checks that Orca is available. If the switch fails, Namo tries to restore the previous mode. If a config reload fails to sync an existing direct connection, Namo keeps the live binding. Check `namo status` or `namo doctor`.
 
 ### How Namo finds Orca {#find-orca}
 

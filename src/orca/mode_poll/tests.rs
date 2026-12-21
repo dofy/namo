@@ -29,6 +29,7 @@ impl Case {
         let f = Fixture::new().await;
         let at = now_ms() - 5000;
         let binding = HandoffBinding {
+            configured: crate::orca::BindingConfig::Auto,
             bot_id: "old".into(),
             bot_name: "Engineer Codex".into(),
             app_id: f.api.app_id().into(),
@@ -74,6 +75,56 @@ impl Case {
         self.at += 10;
         self.app.last_inbound_message_at = Some(self.at);
     }
+}
+
+#[tokio::test]
+async fn reload_mismatch_is_visible_in_verified_chat_and_local_status_until_resynced() {
+    use crate::orca::handle_orca_ipc_conn;
+    use std::sync::Arc;
+    use tokio::net::UnixListener;
+    use tokio::sync::RwLock;
+
+    let mut c = Case::new().await;
+    let original = c.f.config();
+    let creds = c.f.bundle.load_feishu_creds(None).unwrap();
+    *c.f.apps.lock().unwrap() = json!([{
+        "appId":creds.app_id, "botId":"old", "botName":"Engineer Codex",
+        "region":"feishu", "wsState":"connected", "ownerOpenId":"owner"
+    }]);
+    let listener = UnixListener::bind(&c.f.bundle.ipc_socket).unwrap();
+    for (selector, mismatch) in [("master", true), ("old", false)] {
+        let raw = format!("{original}\nbot_id = \"{selector}\"\n");
+        fs::write(c.f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        c.f.bundle.config = toml::from_str(&raw).unwrap();
+        let ok = c.binding.reload(&c.f.client, &c.f.bundle, &creds, false).await;
+        assert_eq!(ok, !mismatch);
+        assert_eq!(c.binding.mismatched(), mismatch);
+        assert_eq!(c.binding.bot_id, "old");
+        assert_eq!(c.f.config(), raw);
+
+        let (cli, ()) = tokio::join!(crate::doctor::daemon_status(&c.f.bundle), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_orca_ipc_conn(stream, Arc::new(RwLock::new(c.binding.clone()))).await.unwrap();
+        });
+        assert!(cli.contains("linked=Engineer Codex (old)"));
+        assert_eq!(cli.contains("binding mismatch"), mismatch);
+        assert_eq!(cli.contains("re-run with the intended bot, or restore agent.toml"), mismatch);
+        assert_eq!(cli.contains("configured=Master (master)"), mismatch);
+        assert!(!cli.contains(&creds.app_secret));
+
+        c.run(item(selector, c.at, "/status")).await;
+        c.next();
+        let history = c.f.history.lock().unwrap();
+        let text = history.sent.last().unwrap()["content"].as_str().unwrap();
+        assert!(text.contains("实际绑定：Engineer Codex (old)"));
+        assert_eq!(text.contains("配置 Bot：Master (master)"), mismatch);
+        assert_eq!(text.contains("恢复 agent.toml"), mismatch);
+        assert!(!text.contains(&creds.app_secret));
+    }
+    assert_eq!(c.f.history.lock().unwrap().sent.len(), 2);
+    assert!(c.f.calls.lock().unwrap().iter().all(|(m, _)| {
+        matches!(m.as_str(), "bots.list" | "bots.lark.state")
+    }));
 }
 
 #[tokio::test]
@@ -224,7 +275,7 @@ async fn ignores_unproven_senders_chats_edits_replies_and_non_commands() {
         c.next();
     }
     for text in [
-        "/status",
+        "/status extra",
         "/help",
         "/bots",
         "/mode native please",

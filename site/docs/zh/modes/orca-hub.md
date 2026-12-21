@@ -35,7 +35,7 @@ launch = "serve"       # 没有运行中的 Orca 时：serve | desktop | none
 | `/bot <名称\|编号>` | 「切到 PM」「找 Engineer 聊」 | 在 Bot 的 Home Chat 中与它对话。 |
 | `/new <项目名\|编号> [agent]` | 「在 namo 新建会话」 | 在项目中新建 chat 会话并进入。 |
 | `/history [条数]`、`/h` | 「看看最近记录」 | 查看最近消息（默认 8 条，最多 30 条）。 |
-| `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态与当前目标。 |
+| `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态、当前会话或 Bot 的 Agent 和模型。未提供的字段显示 `unknown`，Bot 默认模型会单独标注。 |
 | `/mode …` | 「切回原生模式」 | 切换模式，见[切换模式](./#switch-modes)。 |
 
 ## 使用提示

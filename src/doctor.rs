@@ -34,6 +34,8 @@ pub struct AgentProbe {
     pub card_mode: String,
     pub card_theme: String,
     pub daemon_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_detail: Option<String>,
     pub feishu_ok: Option<bool>,
     pub feishu_bot_name: Option<String>,
     pub env_vars: usize,
@@ -98,6 +100,29 @@ fn probe_single_engine(name: &str, providers: &ProvidersFile) -> EngineProbe {
     probe
 }
 
+async fn daemon_detail(bundle: &AgentBundle) -> Option<String> {
+    tokio::time::timeout(
+        crate::orca::PROBE_TIMEOUT,
+        send_ipc(&bundle.ipc_socket, &IpcRequest::Ping),
+    )
+    .await
+    .ok()?
+    .ok()
+    .filter(|r| r.ok)
+    .map(|r| r.message)
+}
+
+pub async fn daemon_status(bundle: &AgentBundle) -> String {
+    let detail = daemon_detail(bundle).await;
+    let state = if detail.is_some() { "running" } else { "unreachable" };
+    let mut text = format!("mode: {}\ndaemon: {state}", bundle.config.agent.mode);
+    if let Some(detail) = detail.filter(|s| s != "pong") {
+        text.push('\n');
+        text.push_str(&detail);
+    }
+    text
+}
+
 pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
     let engines = probe_engines();
 
@@ -126,10 +151,7 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
     let agent = if let Ok(agent_dir) = resolve_agent_dir(dir)
         && let Ok(bundle) = AgentBundle::load(&agent_dir)
     {
-        let daemon_running = send_ipc(&bundle.ipc_socket, &IpcRequest::Ping)
-            .await
-            .map(|r| r.ok)
-            .unwrap_or(false);
+        let detail = daemon_detail(&bundle).await;
 
         let (feishu_ok, feishu_bot_name) = if let Ok(creds) = bundle.load_feishu_creds(None) {
             let api = FeishuApi::new(bundle.feishu_api_host(), creds);
@@ -180,7 +202,8 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             engine: bundle.config.agent.engine,
             card_mode,
             card_theme,
-            daemon_running,
+            daemon_running: detail.is_some(),
+            daemon_detail: detail.filter(|s| s != "pong"),
             feishu_ok,
             feishu_bot_name,
             env_vars,
@@ -238,6 +261,9 @@ pub async fn run_doctor(dir: Option<&Path>, as_json: bool) -> Result<()> {
             "  daemon:    {}",
             if a.daemon_running { "running" } else { "stopped" }
         );
+        if let Some(detail) = &a.daemon_detail {
+            println!("  {detail}");
+        }
         if let Some(ok) = a.feishu_ok {
             println!(
                 "  feishu:    {}{}",

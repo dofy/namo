@@ -57,11 +57,13 @@ These cost no tokens. Namo handles them before the engine sees the message.
 
 | Command | Action |
 |---|---|
-| `/status` | Show mode, engine, turn count, card settings, and working directory. |
+| `/status` | Show mode, engine, model and source, turn count, card settings, and working directory. |
 | `/engine <name>` | Use another engine for this chat (`agy`, `claude`, `codex`, or a provider). |
 | `/model <name\|default>` | Set or reset the model for this chat. |
 | `/reset`, `/new` | Clear the session for this chat. |
 | `/mode …` | Switch mode. See [Switch modes](./#switch-modes). |
+
+Namo uses this chat’s `/model` override first, then `[agent].model`, then the engine default (`unknown` if unnamed). If the engine reports a model when the session starts, `/status` shows it first. A different requested model stays visible alongside it.
 
 ## From the terminal
 

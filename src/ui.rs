@@ -162,7 +162,7 @@ pub async fn render_terminal_turn(
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     display_name: Option<String>,
     fallback_engine: String,
-) -> bool {
+) -> (bool, Option<String>) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
     let stderr_tty = io::stderr().is_terminal();
@@ -336,7 +336,7 @@ pub async fn render_terminal_turn(
         if stderr_tty {
             let label = summary
                 .model
-                .or(model_name)
+                .or_else(|| model_name.clone())
                 .unwrap_or(fallback_engine);
             let step_count = summary.steps.len().max(completed_steps);
             let mut meta = vec![
@@ -361,7 +361,7 @@ pub async fn render_terminal_turn(
         let _ = io::stdout().flush();
     }
 
-    printed_any_text
+    (printed_any_text, model_name)
 }
 
 /// Zero-dependency streaming Markdown code-block highlighter for TTY stdout.

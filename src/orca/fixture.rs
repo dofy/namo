@@ -58,7 +58,8 @@ impl Fixture {
             "local",
             calls.clone(),
             move |method, args| match method {
-                "bots.list" => bots.lock().unwrap().clone(),
+                "bots.list" | "agent.list" => bots.lock().unwrap().clone(),
+                "agent.read" => bots.lock().unwrap()["read"].clone(),
                 "bots.chats" => json!({"chats":[
                     {"id":format!("orca_session_id:home-{}",args["botId"].as_str().unwrap()),
                      "home":true,"closed":false,"lastAsked":"/mode native",

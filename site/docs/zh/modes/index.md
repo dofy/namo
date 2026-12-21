@@ -14,7 +14,8 @@ Namo 以三种模式之一运行同一个飞书/Lark 机器人，三种模式共
 | 访问控制 | `[access]` 白名单与隔离区 | `[access]` 白名单与隔离区 | Orca 配对（`pair <code>`） |
 | `wait` / `cron` 触发器 | 支持 | 不支持 | 不支持 |
 | `namo ask`、`namo inbox` | 支持 | 支持 | 不支持 |
-| 聊天指令 | `/status` `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca 自带 |
+| `/status` | 引擎、模型及来源 | 当前 Agent 和模型，缺失时显示 `unknown` | 配置与实际绑定的 Bot，重载同步失败时提示不一致 |
+| 其他聊天指令 | `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca 自带，另支持经授权的 `/mode` |
 
 ## 如何选择
 
@@ -33,7 +34,7 @@ namo mode orca --bot PM         # 移交给某个 Orca Bot，并保存 [orca].bo
 namo mode native
 ```
 
-在飞书中，用指令或自然语言。模式指令在所有模式下都可用，不消耗 token：
+在飞书中，用指令或自然语言。Namo 处理模式指令不消耗 token，但在直连模式中，Orca 仍可能把消息交给 Bot。[先切回 Hub，再发 `/bot`](./orca#direct-commands)。
 
 | 指令 | 自然语言示例 |
 |---|---|
@@ -46,7 +47,7 @@ namo mode native
 
 ### 自动回退 {#rollback}
 
-切换到 Orca 模式前，Namo 会检查本机 Orca 是否可用。切换失败时自动回退到原模式，并在聊天中报告错误。`orca` 模式下 Namo 仍会读取 Orca Bot 会话里的 `/mode`，因此随时可以切回。
+切换到 Orca 模式前，Namo 会检查本机 Orca 是否可用。切换失败时尝试恢复原模式。如果已经直连，重载配置后同步失败，Namo 会保留现有绑定。请用 `namo status` 或 `namo doctor` 查看。
 
 ### Namo 如何找到 Orca {#find-orca}
 

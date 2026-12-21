@@ -35,7 +35,7 @@ Or switch a running daemon: `namo mode orca-hub`, `/mode orca-hub` in Feishu, or
 | `/bot <name\|n>` | "switch to PM", "找 Engineer 聊" | Talk to an Orca bot in its Home Chat. |
 | `/new <project\|n> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
 | `/history [n]`, `/h` | "show history", "看看最近记录" | Show recent messages (default 8, max 30). |
-| `/status` | "当前在哪个会话" | Show mode, Orca status, and the selected target. |
+| `/status` | "当前在哪个会话" | Show mode, Orca status, the selected session or bot, its agent and model. Missing fields show `unknown`. A bot default is labeled separately. |
 | `/mode …` | "switch to native" | Switch mode. See [Switch modes](./#switch-modes). |
 
 ## Tips

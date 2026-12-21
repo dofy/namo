@@ -10,6 +10,7 @@ namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] \
           [--mode native|orca-hub|orca] [--allow-user <ou_xxx>]... [--yes]
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
 namo mode [native|orca-hub|orca] [--bot <name|id>] [--dir <dir>]
+namo status [--dir <dir>]               # local daemon and direct binding
 namo doctor [--dir <dir>] [--json]      # engines, CLI tools, Feishu auth, DB, daemon, Orca
 namo version
 ```
@@ -20,6 +21,7 @@ namo version
 | `namo init` | Guided setup for a new agent directory (default `~/namo-agents/namo`). Detects installed engines and the Feishu credentials. `--yes` accepts the detected defaults without prompts. |
 | `namo up` | Run the single-process daemon: Feishu WebSocket, CardKit 2.0 cards, hot-reload, IPC, and the `wait` / `cron` poller. |
 | `namo mode` | Show the mode and Orca availability, or switch mode. A running `namo up` switches live. |
+| `namo status` | Ask the local daemon for its status. In direct mode, compare the configured and linked bots and check for a failed reload. |
 | `namo doctor` | Check engines, CLI tools, Feishu credentials, the database, the daemon, and Orca. |
 | `namo version` | Print the version. |
 

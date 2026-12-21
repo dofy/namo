@@ -90,8 +90,8 @@ pub struct ToolStepInfo {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Init {
-        #[allow(dead_code)]
         session_id: Option<String>,
+        /// Only the engine's own response, never the requested model.
         model: Option<String>,
     },
     Thinking(String),
@@ -99,6 +99,41 @@ pub enum StreamEvent {
     ToolStep(ToolStepInfo),
     Done(TurnSummary),
     Error(String),
+}
+
+pub(crate) fn status_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.len() <= 256
+        && !value.contains(char::is_control)
+        && !value.contains(['?', '=', '`'])
+        && !value.contains("://")
+        && !value.starts_with("sk-")
+        && !value.to_ascii_lowercase().starts_with("bearer "))
+    .then_some(value)
+}
+
+pub fn model_status(
+    override_model: Option<&str>,
+    configured: Option<&str>,
+    default: Option<&str>,
+    reported: Option<&str>,
+) -> String {
+    let (requested, source) = if let Some(name) = override_model {
+        (name, "override")
+    } else if let Some(name) = configured {
+        (name, "config")
+    } else {
+        (default.unwrap_or("unknown"), "engine default")
+    };
+    let requested = status_name(requested).unwrap_or("unknown");
+    match reported.and_then(status_name) {
+        Some(actual) if actual != requested => {
+            format!("{actual} (reported by engine) · {requested} ({source})")
+        }
+        Some(actual) => format!("{actual} (reported by engine, {source})"),
+        None => format!("{requested} ({source})"),
+    }
 }
 
 pub fn resolve_engine(name: &str, providers: &ProvidersFile) -> Result<ResolvedEngine> {
