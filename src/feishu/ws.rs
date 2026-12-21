@@ -4,9 +4,11 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMsg};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
@@ -48,8 +50,6 @@ pub struct Frame {
 #[derive(Debug, Deserialize)]
 struct WsEndpointResp {
     code: i64,
-    #[serde(default)]
-    msg: String,
     data: Option<WsEndpointData>,
 }
 
@@ -90,76 +90,134 @@ struct FragmentBucket {
     created: Instant,
 }
 
-/// Only staged handoffs wait for a successful first handshake. Ordinary
-/// startup and subsequent reconnects retain the normal backoff loop.
+struct Connection {
+    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    cfg: ClientConfig,
+    service_id: i32,
+}
+
+// Never propagate endpoint URLs, response bodies or handshake errors to diagnostics.
+#[derive(Debug, PartialEq)]
+enum ConnectError {
+    Rejected,
+    Endpoint,
+    Handshake,
+    Timeout,
+}
+
+fn rejected(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && !matches!(status.as_u16(), 408 | 429)
+}
+
+/// The caller owns every attempt until a single socket is ready. Cancelling this
+/// future drops the in-flight network operation, with no detached receiver.
 pub async fn start_ws_loop(
     api_host: String,
     creds: FeishuCredentials,
     event_tx: mpsc::UnboundedSender<Value>,
-    staged: bool,
+    deadline: Option<Instant>,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let (ready, received) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(run_ws_loop(
-        api_host,
-        creds,
-        event_tx,
-        staged.then_some(ready),
-    ));
-    if staged
-        && !matches!(
-            tokio::time::timeout(Duration::from_secs(20), received).await,
-            Ok(Ok(()))
-        )
-    {
-        task.abort();
-        let _ = task.await;
-        bail!("Feishu WebSocket did not connect during mode transition");
-    }
-    Ok(task)
-}
-
-async fn run_ws_loop(
-    api_host: String,
-    creds: FeishuCredentials,
-    event_tx: mpsc::UnboundedSender<Value>,
-    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
-) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
-        .expect("reqwest client");
-    let mut backoff_secs = 2u64;
+        .context("Feishu WS HTTP client")?;
+    let first = if let Some(deadline) = deadline {
+        tokio::select! {
+            biased;
+            _ = event_tx.closed() => bail!("Feishu WS receiver stopped"),
+            result = first_connection(deadline, || connect(&http, &api_host, &creds, None)) => Some(result?),
+        }
+    } else {
+        None
+    };
+    Ok(tokio::spawn(async move {
+        tokio::select! {
+            _ = event_tx.closed() => {}
+            _ = run_ws_loop(http, api_host, creds, &event_tx, first) => {}
+        }
+    }))
+}
 
+async fn first_connection<T, F: Future<Output = Result<T, ConnectError>>>(
+    deadline: Instant,
+    mut connect: impl FnMut() -> F,
+) -> Result<T> {
+    let mut backoff = 1;
+    while Instant::now() < deadline {
+        let until = deadline.min(Instant::now() + Duration::from_secs(15));
+        // Timeout may poll a ready future first even after the deadline.
+        let reason = match timeout_at(until, connect()).await {
+            Ok(Ok(socket)) if Instant::now() < until => return Ok(socket),
+            Ok(Err(ConnectError::Rejected)) => bail!("Feishu WS transition rejected"),
+            Ok(Err(err)) => err,
+            _ => ConnectError::Timeout,
+        };
+        warn!(?reason, "staged Feishu WS connection unsuccessful");
+        sleep_until(deadline.min(Instant::now() + Duration::from_secs(backoff))).await;
+        backoff = (backoff * 2).min(4);
+    }
+    bail!("Feishu WS transition deadline reached")
+}
+
+async fn run_ws_loop(
+    http: reqwest::Client,
+    api_host: String,
+    creds: FeishuCredentials,
+    event_tx: &mpsc::UnboundedSender<Value>,
+    mut first: Option<Connection>,
+) {
+    let mut backoff_secs = 2u64;
     loop {
-        match pull_endpoint(&http, &api_host, &creds).await {
-            Ok((ws_url, cfg, service_id)) => {
-                backoff_secs = cfg.reconnect_interval.clamp(2, 30);
-                info!(service_id, "connecting to Feishu WebSocket long connection");
-                if let Err(e) =
-                    serve_connection(&ws_url, service_id, cfg, &event_tx, &mut ready).await
-                {
-                    warn!("Feishu WebSocket disconnected: {e}");
+        let result = match first.take() {
+            Some(socket) => Ok(socket),
+            None => connect(&http, &api_host, &creds, Some(&mut backoff_secs)).await,
+        };
+        match result {
+            Ok(socket) => {
+                backoff_secs = socket.cfg.reconnect_interval.clamp(2, 30);
+                if serve_connection(socket, event_tx).await.is_err() {
+                    warn!("Feishu WebSocket disconnected");
                 }
             }
-            Err(e) => {
-                error!("failed to fetch Feishu WS endpoint: {e}");
-            }
-        }
-        if ready.is_some() {
-            return;
+            Err(reason) => error!(?reason, "failed to connect Feishu WS"),
         }
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(60);
     }
 }
 
+async fn connect(
+    http: &reqwest::Client,
+    api_host: &str,
+    creds: &FeishuCredentials,
+    reconnect_secs: Option<&mut u64>,
+) -> Result<Connection, ConnectError> {
+    let (ws_url, cfg, service_id) = pull_endpoint(http, api_host, creds).await?;
+    if let Some(secs) = reconnect_secs {
+        *secs = cfg.reconnect_interval.clamp(2, 30);
+    }
+    info!("connecting to Feishu WebSocket long connection");
+    let (socket, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|err| match err {
+            WsError::Url(_) | WsError::HttpFormat(_) => ConnectError::Rejected,
+            WsError::Http(resp) if rejected(resp.status()) => ConnectError::Rejected,
+            _ => ConnectError::Handshake,
+        })?;
+    Ok(Connection {
+        socket,
+        cfg,
+        service_id,
+    })
+}
+
 async fn pull_endpoint(
     http: &reqwest::Client,
     api_host: &str,
     creds: &FeishuCredentials,
-) -> Result<(String, ClientConfig, i32)> {
+) -> Result<(String, ClientConfig, i32), ConnectError> {
     let url = format!("{}/callback/ws/endpoint", api_host.trim_end_matches('/'));
-    let resp: WsEndpointResp = http
+    let response = http
         .post(&url)
         .header("locale", "zh")
         .json(&json!({
@@ -167,14 +225,25 @@ async fn pull_endpoint(
             "AppSecret": creds.app_secret,
         }))
         .send()
-        .await?
-        .json()
-        .await?;
-    if resp.code != 0 {
-        bail!("ws/endpoint returned code={}: {}", resp.code, resp.msg);
+        .await
+        .map_err(|_| ConnectError::Endpoint)?;
+    if rejected(response.status()) {
+        return Err(ConnectError::Rejected);
     }
-    let data = resp.data.context("missing data in ws/endpoint response")?;
-    let parsed = Url::parse(&data.url)?;
+    let resp: WsEndpointResp = response
+        .error_for_status()
+        .map_err(|_| ConnectError::Endpoint)?
+        .json()
+        .await
+        .map_err(|_| ConnectError::Endpoint)?;
+    // Lark WS endpoint: system busy and internal error are retryable.
+    match resp.code {
+        0 => {}
+        1 | 1_000_040_343 => return Err(ConnectError::Endpoint),
+        _ => return Err(ConnectError::Rejected),
+    }
+    let data = resp.data.ok_or(ConnectError::Endpoint)?;
+    let parsed = Url::parse(&data.url).map_err(|_| ConnectError::Rejected)?;
     let service_id = parsed
         .query_pairs()
         .find(|(k, _)| k == "service_id")
@@ -184,20 +253,14 @@ async fn pull_endpoint(
 }
 
 async fn serve_connection(
-    ws_url: &str,
-    service_id: i32,
-    mut cfg: ClientConfig,
+    Connection {
+        socket: ws_stream,
+        service_id,
+        mut cfg,
+    }: Connection,
     event_tx: &mpsc::UnboundedSender<Value>,
-    ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .context("WS handshake failed")?;
-    info!(service_id, "Feishu WebSocket connected");
-    if let Some(ready) = ready.take() {
-        let _ = ready.send(());
-    }
-
+    info!("Feishu WebSocket connected");
     let (mut sink, mut stream) = ws_stream.split();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(cfg.ping_interval.max(15)));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -325,6 +388,91 @@ async fn serve_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn staged_attempts_share_one_deadline_and_drop_before_retry() {
+        for succeed in [true, false] {
+            let start = Instant::now();
+            let mut times = vec![];
+            let lock = tokio::sync::Mutex::new(());
+            let result = first_connection(start + Duration::from_secs(60), || {
+                times.push(start.elapsed().as_secs());
+                let i = times.len();
+                let exclusive = lock.try_lock().expect("overlapping attempts");
+                async move {
+                    if i == 1 {
+                        return Err(ConnectError::Endpoint);
+                    }
+                    if succeed && i == 3 {
+                        tokio::time::sleep(Duration::from_secs(7)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                    }
+                    Ok(exclusive)
+                }
+            })
+            .await;
+            if succeed {
+                assert!(result.is_ok());
+                assert_eq!(times, [0, 1, 18]);
+                assert_eq!(start.elapsed().as_secs(), 25);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(times, [0, 1, 18, 37, 56]);
+                assert_eq!(start.elapsed().as_secs(), 60);
+            }
+            drop(result);
+            assert!(lock.try_lock().is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_and_late_handshakes_cannot_start_a_receiver() {
+        let start = Instant::now();
+        let rejected = first_connection(start + Duration::from_secs(60), || async {
+            Err::<(), _>(ConnectError::Rejected)
+        })
+        .await;
+        assert!(rejected.is_err());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let late = first_connection(start + Duration::from_secs(5), || async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await;
+        assert!(late.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_staged_start_drops_the_in_flight_socket() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let start = start_ws_loop(
+            format!("http://{}", listener.local_addr().unwrap()),
+            FeishuCredentials {
+                app_id: "local".into(),
+                app_secret: "test".into(),
+                verification_token: None,
+            },
+            tx,
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        tokio::pin!(start);
+        timeout(Duration::from_secs(3), async {
+            let mut stream = tokio::select! {
+                result = listener.accept() => result.unwrap().0,
+                _ = &mut start => panic!("unexpected startup"),
+            };
+            drop(rx);
+            assert!(start.await.is_err());
+            stream.read_to_end(&mut vec![]).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn roundtrips_pbbp2_frame() {

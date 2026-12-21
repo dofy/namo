@@ -25,6 +25,7 @@ use crate::feishu::api::FeishuApi;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod mode_poll;
+mod receipt;
 pub(crate) use mode_poll::{authorized as mode_authorized, send_notice as send_mode_notice};
 
 const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
@@ -2129,75 +2130,23 @@ pub async fn run_orca_bridge(
     );
 
     let mut binding = sync_target(&managed.client, &initial, &creds, false, change).await?;
-    // Give Orca's Lark WebSocket up to ~3s to finish the initial `connecting -> connected`
-    // handshake so both IPC Ping and the Feishu switch confirmation report `connected`.
-    if binding.ws_state == "connecting" && binding.pairing_code.is_none() {
-        let ws_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < ws_deadline {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if let Ok(apps) = fetch_orca_lark_apps(&managed.client).await
-                && let Some(app) = mode_poll::bound_app(&apps, &binding)
-                && app.ws_state != "connecting"
-            {
-                binding.ws_state = app.ws_state.clone();
-                break;
-            }
-        }
+    // connectManual accepts the handoff. Only a subsequent state sample can
+    // confirm its live socket, including when the RPC claimed immediate success.
+    if origin.is_some() && binding.ws_state == "connected" {
+        binding.ws_state = "connecting".into();
     }
     // Some connectors finish asynchronously. Commit a staged explicit Hub
     // selection once, after the verified app reports a successful connection.
     let mut pending_sync = change;
-    let mut confirm_target = |bound: &HandoffBinding| {
-        if bound.ws_state == "connected"
-            && let Some(change) = pending_sync.take()
-            && (change.bot_id != bound.bot_id
-                || change.verify(agent_dir, &bound.app_id).is_err()
-                || change.sync_hub_active_target_to_bot().is_err())
-        {
-            warn!("could not confirm Hub target after handoff; keeping existing selection");
-        }
-    };
-    confirm_target(&binding);
     log_handoff_binding(&binding);
     let mut mode_poll = mode_poll::ModePoll::open(&initial, &binding, origin);
     let mut recovery = mode_poll::Recovery::default();
-    if let Some(poll) = mode_poll.as_mut() {
-        poll.prime(&feishu_api).await;
-    }
-
-    if let Some(origin) = origin {
+    let mut receipt = if let Some(origin) = origin {
         origin.commit();
-        let cid = &origin.chat_id;
-        let notice = if binding.pairing_code.is_some() && !origin.private {
-            "Orca 直连尚需确认归属。请在本机 Orca 查看配对码，在私聊中完成配对。".to_owned()
-        } else if let Some(code) = &binding.pairing_code {
-            format!(
-                "✅ 已切换至 `orca` 模式（Bot：`{}`）。\n\
-                 ⚠️ 首次绑定需要在私聊发送：`pair {code}` 完成 Orca 归属确认。\n\
-                 （直连接管整个飞书应用，原聊天可尝试 `/mode native` 或 `/mode orca-hub`，消息也可能送达模型）",
-                binding.bot_name
-            )
-        } else if binding.ws_state != "connected" {
-            format!(
-                "Orca 直连尚未就绪（Bot：`{}`，WS：`{}`）。请在本机检查连接。",
-                binding.bot_name, binding.ws_state
-            )
-        } else {
-            format!(
-                "✅ 已切换至 `orca` 模式（Bot：`{}`，WS：`{}`），当前由 Orca 接管飞书会话。\n\
-                 （直连接管整个飞书应用，原聊天可尝试 `/mode native` 或 `/mode orca-hub`，消息也可能送达模型）",
-                binding.bot_name, binding.ws_state
-            )
-        };
-        mode_poll::send_notice(
-            &feishu_api,
-            &initial,
-            cid,
-            &notice,
-            binding.pairing_code.is_some(),
-        )
-        .await;
-    }
+        receipt::Receipt::start(origin, &initial, &feishu_api, &binding, creds_override)
+    } else {
+        receipt::Receipt::default()
+    };
 
     let state = Arc::new(RwLock::new(binding.clone()));
     let ipc_sock_c = ipc_socket.clone();
@@ -2220,7 +2169,15 @@ pub async fn run_orca_bridge(
     // Orca alone owns the WebSocket. A local activity signal gates bounded REST checks.
     let mut fast_tick = tokio::time::interval(Duration::from_secs(2));
     fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    fast_tick.tick().await; // consume immediate tick
+    // Prime history before processing commands. A failed baseline is retried by
+    // ModePoll, never interpreted as an empty history.
+    if let Some(poll) = mode_poll.as_mut() {
+        if receipt.pending() {
+            let _ = tokio::time::timeout(PROBE_TIMEOUT, poll.prime(&current_api)).await;
+        } else {
+            poll.prime(&current_api).await;
+        }
+    }
 
     let exit_reason = loop {
         tokio::select! {
@@ -2250,6 +2207,15 @@ pub async fn run_orca_bridge(
                                 let creds_changed = new_creds.app_id != current_creds.app_id
                                     || new_creds.app_secret != current_creds.app_secret
                                     || reloaded.feishu_region() != current_bundle.feishu_region();
+                                // A duplicate file notification must not start a second
+                                // connectManual while this exact handoff is still pending.
+                                if receipt.pending() && !creds_changed
+                                    && origin.is_some_and(|o| o.verify(&reloaded, creds_override).is_ok())
+                                {
+                                    continue;
+                                }
+                                receipt.replace();
+                                pending_sync = None;
                                 if new_creds.app_id != current_creds.app_id
                                     && current_bundle.config.orca.disconnect_on_stop
                                 {
@@ -2296,7 +2262,13 @@ pub async fn run_orca_bridge(
             }
             _ = fast_tick.tick() => {
                 // 1. Lightweight local socket poll for inbound Feishu `/mode` commands & WS state.
-                let lark_apps_res = fetch_orca_lark_apps(&managed.client).await;
+                let probe = fetch_orca_lark_apps(&managed.client);
+                let lark_apps_res = if receipt.pending() {
+                    tokio::time::timeout(PROBE_TIMEOUT, probe).await
+                        .context("Orca state probe timed out").and_then(|r| r)
+                } else {
+                    probe.await
+                };
                 if let Ok(apps) = &lark_apps_res
                     && let Some(app) = mode_poll::bound_app(apps, &binding)
                 {
@@ -2311,7 +2283,15 @@ pub async fn run_orca_bridge(
                         binding.ws_state = app.ws_state.clone();
                         *state.write().await = binding.clone();
                     }
-                    confirm_target(&binding);
+                    if app.ws_state == "connected" && app.pairing_code.is_none()
+                        && let Some(change) = pending_sync.take()
+                        && (change.bot_id != binding.bot_id
+                            || change.verify(agent_dir, &binding.app_id).is_err()
+                            || change.sync_hub_active_target_to_bot().is_err())
+                    {
+                        warn!("could not confirm Hub target after handoff; keeping existing selection");
+                    }
+                    receipt.observe(Some(apps));
                     if binding.pairing_code.is_some() && app.owner_open_id.is_some() {
                         let _ = managed
                             .client
@@ -2345,6 +2325,8 @@ pub async fn run_orca_bridge(
                     {
                         break exit;
                     }
+                } else {
+                    receipt.observe(None);
                 }
 
                 if last_health_check.elapsed() < Duration::from_secs(health_secs) {
@@ -2357,6 +2339,8 @@ pub async fn run_orca_bridge(
                     && let Ok(Some(status)) = child.try_wait()
                 {
                     warn!("Namo-managed `orca serve` exited ({status}); attempting to re-attach or restart");
+                    receipt.replace();
+                    pending_sync = None;
                     managed.managed_child = None;
                     match ensure_orca_runtime(&current_bundle.config.orca).await {
                         Ok(next) => {
@@ -2385,10 +2369,18 @@ pub async fn run_orca_bridge(
                 if lark_apps_res.is_err()
                     && let Some(reattached) = try_attach_running(&current_bundle.config.orca).await
                 {
+                    if receipt.pending()
+                        && reattached.metadata.runtime_id == managed.client.metadata.runtime_id
+                    {
+                        // A missed state probe alone must not restart the same handoff.
+                        continue;
+                    }
                     info!(
                         pid = reattached.metadata.pid,
                         "re-attached to restarted Orca runtime"
                     );
+                    receipt.replace();
+                    pending_sync = None;
                     managed.client = reattached;
                     if let Ok(updated) = sync_feishu_handoff(
                         &managed.client,
@@ -2407,6 +2399,9 @@ pub async fn run_orca_bridge(
         }
     };
 
+    receipt
+        .finish(matches!(exit_reason, BridgeExit::Shutdown))
+        .await;
     ipc_task.abort();
     let result = mode_poll::finish(
         &managed.client,
