@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod binding;
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -736,6 +738,14 @@ CREATE TABLE IF NOT EXISTS orca_mode_origin (
     bot_id TEXT NOT NULL,
     chat_id TEXT NOT NULL,
     private INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS running_binding (
+    instance TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    bot_id TEXT,
+    observed_at TEXT NOT NULL,
+    audit_id INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

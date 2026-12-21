@@ -15,6 +15,7 @@ pub(crate) struct History {
     pub fail_read: bool,
     pub fail_send: bool,
     pub sent: Vec<Value>,
+    pub send_paths: Vec<String>,
 }
 
 pub(crate) struct Fixture {
@@ -121,6 +122,7 @@ impl Fixture {
                             }
                         }
                     } else {
+                        state.send_paths.push(path.clone());
                         state.sent.push(serde_json::from_slice(&body).unwrap());
                         if state.fail_send {
                             json!({"code":1})

@@ -25,6 +25,7 @@ use crate::feishu::api::FeishuApi;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod mode_poll;
+pub(crate) mod owner_alert;
 mod receipt;
 mod status;
 use status::BindingConfig;
@@ -2136,7 +2137,7 @@ pub async fn run_orca_bridge(
     origin: Option<&ModeOrigin>,
     extra_allow_users: &[String],
     change: Option<&crate::orca_hub::HandoffChange>,
-) -> Result<BridgeExit> {
+) -> Result<(BridgeExit, Option<owner_alert::DepartingOwner>)> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
     let creds_path = initial.feishu_creds_path(creds_override)?;
@@ -2178,6 +2179,7 @@ pub async fn run_orca_bridge(
     } else {
         receipt::Receipt::default()
     };
+    owner_alert::observe(&initial, &feishu_api, Some(&managed.client), None);
 
     let state = Arc::new(RwLock::new(binding.clone()));
     let ipc_sock_c = ipc_socket.clone();
@@ -2257,6 +2259,7 @@ pub async fn run_orca_bridge(
                                     // honor access revocations and the new on-disk bot selector.
                                     current_bundle.config.access = reloaded.config.access;
                                     current_bundle.config.orca.bot_id = reloaded.config.orca.bot_id;
+                                    owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None);
                                     continue;
                                 }
                                 if binding.app_id != previous.app_id
@@ -2283,6 +2286,7 @@ pub async fn run_orca_bridge(
                                 health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
                                 last_ws_state = binding.ws_state.clone();
                                 log_handoff_binding(&binding);
+                                owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None);
                             }
                             Err(e) => warn!("hot-reload skipped (invalid Feishu credentials): {e}"),
                         }
@@ -2437,6 +2441,11 @@ pub async fn run_orca_bridge(
         .finish(matches!(exit_reason, BridgeExit::Shutdown))
         .await;
     ipc_task.abort();
+    let owner = if matches!(exit_reason, BridgeExit::SwitchMode { .. }) {
+        owner_alert::before_disconnect(&managed.client, &current_bundle, &binding).await
+    } else {
+        None
+    };
     let result = mode_poll::finish(
         &managed.client,
         &binding,
@@ -2447,7 +2456,7 @@ pub async fn run_orca_bridge(
     .await;
     managed.stop_managed_child().await;
     let _ = fs::remove_file(&ipc_socket);
-    result
+    result.map(|exit| (exit, owner))
 }
 
 fn log_handoff_binding(b: &HandoffBinding) {

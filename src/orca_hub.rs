@@ -25,7 +25,7 @@ use crate::orca::{
     BotTargetResolution, NlModeCommand, OrcaAgentRow, OrcaProject, OrcaReadEntry, OrcaRpcClient,
     OrcaWorktree, check_orca_readiness, ensure_orca_runtime, fetch_orca_bots,
     format_bot_selection_help, launch_orca_chat_in_worktree, list_orca_agents, list_orca_bot_chats,
-    list_orca_projects, list_orca_worktrees, parse_nl_mode_command, preview_orca_bot_target,
+    list_orca_projects, list_orca_worktrees, owner_alert, parse_nl_mode_command, preview_orca_bot_target,
     read_orca_agent_session, send_orca_agent_message, strip_leading_feishu_mentions,
     strip_nl_wrappers, strip_orca_session_prefix, strip_prefix_ci, strip_suffix_ci,
     try_attach_running, wait_orca_agent_request,
@@ -186,6 +186,7 @@ pub async fn run_orca_hub(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
     switched_notify_chat: Option<&ModeOrigin>,
+    owner: Option<owner_alert::DepartingOwner>,
 ) -> Result<HubExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -274,7 +275,8 @@ pub async fn run_orca_hub(
     }
 
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to native / orca)
-    let _watcher = start_hub_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
+    owner_alert::observe(&*bundle_lock.read().await, &api, Some(&managed.client), owner);
+    let _watcher = start_hub_watcher(watch_dir, runtime.clone());
 
     // 2. Unix domain socket IPC server (`namo status`, `namo doctor`, `namo ask`, `namo inbox --release`)
     let rt_ipc = runtime.clone();
@@ -5174,8 +5176,7 @@ fn parse_zh_or_ascii_index(s: &str) -> Option<usize> {
 
 fn start_hub_watcher(
     dir: PathBuf,
-    bundle_lock: Arc<RwLock<AgentBundle>>,
-    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+    runtime: Arc<OrcaHubRuntime>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -5202,10 +5203,11 @@ fn start_hub_watcher(
             match AgentBundle::load(&dir) {
                 Ok(reloaded) => {
                     if reloaded.config.agent.mode != AgentMode::OrcaHub {
-                        let _ = mode_switch_tx.send((reloaded.config.agent.mode, None));
+                        let _ = runtime.mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
-                    *bundle_lock.write().await = reloaded;
+                    owner_alert::observe(&reloaded, &runtime.api, Some(&runtime.orca_client().await), None);
+                    *runtime.bundle.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml in orca-hub mode");
                 }
                 Err(e) => warn!("hot-reload skipped in orca-hub (invalid config): {e}"),

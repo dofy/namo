@@ -45,6 +45,12 @@ namo mode native
 
 在 `agent.toml` 中，`mode` 也接受别名 `agent`（即 `native`）和 `hub`（即 `orca-hub`）。
 
+### 机主提醒 {#owner-alerts}
+
+启动或重载时，Namo 对比实例 `namo.db` 保存的上次运行配置和当前的 `[agent].mode`、`[orca].bot_id`。首次运行只记录，配置不变的重启不发消息。发生变化时，应用向已配对机主发一条飞书私信，列出实例、时间、变更前后的模式和 Bot 名称及 ID。
+
+匹配到已放行的 CLI 审计记录时，只附命令名和父进程名，不附参数或授权理由；否则显示 `no matching change record`。无法确认机主或发送失败时，Namo 记录错误，继续运行，不重发。
+
 ### 自动回退 {#rollback}
 
 切换到 Orca 模式前，Namo 会检查本机 Orca 是否可用。切换失败时尝试恢复原模式。如果已经直连，重载配置后同步失败，Namo 会保留现有绑定。请用 `namo status` 或 `namo doctor` 查看。

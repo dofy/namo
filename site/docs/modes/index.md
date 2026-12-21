@@ -45,6 +45,12 @@ From Feishu, with a command or plain language. Namo handles mode commands withou
 
 `mode` also accepts the aliases `agent` (for `native`) and `hub` (for `orca-hub`) in `agent.toml`.
 
+### Owner alerts {#owner-alerts}
+
+On startup and reload, Namo compares `[agent].mode` and `[orca].bot_id` with the last running configuration in the instance’s `namo.db`. The first run sets a baseline. An unchanged restart sends nothing. A change sends one Feishu DM to the app’s paired owner with the instance, time, and old and new modes and bot names and IDs.
+
+A matching allowed CLI audit entry adds the command and parent process name, never arguments or the approval reason. Otherwise the message says `no matching change record`. If Namo cannot verify the owner or confirm delivery, it logs an error and keeps running without resending.
+
 ### Rollback {#rollback}
 
 Before switching to an Orca mode, Namo checks that Orca is available. If the switch fails, Namo tries to restore the previous mode. If a config reload fails to sync an existing direct connection, Namo keeps the live binding. Check `namo status` or `namo doctor`.
