@@ -33,13 +33,15 @@ Or switch a running daemon: `namo mode orca-hub`, `/mode orca-hub` in Feishu, or
 | `/bots`, `/b` | "list bots", "有哪些 bot" | List Orca bots. |
 | `/use <n\|session_id>` | "switch to session 3", "切到第五个会话" | Select a session and preview its context. |
 | `/bot <name\|n>` | "switch to PM", "找 Engineer 聊" | Talk to an Orca bot in its Home Chat. |
-| `/new <project> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
+| `/new <project\|n> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
 | `/history [n]`, `/h` | "show history", "看看最近记录" | Show recent messages (default 8, max 30). |
 | `/status` | "当前在哪个会话" | Show mode, Orca status, and the selected target. |
 | `/mode …` | "switch to native" | Switch mode. See [Switch modes](./#switch-modes). |
 
 ## Tips
 
+- **Numbers start at 1.** `/bot 2`, `/use 2` and `/new 2` use the numbers from `/bots`, `/sessions` and `/projects`, respectively. “Switch to 2” uses the last bot or session list shown in this chat, including any filter. For zero, an out-of-range number or an empty list, Hub replies once without switching or forwarding the message.
+- **Choose a bot by name.** If “switch to Engineer” matches several bots, Hub gives a command for each match, such as `/bot Engineer Freefall` or `/bot Engineer AGY`. It uses bot IDs for duplicate names and never renumbers the matches.
 - **Switch and ask in one message.** "switch to PM, how is the release going?" selects the bot and sends the question.
 - Orca can send messages only to `chat` sessions. For a terminal session, use `/new <project>` to open a chat session.
 - Natural-language routing accepts only short single-line messages without URLs or code, so normal conversation is not intercepted.

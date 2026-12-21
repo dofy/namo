@@ -217,7 +217,7 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."   # 未设置 avatar_error 时使用
 # avatar_error = "img_v3_..."
-# avatar_size = 56                # 基础宽度 px（24..=200）
+# avatar_size = 56                # 基础宽度（24 到 200 像素）
 # avatar_width = 112              # 宽图的显式宽度（compact 卡片上限 120px）
 # avatar_height = 56              # 显式高度（强制固定裁剪框）
 # avatar_scale = "fit"            # fit（不裁剪）| crop
@@ -309,10 +309,12 @@ Orca 接受直连交接后，Namo 最多等 180 秒，只有应用、区域和�
 | `/bots`、`/b` | 「有哪些 bot」 | 查看 Orca Bot。 |
 | `/use <编号\|session_id>` | 「切到第五个会话」「进入 Inkflit」 | 切换会话并预览上下文。 |
 | `/bot <名称\|编号>` | 「切到 PM」「找 Engineer 聊」 | 在 Bot 的 Home Chat 中与它对话。 |
-| `/new <项目> [agent]` | 「在 namo 新建会话」 | 在项目中新建 chat 会话并进入。 |
+| `/new <项目名\|编号> [agent]` | 「在 namo 新建会话」 | 在项目中新建 chat 会话并进入。 |
 | `/history [条数]`、`/h` | 「看看最近记录」 | 查看最近消息（默认 8 条，最多 30 条）。 |
 | `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态与当前目标。 |
 
+- **编号从 1 开始。** `/bot 2`、`/use 2` 和 `/new 2` 分别使用 `/bots`、`/sessions` 和 `/projects` 的编号。「切到 2」按本聊天最近列出的 Bot 或会话选择，保留筛选条件。编号为 0、越界或列表为空时，Hub 只回复一条提示，不切换、不转发。
+- **按名称选择 Bot。** 如果「切到 Engineer」匹配到多个 Bot，Hub 会为每个候选给出可直接发送的命令，例如 `/bot Engineer Freefall`、`/bot Engineer AGY`。重名时使用 Bot ID，不给候选单独编号。
 - **一句话切换并发问。** 「切到 PM，帮我看下进度」会先切到该 Bot，再把问题发过去。
 - 选定目标后，普通消息会发给该 Orca 会话或 Bot。回复以 Namo 卡片流式返回，并与 `Orca.app` 同步。
 - Orca 只能向 `chat` 会话发消息。遇到终端型会话时，用 `/new <项目>` 新开 chat 会话。
