@@ -8,7 +8,7 @@ npm ci
 npm run dev           # convert images, then start the dev server
 npm run build         # convert images, then build to docs/.vitepress/dist
 npm run check:links   # check internal links, images, and anchors in the build
-npm run deploy        # manual wrangler deploy; normally not needed
+npm run deploy        # manual wrangler deploy; pushes to main deploy automatically
 ```
 
 - English pages live in `docs/`, Simplified Chinese in `docs/zh/` with the same file names. Change both together.
