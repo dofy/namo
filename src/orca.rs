@@ -363,7 +363,7 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
         });
     }
 
-    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切换到 orca 原生 PM"
+    // Orca 1:1 with explicit bot selector: e.g. "切到 orca Engineer" / "切到 orca Engineer Codex"
     if allow_bot_selector {
         for prefix in [
             "orca原生模式",
@@ -375,22 +375,16 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
             "orca ",
         ] {
             if let Some(after) = strip_prefix_ci(target_trimmed, prefix) {
-                let bot = after
+                let raw_bot = after
                     .trim()
                     .trim_start_matches('的')
                     .trim_end_matches("模式")
                     .trim();
-                if !bot.is_empty()
-                    && bot.chars().count() <= 24
-                    && !bot.contains(char::is_whitespace)
-                    && !matches!(
-                        bot.to_ascii_lowercase().as_str(),
-                        "hub" | "控制台" | "中控" | "路由" | "项目" | "会话" | "session" | "bot"
-                    )
-                {
+                let bot: String = raw_bot.split_whitespace().collect::<Vec<_>>().join(" ");
+                if is_valid_nl_mode_bot_selector(&bot) {
                     return Some(NlModeCommand::Switch {
                         target: AgentMode::Orca,
-                        bot_selector: Some(bot.to_string()),
+                        bot_selector: Some(bot),
                     });
                 }
             }
@@ -398,6 +392,45 @@ pub fn parse_nl_mode_command(raw: &str) -> Option<NlModeCommand> {
     }
 
     None
+}
+
+fn is_valid_nl_mode_bot_selector(bot: &str) -> bool {
+    if bot.is_empty() || bot.chars().count() > 24 {
+        return false;
+    }
+    if bot.contains([
+        '，', ',', '。', '；', ';', '？', '?', '！', '!', ':', '：', '`', '/', '\\', '"', '\'',
+        '(', ')', '[', ']', '{', '}',
+    ]) {
+        return false;
+    }
+    let words: Vec<&str> = bot.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    let lower = bot.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "hub" | "控制台" | "中控" | "路由" | "项目" | "会话" | "session" | "bot" | "模式"
+    ) {
+        return false;
+    }
+    // Reject obvious clause verbs or English prepositions/conjunctions inside multi-word tails.
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "帮我", "跑一下", "看看", "测试", "一下", "什么", "怎么", "为什么",
+    ];
+    if FORBIDDEN_SUBSTRINGS.iter().any(|w| bot.contains(w)) {
+        return false;
+    }
+    if words.iter().any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "for" | "to" | "with" | "in" | "on" | "at" | "from" | "and" | "or" | "instead" | "the"
+        )
+    }) {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn strip_nl_wrappers(raw: &str) -> String {
@@ -478,7 +511,7 @@ pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     }
 }
 
-fn strip_leading_feishu_mentions(mut s: &str) -> &str {
+pub(crate) fn strip_leading_feishu_mentions(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("@_user_") {
@@ -1091,10 +1124,36 @@ fn find_bot_by_selector<'a>(
     bots: &'a [OrcaBotSummary],
     selector: &str,
 ) -> Option<&'a OrcaBotSummary> {
-    let sel_lower = selector.to_lowercase();
-    bots.iter()
+    let normalized: String = selector
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sel_lower = normalized.to_lowercase();
+    if let Some(exact) = bots
+        .iter()
         .find(|b| b.id == selector)
-        .or_else(|| bots.iter().find(|b| b.name.to_lowercase() == sel_lower))
+        .or_else(|| {
+            bots.iter().find(|b| {
+                b.name
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+                    == sel_lower
+            })
+        })
+    {
+        return Some(exact);
+    }
+    let partial: Vec<&OrcaBotSummary> = bots
+        .iter()
+        .filter(|b| b.name.to_lowercase().contains(&sel_lower) || b.id.starts_with(selector))
+        .collect();
+    if partial.len() == 1 {
+        Some(partial[0])
+    } else {
+        None
+    }
 }
 
 fn select_existing_orca_bot(
@@ -3027,6 +3086,34 @@ user_data_path = "{}"
             })
         );
         assert_eq!(
+            parse_nl_mode_command("切到 orca Engineer Codex"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer Codex".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切换到 orca 原生 Engineer AGY"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer AGY".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("切到 orca   Engineer   Codex"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer Codex".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_mode_command("switch to orca Engineer AGY"),
+            Some(NlModeCommand::Switch {
+                target: AgentMode::Orca,
+                bot_selector: Some("Engineer AGY".into()),
+            })
+        );
+        assert_eq!(
             parse_nl_mode_command("switch to orca-hub"),
             Some(NlModeCommand::Switch {
                 target: AgentMode::OrcaHub,
@@ -3048,6 +3135,9 @@ user_data_path = "{}"
 
         // False-positive guards
         assert_eq!(parse_nl_mode_command("用 orca 帮我跑一下测试"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca 帮我跑一下测试"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca foo for bar"), None);
+        assert_eq!(parse_nl_mode_command("切到 orca one two three four"), None);
         assert_eq!(parse_nl_mode_command("帮我把主题切换到 dark 模式"), None);
         assert_eq!(
             parse_nl_mode_command("我觉得切换到 orca-hub 模式会更好，你怎么看？"),
@@ -3057,5 +3147,44 @@ user_data_path = "{}"
             parse_feishu_mode_command("第一行讨论一下\n切回原生模式"),
             None
         );
+    }
+
+    #[test]
+    fn find_bot_by_selector_supports_multi_word_case_insensitive_and_unique_partial() {
+        let bots = vec![
+            OrcaBotSummary {
+                id: "bot_master".into(),
+                name: "Master".into(),
+                agent: Some("claude".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+            OrcaBotSummary {
+                id: "bot_codex".into(),
+                name: "Engineer Codex".into(),
+                agent: Some("codex".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+            OrcaBotSummary {
+                id: "bot_agy".into(),
+                name: "Engineer AGY".into(),
+                agent: Some("agy".into()),
+                paused: false,
+                lark_apps: vec![],
+            },
+        ];
+        assert_eq!(find_bot_by_selector(&bots, "master").unwrap().id, "bot_master");
+        assert_eq!(
+            find_bot_by_selector(&bots, "engineer codex").unwrap().id,
+            "bot_codex"
+        );
+        assert_eq!(
+            find_bot_by_selector(&bots, "Engineer  Codex").unwrap().id,
+            "bot_codex"
+        );
+        assert_eq!(find_bot_by_selector(&bots, "agy").unwrap().id, "bot_agy");
+        // Ambiguous partial match ("engineer" matches both Engineer Codex & Engineer AGY)
+        assert!(find_bot_by_selector(&bots, "engineer").is_none());
     }
 }

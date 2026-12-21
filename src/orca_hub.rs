@@ -29,9 +29,9 @@ use crate::orca::{
     OrcaWorktree, check_orca_readiness, ensure_orca_runtime, fetch_orca_bots,
     format_bot_selection_help, launch_orca_chat_in_worktree, list_orca_agents,
     list_orca_bot_chats, list_orca_projects, list_orca_worktrees, parse_nl_mode_command,
-    preview_orca_bot_target, read_orca_agent_session, send_orca_agent_message, strip_nl_wrappers,
-    strip_orca_session_prefix, strip_prefix_ci, strip_suffix_ci, try_attach_running,
-    wait_orca_agent_request,
+    preview_orca_bot_target, read_orca_agent_session, send_orca_agent_message,
+    strip_leading_feishu_mentions, strip_nl_wrappers, strip_orca_session_prefix, strip_prefix_ci,
+    strip_suffix_ci, try_attach_running, wait_orca_agent_request,
 };
 
 const HUB_SESSION_ENGINE: &str = "orca-hub";
@@ -109,6 +109,11 @@ enum HubSlashAction {
 enum SwitchTargetHint {
     PreferBot,
     PreferSession,
+    /// Explicit Hub topic (e.g. "绑定目标换成 X") without bot/session preference:
+    /// checks bot then session (or session then bot if numeric) and surfaces an error on miss.
+    ExplicitAny,
+    /// Bare switch verb (e.g. "切到 X", "换成 X", "use X"):
+    /// uses strict partial matching and passes through to the active agent on miss.
     Auto,
 }
 
@@ -255,6 +260,15 @@ pub async fn run_orca_hub(
         );
         if let Err(e) = api.send_markdown_post(cid, &notice).await {
             warn!("failed to send orca-hub confirmation to Feishu: {e}");
+        } else {
+            let agent_id = bundle_lock.read().await.config.agent.id.clone();
+            let _ = store.record_message(
+                &format!("out_{}", uuid::Uuid::new_v4()),
+                cid,
+                &agent_id,
+                "out",
+                &notice,
+            );
         }
     }
 
@@ -549,6 +563,21 @@ impl OrcaHubRuntime {
         out
     }
 
+    async fn send_and_record_plain_reply(&self, msg: &InboundMessage, reply: &str) -> Result<()> {
+        send_plain_reply_to(&self.api, msg, reply).await?;
+        let agent_id = self.bundle.read().await.config.agent.id.clone();
+        if let Err(e) = self.store.record_message(
+            &format!("out_{}", uuid::Uuid::new_v4()),
+            &msg.chat_id,
+            &agent_id,
+            "out",
+            reply,
+        ) {
+            warn!("failed to persist outbound hub reply (orca-hub): {e}");
+        }
+        Ok(())
+    }
+
     async fn process_authorized_message(&self, msg: InboundMessage) -> Result<()> {
         let lock = {
             let mut map = self.chat_locks.lock().await;
@@ -573,13 +602,13 @@ impl OrcaHubRuntime {
         if let Some(action) = action {
             match action {
                 HubSlashAction::ReplyOnly(reply) => {
-                    send_plain_reply_to(&self.api, &msg, &reply).await?;
+                    self.send_and_record_plain_reply(&msg, &reply).await?;
                 }
                 HubSlashAction::SwitchTargetAndRoute {
                     notice,
                     follow_up_text,
                 } => {
-                    send_plain_reply_to(&self.api, &msg, &notice).await?;
+                    self.send_and_record_plain_reply(&msg, &notice).await?;
                     let mut routed = msg.clone();
                     routed.text = follow_up_text;
                     return self.route_chat_turn(&routed).await;
@@ -590,14 +619,13 @@ impl OrcaHubRuntime {
                     bot_id_to_save,
                 } => {
                     let bundle_dir = self.bundle.read().await.dir.clone();
-                    send_plain_reply_to(&self.api, &msg, &reply).await?;
+                    self.send_and_record_plain_reply(&msg, &reply).await?;
                     *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
                     if let Some(bid) = bot_id_to_save.as_deref()
                         && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
                     {
                         *self.pending_mode_origin.lock().await = None;
-                        send_plain_reply_to(
-                            &self.api,
+                        self.send_and_record_plain_reply(
                             &msg,
                             &format!("切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"),
                         )
@@ -606,8 +634,7 @@ impl OrcaHubRuntime {
                     }
                     if let Err(e) = set_agent_mode_in_dir(&bundle_dir, target) {
                         *self.pending_mode_origin.lock().await = None;
-                        send_plain_reply_to(
-                            &self.api,
+                        self.send_and_record_plain_reply(
                             &msg,
                             &format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"),
                         )
@@ -844,10 +871,11 @@ impl OrcaHubRuntime {
         follow_up: Option<String>,
     ) -> Option<HubSlashAction> {
         let is_numeric = selector.parse::<usize>().is_ok();
+        let strict_auto = hint == SwitchTargetHint::Auto;
         let cache_snapshot = self.browse_cache.lock().await.get(chat_id).cloned();
 
         let try_bot = async |bots: &[CachedBotItem]| -> Option<HubTarget> {
-            let matched = resolve_bot_choice(bots, selector).ok()?;
+            let matched = resolve_bot_choice_with_mode(bots, selector, strict_auto).ok()?;
             let sid = matched.home_session_id.clone()?;
             Some(HubTarget {
                 orca_session_id: sid,
@@ -857,7 +885,7 @@ impl OrcaHubRuntime {
         };
 
         let try_session = |sessions: &[CachedSessionItem]| -> Option<HubTarget> {
-            let matched = resolve_session_choice(sessions, selector).ok()?;
+            let matched = resolve_session_choice_with_mode(sessions, selector, strict_auto).ok()?;
             Some(HubTarget {
                 orca_session_id: matched.orca_session_id,
                 label: matched.label,
@@ -870,10 +898,12 @@ impl OrcaHubRuntime {
         // 1. Numeric selector: honor cached list matching the hint first.
         if is_numeric && let Some(ref c) = cache_snapshot {
             resolved = match hint {
-                SwitchTargetHint::PreferBot => try_bot(&c.bots).await.or_else(|| try_session(&c.sessions)),
-                SwitchTargetHint::PreferSession | SwitchTargetHint::Auto => {
-                    try_session(&c.sessions).or(try_bot(&c.bots).await)
+                SwitchTargetHint::PreferBot => {
+                    try_bot(&c.bots).await.or_else(|| try_session(&c.sessions))
                 }
+                SwitchTargetHint::PreferSession
+                | SwitchTargetHint::ExplicitAny
+                | SwitchTargetHint::Auto => try_session(&c.sessions).or(try_bot(&c.bots).await),
             };
         }
 
@@ -905,11 +935,13 @@ impl OrcaHubRuntime {
             };
 
             resolved = match hint {
-                SwitchTargetHint::PreferBot => try_bot(&bots).await.or_else(|| try_session(&sessions)),
+                SwitchTargetHint::PreferBot => {
+                    try_bot(&bots).await.or_else(|| try_session(&sessions))
+                }
                 SwitchTargetHint::PreferSession => {
                     try_session(&sessions).or(try_bot(&bots).await)
                 }
-                SwitchTargetHint::Auto => {
+                SwitchTargetHint::ExplicitAny | SwitchTargetHint::Auto => {
                     if is_numeric {
                         try_session(&sessions).or(try_bot(&bots).await)
                     } else {
@@ -920,8 +952,8 @@ impl OrcaHubRuntime {
         }
 
         let Some(target) = resolved else {
-            // Anti-false-positive guard: for generic phrases like "切到 dark 主题" when the chat
-            // already has an active target, pass the message straight through to the active agent.
+            // Anti-false-positive guard: for bare verbs like "换成 postgres" / "use Redis" when the
+            // chat already has an active target, pass the message straight through to the active agent.
             let has_active = self.resolve_active_target(chat_id).await.is_some();
             if hint == SwitchTargetHint::Auto && has_active {
                 return None;
@@ -931,7 +963,9 @@ impl OrcaHubRuntime {
                     let bots = self.cmd_bots(chat_id).await;
                     format!("未找到匹配 `{selector}` 的 Orca Bot。\n\n{bots}")
                 }
-                SwitchTargetHint::PreferSession | SwitchTargetHint::Auto => {
+                SwitchTargetHint::PreferSession
+                | SwitchTargetHint::ExplicitAny
+                | SwitchTargetHint::Auto => {
                     let sessions = self.cmd_sessions(chat_id, None).await;
                     format!("未找到匹配 `{selector}` 的 Orca 会话或 Bot。\n\n{sessions}")
                 }
@@ -1851,7 +1885,7 @@ impl OrcaHubRuntime {
                  {bots_text}\n\n\
                  或发送 `/sessions` 查看所有项目会话，`/projects` 查看项目列表。"
             );
-            send_plain_reply_to(&self.api, msg, &reply).await?;
+            self.send_and_record_plain_reply(msg, &reply).await?;
             return Ok(());
         };
 
@@ -2211,7 +2245,54 @@ fn matches_filter(needle: &Option<String>, row: &OrcaAgentRow, bot_name: Option<
         || row.kind.to_lowercase().contains(q.as_str())
 }
 
+fn normalize_whitespace_lower(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn matches_partial_name(candidate: &str, needle: &str, strict_auto: bool) -> bool {
+    let cand_lower = normalize_whitespace_lower(candidate);
+    let needle_lower = normalize_whitespace_lower(needle);
+    if needle_lower.is_empty() {
+        return false;
+    }
+    if !strict_auto {
+        return cand_lower.contains(&needle_lower);
+    }
+    // In bare Auto mode, guard against accidental substring matches from short/common words
+    // like "ui" matching "fix-ui-layout" or "a" matching "Master".
+    if needle_lower.is_ascii() {
+        if needle_lower.len() < 3 {
+            return false;
+        }
+        if needle_lower.contains(' ') {
+            return cand_lower.contains(&needle_lower);
+        }
+        if cand_lower.starts_with(&needle_lower) {
+            return true;
+        }
+        return cand_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .any(|tok| tok.starts_with(&needle_lower));
+    }
+    if needle_lower.chars().count() < 2 {
+        return false;
+    }
+    cand_lower.contains(&needle_lower)
+}
+
 fn resolve_bot_choice(bots: &[CachedBotItem], selector: &str) -> Result<CachedBotItem, String> {
+    resolve_bot_choice_with_mode(bots, selector, false)
+}
+
+fn resolve_bot_choice_with_mode(
+    bots: &[CachedBotItem],
+    selector: &str,
+    strict_auto: bool,
+) -> Result<CachedBotItem, String> {
     if bots.is_empty() {
         return Err("当前 Orca 中没有任何 Bot。".to_string());
     }
@@ -2221,16 +2302,20 @@ fn resolve_bot_choice(bots: &[CachedBotItem], selector: &str) -> Result<CachedBo
     {
         return Ok(bots[idx - 1].clone());
     }
-    let lower = selector.to_lowercase();
+    let lower = normalize_whitespace_lower(selector);
     if let Some(exact) = bots
         .iter()
-        .find(|b| b.id == selector || b.name.to_lowercase() == lower)
+        .find(|b| b.id == selector || normalize_whitespace_lower(&b.name) == lower)
     {
         return Ok(exact.clone());
     }
+    let allow_id_prefix = !strict_auto || (selector.len() >= 6 && looks_like_uuid(selector));
     let partial: Vec<&CachedBotItem> = bots
         .iter()
-        .filter(|b| b.name.to_lowercase().contains(&lower) || b.id.starts_with(selector))
+        .filter(|b| {
+            matches_partial_name(&b.name, selector, strict_auto)
+                || (allow_id_prefix && b.id.starts_with(selector))
+        })
         .collect();
     match partial.len() {
         1 => Ok(partial[0].clone()),
@@ -2255,6 +2340,14 @@ fn resolve_session_choice(
     sessions: &[CachedSessionItem],
     selector: &str,
 ) -> Result<CachedSessionItem, String> {
+    resolve_session_choice_with_mode(sessions, selector, false)
+}
+
+fn resolve_session_choice_with_mode(
+    sessions: &[CachedSessionItem],
+    selector: &str,
+    strict_auto: bool,
+) -> Result<CachedSessionItem, String> {
     if sessions.is_empty() {
         return Err("当前没有可切换的 chat 会话，请先 `/sessions` 刷新或 `/new <项目>` 新建。".to_string());
     }
@@ -2265,18 +2358,19 @@ fn resolve_session_choice(
         return Ok(sessions[idx - 1].clone());
     }
     let bare = strip_orca_session_prefix(selector);
-    let lower = bare.to_lowercase();
-    if let Some(exact) = sessions
-        .iter()
-        .find(|s| s.orca_session_id.eq_ignore_ascii_case(bare) || s.label.to_lowercase() == lower)
-    {
+    let lower = normalize_whitespace_lower(bare);
+    if let Some(exact) = sessions.iter().find(|s| {
+        s.orca_session_id.eq_ignore_ascii_case(bare)
+            || normalize_whitespace_lower(&s.label) == lower
+    }) {
         return Ok(exact.clone());
     }
+    let allow_id_prefix = !strict_auto || (bare.len() >= 6 && looks_like_uuid(bare));
     let partial: Vec<&CachedSessionItem> = sessions
         .iter()
         .filter(|s| {
-            s.orca_session_id.to_lowercase().starts_with(&lower)
-                || s.label.to_lowercase().contains(&lower)
+            (allow_id_prefix && s.orca_session_id.to_lowercase().starts_with(&lower))
+                || matches_partial_name(&s.label, bare, strict_auto)
         })
         .collect();
     match partial.len() {
@@ -2612,7 +2706,7 @@ fn format_hub_help() -> String {
 /// switching targets, switch-and-ask, history, new session, status).
 /// Designed with strict structural bounds so normal conversational messages never false-trigger.
 fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
-    let trimmed = raw.trim();
+    let trimmed = strip_leading_feishu_mentions(raw.trim());
     if trimmed.is_empty() || trimmed.starts_with('/') {
         return None;
     }
@@ -2622,26 +2716,37 @@ fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
         return Some(HubNlIntent::Mode(mode_cmd));
     }
 
-    // 2. Check switch-and-ask compound form first (e.g. "切到 PM，问下进度" / "切换到 Engineer：看看测试")
+    // 2. Check current-target queries BEFORE switch verbs so phrases starting with "绑定"/"连接"
+    //    (e.g. "绑定目标是谁", "绑定目标", "连接角色是谁") are never mis-parsed as bare switch verbs.
+    let is_short_single_line = !trimmed.contains('\n')
+        && trimmed.chars().count() <= 42
+        && !trimmed.contains("http://")
+        && !trimmed.contains("https://")
+        && !trimmed.contains('`');
+    let single_line_cleaned = if is_short_single_line {
+        let c = strip_nl_wrappers(trimmed);
+        if !c.is_empty() && !c.contains(['，', ',', '。', '；', ';', '？', '?', '！', '!']) {
+            Some(c)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(cleaned) = single_line_cleaned.as_deref() {
+        let compact = cleaned.to_ascii_lowercase().replace([' ', '\t'], "");
+        if parse_nl_current_target_query(trimmed, &compact) {
+            return Some(HubNlIntent::CurrentTarget);
+        }
+    }
+
+    // 3. Check switch-and-ask compound form (e.g. "切到 PM，问下进度" / "绑定目标换成 master")
     if let Some(switch_intent) = parse_nl_switch_intent(trimmed) {
         return Some(switch_intent);
     }
 
-    // 3. Remaining commands must be short single-line utterances without URLs or code ticks.
-    if trimmed.contains('\n')
-        || trimmed.chars().count() > 42
-        || trimmed.contains("http://")
-        || trimmed.contains("https://")
-        || trimmed.contains('`')
-    {
-        return None;
-    }
-
-    let cleaned = strip_nl_wrappers(trimmed);
-    if cleaned.is_empty() || cleaned.contains(['，', ',', '。', '；', ';', '？', '?', '！', '!']) {
-        return None;
-    }
-
+    // 4. Remaining commands must be short single-line utterances without URLs or code ticks.
+    let cleaned = single_line_cleaned?;
     let compact = cleaned.to_ascii_lowercase().replace([' ', '\t'], "");
 
     // 4. Listing Projects
@@ -2755,33 +2860,35 @@ fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
         return Some(HubNlIntent::History { limit });
     }
 
-    // 8. Current session / target query vs full runtime status
+    // 8. Full runtime status (CurrentTarget was already checked before switch verbs above)
     if matches!(
         compact.as_str(),
-        "现在在哪个会话"
-            | "当前在哪个会话"
-            | "在哪个会话"
-            | "当前是哪个会话"
-            | "现在是哪个会话"
-            | "是哪个会话"
-            | "当前会话"
-            | "当前连的是谁"
-            | "现在连的是谁"
-            | "连的是谁"
-            | "现在在和谁聊"
-            | "现在跟谁聊"
-            | "当前在和谁聊"
-            | "在和谁聊"
-            | "跟谁聊"
-            | "当前对话目标"
-            | "当前目标"
-            | "currentsession"
-            | "whoamitalkingto"
+        "当前状态"
+            | "查看状态"
+            | "看下状态"
+            | "看看状态"
+            | "运行状态"
+            | "当前运行状态"
+            | "查看运行状态"
+            | "看下运行状态"
+            | "看看运行状态"
+            | "hub状态"
+            | "查看hub状态"
+            | "看下hub状态"
+            | "orca状态"
+            | "查看orca状态"
+            | "看下orca状态"
+            | "orca-hub状态"
+            | "orcahub状态"
+            | "查看orca-hub状态"
+            | "查看orcahub状态"
+            | "status"
+            | "hubstatus"
+            | "orcastatus"
+            | "orcahubstatus"
+            | "showstatus"
+            | "checkstatus"
     ) {
-        return Some(HubNlIntent::CurrentTarget);
-    }
-
-    if matches!(compact.as_str(), "当前状态" | "查看状态" | "看下状态") {
         return Some(HubNlIntent::Status);
     }
 
@@ -2798,6 +2905,243 @@ fn parse_nl_hub_intent(raw: &str) -> Option<HubNlIntent> {
     }
 
     None
+}
+
+/// Strips polite prefixes and trailing punctuation/particles while preserving temporal
+/// qualifiers like "现在" so "现在是谁" is distinguished from bare "是谁" / "你是谁".
+fn compact_preserving_temporal(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    const LEADING: &[&str] = &[
+        "请帮我",
+        "麻烦帮我",
+        "帮我",
+        "请给我",
+        "给我",
+        "麻烦",
+        "请",
+        "我想",
+        "我要",
+        "please ",
+        "can you ",
+        "could you ",
+    ];
+    const TRAILING: &[&str] = &[
+        "。", ".", "！", "!", "？", "?", "吧", "呢", "呀", "啊", "哦", "哈", "吗", "一下",
+        " please",
+    ];
+    loop {
+        let before = s.clone();
+        for p in LEADING {
+            if let Some(rest) = strip_prefix_ci(&s, p) {
+                s = rest.trim_start().to_string();
+                break;
+            }
+        }
+        for suf in TRAILING {
+            if let Some(rest) = strip_suffix_ci(&s, suf) {
+                s = rest.trim_end().to_string();
+                break;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.to_ascii_lowercase().replace([' ', '\t'], "")
+}
+
+/// Matches unambiguous queries asking which Orca Bot / session is currently bound.
+/// Never intercepts greetings or identity questions directed at the bound Bot itself
+/// (such as "你是谁", "你好, 你是谁", "请问你是谁", "who are you").
+fn parse_nl_current_target_query(raw_trimmed: &str, compact: &str) -> bool {
+    let raw_compact = compact_preserving_temporal(raw_trimmed);
+
+    // Explicit ban on identity questions aimed at the bound Bot itself.
+    if matches!(
+        raw_compact.as_str(),
+        "你是谁" | "问你是谁" | "请问你是谁" | "whoareyou" | "whatisyourname" | "whatsyourname"
+    ) {
+        return false;
+    }
+
+    // 1. Direct whitelist (English & short idiomatic Chinese where temporal word matters).
+    if matches!(
+        raw_compact.as_str(),
+        "现在是谁"
+            | "当前是谁"
+            | "目前是谁"
+            | "orca现在是谁"
+            | "orca当前是谁"
+            | "whoamitalkingto"
+            | "whoamichattingwith"
+            | "whoamiconnectedto"
+            | "whoamiboundto"
+            | "whoisthis"
+            | "whoisbound"
+            | "whoisconnected"
+            | "whoisactive"
+            | "whoisreplying"
+            | "currenttarget"
+            | "currentbot"
+            | "currentsession"
+            | "currentrole"
+            | "activetarget"
+            | "activebot"
+            | "activesession"
+            | "boundtarget"
+            | "boundbot"
+            | "boundsession"
+            | "whatisthecurrenttarget"
+            | "whatisthecurrentbot"
+            | "whatisthecurrentsession"
+            | "whichbot"
+            | "whichsession"
+            | "whichtarget"
+            | "whichbotamitalkingto"
+            | "whichsessionamiin"
+    ) || matches!(
+        compact,
+        "whoamitalkingto"
+            | "whoamichattingwith"
+            | "whoamiconnectedto"
+            | "whoamiboundto"
+            | "whoisthis"
+            | "currentsession"
+            | "currenttarget"
+            | "currentbot"
+    ) {
+        return true;
+    }
+
+    // 2. Structured Chinese query matching on `raw_compact` (keeps "现在"/"当前"/"目前").
+    let mut s = raw_compact.as_str();
+    let mut has_qualifier = false;
+
+    if let Some(rest) = strip_any_prefix_ci(s, &["查看", "看看", "看下", "查一下", "查下", "问下", "问一下"]) {
+        s = rest;
+        has_qualifier = true;
+    }
+    if let Some(rest) = strip_any_prefix_ci(s, &["orca-hub的", "orca-hub", "orcahub的", "orcahub", "orca的", "orca", "hub的", "hub"]) {
+        s = rest;
+        has_qualifier = true;
+    }
+    if let Some(rest) = strip_any_prefix_ci(s, &["现在的", "当前的", "目前的", "现在", "当前", "目前"]) {
+        s = rest;
+        has_qualifier = true;
+    }
+    if s.is_empty() {
+        return false;
+    }
+
+    // Pattern A: "(我)?(正)?(在)?(和|跟)谁(在)?(聊|聊天|对话|说话)"
+    {
+        let mut chat_s = s;
+        if let Some(r) = chat_s.strip_prefix('我') {
+            chat_s = r;
+        }
+        if let Some(r) = strip_any_prefix_ci(chat_s, &["正在", "正", "在"]) {
+            chat_s = r;
+        }
+        if matches!(
+            chat_s,
+            "和谁聊"
+                | "跟谁聊"
+                | "和谁在聊"
+                | "跟谁在聊"
+                | "和谁聊天"
+                | "跟谁聊天"
+                | "和谁在聊天"
+                | "跟谁在聊天"
+                | "和谁对话"
+                | "跟谁对话"
+                | "和谁说话"
+                | "跟谁说话"
+        ) {
+            return true;
+        }
+    }
+
+    // Pattern B: "(是)?谁在(回复|回答|对话|聊天|接管)"
+    if matches!(
+        s,
+        "是谁在回复"
+            | "谁在回复"
+            | "是谁在回答"
+            | "谁在回答"
+            | "是谁在对话"
+            | "谁在对话"
+            | "是谁在聊天"
+            | "谁在聊天"
+            | "是谁在接管"
+            | "谁在接管"
+    ) {
+        return true;
+    }
+
+    // Pattern C: "(绑定|连接|连)(的)?(是谁|是哪个|哪个|是哪一个|是哪个bot|是哪个机器人|是哪个会话|是哪个session|哪个bot|哪个机器人|哪个会话|哪个session)"
+    if let Some(rest) = strip_any_prefix_ci(s, &["绑定的", "连接的", "连的", "绑定", "连接", "连"])
+        && matches!(
+            rest,
+            "是谁"
+                | "是哪个"
+                | "哪个"
+                | "是哪一个"
+                | "哪一个"
+                | "是哪个bot"
+                | "哪个bot"
+                | "是哪个机器人"
+                | "哪个机器人"
+                | "是哪个会话"
+                | "哪个会话"
+                | "是哪个session"
+                | "哪个session"
+                | "是哪个角色"
+                | "哪个角色"
+        )
+    {
+        return true;
+    }
+
+    // Pattern D: "(在|是)?哪个(会话|session|bot|机器人|角色|目标)"
+    if let Some(rest) = strip_any_prefix_ci(s, &["在哪个", "是哪个", "哪个", "在什么", "是什么"])
+        && matches!(rest, "会话" | "session" | "bot" | "机器人" | "角色" | "目标")
+    {
+        return true;
+    }
+
+    // Pattern E: "(绑定|连接|对话|聊天|默认)?(的)?(目标|角色|bot|机器人|会话|session|对话)(是谁|是哪个|哪个)?"
+    let mut body = s;
+    if let Some(rest) = strip_any_prefix_ci(
+        body,
+        &[
+            "绑定的", "连接的", "对话的", "聊天的", "默认的", "绑定", "连接", "对话", "聊天",
+            "默认",
+        ],
+    ) {
+        body = rest;
+        has_qualifier = true;
+    }
+    let mut has_question_suffix = false;
+    for q_suf in ["是谁", "是哪个", "是哪一个", "哪个", "是什么"] {
+        if let Some(before) = body.strip_suffix(q_suf) {
+            body = before;
+            has_question_suffix = true;
+            break;
+        }
+    }
+    if matches!(
+        body,
+        "目标" | "角色" | "bot" | "机器人" | "会话" | "session"
+    ) && (has_qualifier || has_question_suffix)
+    {
+        return true;
+    }
+    // Special case: "当前对话是谁" / "现在对话是谁" (body became "" after stripping "对话" + "是谁")
+    if body.is_empty() && has_qualifier && has_question_suffix && s.starts_with("对话") {
+        return true;
+    }
+
+    false
 }
 
 fn parse_filtered_sessions_query(cleaned: &str) -> Option<String> {
@@ -2960,7 +3304,8 @@ fn extract_project_and_agent(raw: &str) -> Option<(String, Option<String>)> {
 fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
     // Strip leading polite wrappers BEFORE checking separator so "帮我切到 PM，问下进度" works cleanly.
     let mut leading = raw.trim();
-    for p in [
+    let mut was_polite_en_question = false;
+    const LEADING_WRAPPERS: &[&str] = &[
         "请帮我",
         "麻烦帮我",
         "帮我",
@@ -2973,28 +3318,60 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
         "现在",
         "直接",
         "马上",
+        "立刻",
         "please ",
-    ] {
-        if let Some(rest) = strip_prefix_ci(leading, p) {
-            leading = rest.trim_start();
+        "can you ",
+        "could you ",
+    ];
+    loop {
+        let before = leading;
+        for p in LEADING_WRAPPERS {
+            if let Some(rest) = strip_prefix_ci(leading, p) {
+                if matches!(*p, "can you " | "could you ") {
+                    was_polite_en_question = true;
+                }
+                leading = rest.trim_start();
+                break;
+            }
+        }
+        if leading == before {
+            break;
         }
     }
 
     // Optionally split into (switch_head, follow_up_prompt) at the first punctuation/newline separator
-    // when the head is short (<= 30 chars).
+    // when the head is short (<= 32 chars).
     let (head_raw, follow_up) = split_switch_head_and_followup(leading);
 
+    let head_raw_trimmed = head_raw.trim();
+    let head_is_question = !was_polite_en_question
+        && (head_raw_trimmed.ends_with('?')
+            || head_raw_trimmed.ends_with('？')
+            || head_raw_trimmed.ends_with('吗'));
+
     // Clean trailing polite fillers off the switch head only
-    let head = strip_nl_wrappers(head_raw);
-    if head.is_empty() || head.chars().count() > 36 || head.contains('`') {
+    let head = strip_nl_wrappers(head_raw_trimmed);
+    if head.is_empty()
+        || head.chars().count() > 36
+        || head.contains('\n')
+        || head.contains('`')
+        || head.contains("http://")
+        || head.contains("https://")
+    {
         return None;
     }
 
-    // 1. Conversational Bot-chat phrases: "找 PM 聊" / "和 Engineer 对话" / "跟 Designer 说话"
-    for lead in ["找", "和", "跟"] {
+    // 1. Conversational Bot-chat phrases: "找 PM 聊" / "和 Engineer Codex 对话" / "跟 Designer 说话"
+    for lead in ["去找", "找", "和", "跟"] {
         if let Some(rest) = head.strip_prefix(lead) {
+            let rest = rest
+                .trim()
+                .strip_prefix("一下")
+                .or_else(|| rest.trim().strip_prefix('下'))
+                .unwrap_or(rest.trim())
+                .trim();
             for tail in ["聊一下", "聊聊", "聊", "对话", "说话", "沟通"] {
-                if let Some(who) = rest.trim().strip_suffix(tail) {
+                if let Some(who) = rest.strip_suffix(tail) {
                     let who = normalize_target_token(who, &["bot", "机器人"]);
                     if is_valid_switch_selector(&who) {
                         return Some(HubNlIntent::SwitchTarget {
@@ -3008,10 +3385,10 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
         }
     }
 
-    // English conversational bot phrases: "talk to PM" / "chat with Engineer"
+    // English conversational bot phrases: "talk to PM" / "chat with Engineer Codex"
     if let Some(rest) = strip_any_prefix_ci(&head, &["talk to ", "chat with "]) {
         let who = normalize_target_token(rest, &["bot", "机器人"]);
-        if is_valid_switch_selector(&who) {
+        if is_valid_bare_english_selector(&who) {
             return Some(HubNlIntent::SwitchTarget {
                 selector: who,
                 hint: SwitchTargetHint::PreferBot,
@@ -3020,38 +3397,364 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
         }
     }
 
-    // 2. Explicit switch verbs: "切到 / 切换到 / 换到 / 转到 / 进入 / 连到 / 连接 / switch to"
-    const SWITCH_VERBS: &[&str] = &[
+    // 2. Chinese topic-prefixed switching:
+    //    "(把|将)?(orca)?(当前|目前|现在)?(连接角色|绑定目标|bot|会话|...)(换成|切到|设为|...) <target>"
+    //    Crucial anti-FP guard: if the head starts with "把"/"将", the noun before the verb MUST be
+    //    a recognized Hub topic noun — e.g. "把数据库换成 postgres" / "把按钮改成蓝色" -> None!
+    if head.starts_with('把') || head.starts_with('将') {
+        return parse_zh_topic_prefixed_switch(&head, head_is_question, follow_up);
+    }
+    if let Some(intent) = parse_zh_topic_prefixed_switch(&head, head_is_question, follow_up.clone())
+    {
+        return Some(intent);
+    }
+
+    // 3. English topic-prefixed switching:
+    //    "switch/change/set/bind/connect/route/use/select [the] [current] [orca] (bot|role|session|target) [to] <target>"
+    if let Some(intent) = parse_en_topic_prefixed_switch(&head, follow_up.clone()) {
+        return Some(intent);
+    }
+
+    // 4. Causative / summoning phrases:
+    //    "让 <X> 来(回答|处理|接管|聊)?", "叫 <X> 来...", "换 <X> 来...", "找 [一下] <X>",
+    //    "ask <X>", "let <X> answer/handle/take over"
+    if !head_is_question
+        && let Some(intent) = parse_causative_switch(&head, follow_up.clone())
+    {
+        return Some(intent);
+    }
+
+    // 5. Bare switch verbs: "切到 / 切换到 / 换成 / 改成 / 设为 / 绑定到 / 交给 / switch to / use ..."
+    if head_is_question {
+        return None;
+    }
+
+    let (verb_head, explicit_orca_prefix) =
+        if let Some(rest) = strip_any_prefix_ci(&head, &["orca-hub ", "orcahub ", "orca ", "hub "])
+        {
+            (rest.trim(), true)
+        } else {
+            (head.as_str(), false)
+        };
+
+    const ZH_SWITCH_VERBS: &[&str] = &[
         "切换到",
-        "切到",
+        "切换为",
+        "切换成",
         "切换至",
-        "切至",
         "切换回",
+        "切换",
+        "切到",
+        "切为",
+        "切成",
+        "切至",
         "切回",
+        "切去",
         "换到",
+        "换成",
+        "换为",
         "换回",
+        "换去",
+        "改成",
+        "改为",
+        "改到",
+        "改回",
+        "设置为",
+        "设置成",
+        "设为",
+        "设成",
+        "绑定到",
+        "绑定为",
+        "绑定成",
+        "绑定至",
+        "绑定",
         "转到",
+        "转为",
         "进入",
         "进到",
-        "连到",
         "连接到",
+        "连接至",
         "连接",
+        "连到",
+        "连至",
+        "交给",
         "打开",
-        "switch to ",
+        "去",
+    ];
+    const EN_SWITCH_VERBS: &[&str] = &[
         "switch back to ",
+        "switch to ",
+        "change to ",
+        "bind to ",
+        "connect to ",
+        "route to ",
+        "select ",
+        "use ",
     ];
 
-    let after_verb = strip_any_prefix_ci(&head, SWITCH_VERBS)?.trim();
-    if after_verb.is_empty() {
-        return None;
-    }
-    // Reject obvious non-target phrases (e.g. "切到下一个" / "切到分支..." / "切到深色模式")
-    if after_verb.ends_with("模式") || after_verb.ends_with("主题") || after_verb.ends_with("分支") {
+    let (matched_verb, after_raw, is_english_verb) =
+        if let Some((v, rest)) = strip_any_prefix_ci_with_match(verb_head, ZH_SWITCH_VERBS) {
+            (v, rest.trim(), false)
+        } else if let Some((v, rest)) = strip_any_prefix_ci_with_match(verb_head, EN_SWITCH_VERBS)
+        {
+            (v, rest.trim(), true)
+        } else {
+            return None;
+        };
+
+    let after_verb = if !is_english_verb {
+        after_raw
+            .strip_prefix("一下")
+            .unwrap_or(after_raw)
+            .trim()
+    } else {
+        after_raw
+    };
+    if after_verb.is_empty() || has_forbidden_target_suffix(after_verb) {
         return None;
     }
 
-    // Check explicit Bot hints: "bot PM" / "机器人 PM" / "PM 机器人" / "第 2 个 bot"
+    // Check explicit typed hints: "bot PM" / "机器人 PM" / "PM 机器人" / "第 2 个 bot" / "session 5"
     if let Some((sel, hint)) = parse_typed_target_selector(after_verb) {
+        if !is_english_verb || is_valid_bare_english_selector(&sel) {
+            return Some(HubNlIntent::SwitchTarget {
+                selector: sel,
+                hint,
+                follow_up,
+            });
+        }
+        return None;
+    }
+
+    // "打开 <X>" is ONLY allowed with explicit "会话/session/bot/机器人" (handled above).
+    if matched_verb == "打开" {
+        return None;
+    }
+
+    // Guard bare "去 <X>" tightly so "去掉注释"/"去看看日志"/"去重" never trigger:
+    // require ASCII/alphanumeric target (e.g. "去 Master" / "去 Engineer Codex").
+    if matched_verb == "去" {
+        let first_is_ascii_alnum = after_verb
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false);
+        if !first_is_ascii_alnum {
+            return None;
+        }
+    }
+
+    let sel = normalize_numeric_or_name(after_verb);
+    if is_mode_keyword(&sel) {
+        return None;
+    }
+    let valid = if is_english_verb {
+        is_valid_bare_english_selector(&sel)
+    } else {
+        is_valid_bare_switch_selector(&sel)
+    };
+    if valid {
+        return Some(HubNlIntent::SwitchTarget {
+            selector: sel,
+            hint: if explicit_orca_prefix {
+                SwitchTargetHint::ExplicitAny
+            } else {
+                SwitchTargetHint::Auto
+            },
+            follow_up,
+        });
+    }
+
+    None
+}
+
+fn parse_zh_topic_prefixed_switch(
+    head: &str,
+    head_is_question: bool,
+    follow_up: Option<String>,
+) -> Option<HubNlIntent> {
+    let mut s = head.trim();
+    if let Some(rest) = s.strip_prefix('把').or_else(|| s.strip_prefix('将')) {
+        s = rest.trim_start();
+    }
+
+    let mut has_orca_prefix = false;
+    if let Some(rest) = strip_any_prefix_ci(s, &["orca-hub", "orcahub", "orca", "hub"]) {
+        let trimmed = rest.trim_start();
+        let trimmed = trimmed.strip_prefix('的').unwrap_or(trimmed).trim_start();
+        if !trimmed.is_empty() {
+            s = trimmed;
+            has_orca_prefix = true;
+        }
+    }
+
+    if let Some(rest) = strip_any_prefix_ci(
+        s,
+        &["现在的", "当前的", "目前的", "现在", "当前", "目前"],
+    ) {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('的') {
+        s = rest.trim_start();
+    }
+
+    const TOPIC_NOUNS: &[(&str, SwitchTargetHint)] = &[
+        // Bot-preferring nouns (longest first)
+        ("连接的机器人", SwitchTargetHint::PreferBot),
+        ("绑定的机器人", SwitchTargetHint::PreferBot),
+        ("对话的机器人", SwitchTargetHint::PreferBot),
+        ("聊天的机器人", SwitchTargetHint::PreferBot),
+        ("默认的机器人", SwitchTargetHint::PreferBot),
+        ("连接机器人", SwitchTargetHint::PreferBot),
+        ("绑定机器人", SwitchTargetHint::PreferBot),
+        ("当前机器人", SwitchTargetHint::PreferBot),
+        ("对话机器人", SwitchTargetHint::PreferBot),
+        ("默认机器人", SwitchTargetHint::PreferBot),
+        ("机器人", SwitchTargetHint::PreferBot),
+        ("连接的角色", SwitchTargetHint::PreferBot),
+        ("绑定的角色", SwitchTargetHint::PreferBot),
+        ("对话的角色", SwitchTargetHint::PreferBot),
+        ("聊天的角色", SwitchTargetHint::PreferBot),
+        ("默认的角色", SwitchTargetHint::PreferBot),
+        ("连接角色", SwitchTargetHint::PreferBot),
+        ("绑定角色", SwitchTargetHint::PreferBot),
+        ("当前角色", SwitchTargetHint::PreferBot),
+        ("对话角色", SwitchTargetHint::PreferBot),
+        ("聊天角色", SwitchTargetHint::PreferBot),
+        ("默认角色", SwitchTargetHint::PreferBot),
+        ("角色", SwitchTargetHint::PreferBot),
+        ("连接的bot", SwitchTargetHint::PreferBot),
+        ("绑定的bot", SwitchTargetHint::PreferBot),
+        ("对话的bot", SwitchTargetHint::PreferBot),
+        ("聊天的bot", SwitchTargetHint::PreferBot),
+        ("默认的bot", SwitchTargetHint::PreferBot),
+        ("连接bot", SwitchTargetHint::PreferBot),
+        ("绑定bot", SwitchTargetHint::PreferBot),
+        ("当前bot", SwitchTargetHint::PreferBot),
+        ("对话bot", SwitchTargetHint::PreferBot),
+        ("默认bot", SwitchTargetHint::PreferBot),
+        ("bot", SwitchTargetHint::PreferBot),
+        // Session-preferring nouns
+        ("绑定的会话", SwitchTargetHint::PreferSession),
+        ("连接的会话", SwitchTargetHint::PreferSession),
+        ("对话的会话", SwitchTargetHint::PreferSession),
+        ("绑定会话", SwitchTargetHint::PreferSession),
+        ("连接会话", SwitchTargetHint::PreferSession),
+        ("当前会话", SwitchTargetHint::PreferSession),
+        ("对话会话", SwitchTargetHint::PreferSession),
+        ("会话", SwitchTargetHint::PreferSession),
+        ("绑定的session", SwitchTargetHint::PreferSession),
+        ("连接的session", SwitchTargetHint::PreferSession),
+        ("绑定session", SwitchTargetHint::PreferSession),
+        ("连接session", SwitchTargetHint::PreferSession),
+        ("当前session", SwitchTargetHint::PreferSession),
+        ("session", SwitchTargetHint::PreferSession),
+        // Explicit Hub target nouns (no bot/session preference)
+        ("绑定的目标", SwitchTargetHint::ExplicitAny),
+        ("连接的目标", SwitchTargetHint::ExplicitAny),
+        ("对话的目标", SwitchTargetHint::ExplicitAny),
+        ("聊天的目标", SwitchTargetHint::ExplicitAny),
+        ("路由的目标", SwitchTargetHint::ExplicitAny),
+        ("绑定目标", SwitchTargetHint::ExplicitAny),
+        ("连接目标", SwitchTargetHint::ExplicitAny),
+        ("对话目标", SwitchTargetHint::ExplicitAny),
+        ("聊天目标", SwitchTargetHint::ExplicitAny),
+        ("当前目标", SwitchTargetHint::ExplicitAny),
+        ("路由目标", SwitchTargetHint::ExplicitAny),
+        // Generic nouns ("目标"/"对话" alone stay soft Auto unless prefixed with orca/hub)
+        ("目标", SwitchTargetHint::Auto),
+        ("对话", SwitchTargetHint::Auto),
+    ];
+
+    let mut matched_topic: Option<(&str, SwitchTargetHint)> = None;
+    for (noun, hint) in TOPIC_NOUNS {
+        if let Some(rest) = strip_prefix_ci(s, noun) {
+            // For ASCII nouns like "bot"/"session", ensure next char isn't ASCII alphanumeric
+            if noun.is_ascii()
+                && rest
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric())
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let effective_hint = if has_orca_prefix && *hint == SwitchTargetHint::Auto {
+                SwitchTargetHint::ExplicitAny
+            } else {
+                *hint
+            };
+            matched_topic = Some((rest.trim_start(), effective_hint));
+            break;
+        }
+    }
+
+    let (after_topic, mut hint) = matched_topic?;
+    if head_is_question && hint == SwitchTargetHint::Auto {
+        return None;
+    }
+
+    const TOPIC_VERBS: &[&str] = &[
+        "切换到",
+        "切换为",
+        "切换成",
+        "切换至",
+        "切换回",
+        "切换",
+        "切到",
+        "切为",
+        "切成",
+        "切至",
+        "切回",
+        "切去",
+        "换成",
+        "换到",
+        "换为",
+        "换回",
+        "换去",
+        "换",
+        "改成",
+        "改为",
+        "改到",
+        "改回",
+        "设置为",
+        "设置成",
+        "设为",
+        "设成",
+        "设定为",
+        "设定成",
+        "绑定到",
+        "绑定为",
+        "绑定成",
+        "绑定至",
+        "绑定",
+        "连接到",
+        "连接为",
+        "连接至",
+        "连接",
+        "连到",
+        "连至",
+        "指向",
+        "转到",
+        "转为",
+        "交给",
+        "指定为",
+        "指定成",
+    ];
+
+    let after_verb_raw = strip_any_prefix_ci(after_topic, TOPIC_VERBS)?.trim();
+    let after_verb = after_verb_raw
+        .strip_prefix("一下")
+        .unwrap_or(after_verb_raw)
+        .trim();
+    if after_verb.is_empty() || has_forbidden_target_suffix(after_verb) {
+        return None;
+    }
+
+    if let Some((sel, typed_hint)) = parse_typed_target_selector(after_verb) {
+        if matches!(hint, SwitchTargetHint::Auto | SwitchTargetHint::ExplicitAny) {
+            hint = typed_hint;
+        }
         return Some(HubNlIntent::SwitchTarget {
             selector: sel,
             hint,
@@ -3059,20 +3762,223 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
         });
     }
 
-    // Generic target ("切到 PM" / "切到 Inkflit" / "切到 5"):
-    // Note: "打开 <X>" is ONLY allowed with explicit "会话/session/bot/机器人" (handled above) so
-    // "打开设置页" or "打开 README" is never misread as switching Orca sessions!
-    if head.starts_with("打开") {
+    let sel = normalize_numeric_or_name(after_verb);
+    if is_mode_keyword(&sel) {
         return None;
     }
-
-    let sel = normalize_numeric_or_name(after_verb);
-    if is_valid_switch_selector(&sel) {
+    let valid = if hint == SwitchTargetHint::Auto {
+        is_valid_bare_switch_selector(&sel)
+    } else {
+        is_valid_switch_selector(&sel)
+    };
+    if valid {
         return Some(HubNlIntent::SwitchTarget {
             selector: sel,
-            hint: SwitchTargetHint::Auto,
+            hint,
             follow_up,
         });
+    }
+    None
+}
+
+fn parse_en_topic_prefixed_switch(head: &str, follow_up: Option<String>) -> Option<HubNlIntent> {
+    const EN_TOPIC_VERBS: &[&str] = &[
+        "switch ",
+        "change ",
+        "set ",
+        "bind ",
+        "connect ",
+        "route ",
+        "use ",
+        "select ",
+    ];
+    let rest = strip_any_prefix_ci(head, EN_TOPIC_VERBS)?.trim_start();
+    let mut s = rest;
+    for modifier in ["the ", "current ", "active ", "orca-hub ", "orcahub ", "orca ", "hub "] {
+        if let Some(after) = strip_prefix_ci(s, modifier) {
+            s = after.trim_start();
+        }
+    }
+
+    let (after_noun, hint) = if let Some(r) = strip_any_prefix_ci(s, &["bot ", "role "]) {
+        (r.trim_start(), SwitchTargetHint::PreferBot)
+    } else if let Some(r) = strip_prefix_ci(s, "session ") {
+        (r.trim_start(), SwitchTargetHint::PreferSession)
+    } else if let Some(r) = strip_any_prefix_ci(s, &["target ", "binding "]) {
+        (r.trim_start(), SwitchTargetHint::ExplicitAny)
+    } else {
+        return None;
+    };
+
+    let target_raw = strip_prefix_ci(after_noun, "to ")
+        .unwrap_or(after_noun)
+        .trim();
+    if target_raw.is_empty() {
+        return None;
+    }
+    let sel = normalize_numeric_or_name(target_raw);
+    if is_mode_keyword(&sel) {
+        return None;
+    }
+    if is_valid_bare_english_selector(&sel) {
+        return Some(HubNlIntent::SwitchTarget {
+            selector: sel,
+            hint,
+            follow_up,
+        });
+    }
+    None
+}
+
+fn parse_causative_switch(head: &str, follow_up: Option<String>) -> Option<HubNlIntent> {
+    // 1. Chinese "让/叫/换 <X> 来(回答|处理|接管|接|聊|说话)?" and "让 <X> (回答|回复|接管|接手)"
+    for (lead, allow_no_lai) in [("让", true), ("叫", false), ("换", false)] {
+        if let Some(rest) = head.strip_prefix(lead) {
+            let rest = rest.trim();
+            const LAI_TAILS: &[&str] = &[
+                "来聊一下",
+                "来聊聊",
+                "来聊",
+                "来回答",
+                "来回复",
+                "来处理",
+                "来接管",
+                "来接手",
+                "来接",
+                "来说话",
+                "来沟通",
+                "来跟进",
+                "来看看",
+                "来看下",
+                "来看",
+                "来",
+            ];
+            let mut who_opt = None;
+            for tail in LAI_TAILS {
+                if let Some(before) = rest.strip_suffix(tail) {
+                    who_opt = Some(before.trim());
+                    break;
+                }
+            }
+            if who_opt.is_none() && allow_no_lai {
+                for tail in ["回答", "回复", "接管", "接手"] {
+                    if let Some(before) = rest.strip_suffix(tail) {
+                        who_opt = Some(before.trim());
+                        break;
+                    }
+                }
+            }
+            if let Some(who_raw) = who_opt
+                && !who_raw.is_empty()
+            {
+                if let Some((sel, hint)) = parse_typed_target_selector(who_raw) {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint,
+                        follow_up,
+                    });
+                }
+                let sel = normalize_numeric_or_name(who_raw);
+                if is_valid_causative_selector(&sel) {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint: SwitchTargetHint::Auto,
+                        follow_up,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Chinese bare "找 [一下] <X>" / "去找 [一下] <X>" (without trailing "聊")
+    for lead in ["去找", "找"] {
+        if let Some(rest) = head.strip_prefix(lead) {
+            let rest = rest.trim();
+            let rest = rest
+                .strip_prefix("一下")
+                .or_else(|| rest.strip_prefix('下'))
+                .unwrap_or(rest)
+                .trim();
+            if !rest.is_empty() {
+                if let Some((sel, hint)) = parse_typed_target_selector(rest) {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint,
+                        follow_up,
+                    });
+                }
+                let sel = normalize_numeric_or_name(rest);
+                if is_valid_find_selector(&sel) {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint: SwitchTargetHint::Auto,
+                        follow_up,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. English "ask <X>"
+    if let Some(rest) = strip_prefix_ci(head, "ask ") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            if let Some((sel, hint)) = parse_typed_target_selector(rest)
+                && is_valid_bare_english_selector(&sel)
+            {
+                return Some(HubNlIntent::SwitchTarget {
+                    selector: sel,
+                    hint,
+                    follow_up,
+                });
+            }
+            let sel = normalize_numeric_or_name(rest);
+            if is_valid_bare_english_selector(&sel) {
+                return Some(HubNlIntent::SwitchTarget {
+                    selector: sel,
+                    hint: SwitchTargetHint::Auto,
+                    follow_up,
+                });
+            }
+        }
+    }
+
+    // 4. English "let <X> answer/reply/handle/take over/talk/chat"
+    if let Some(rest) = strip_prefix_ci(head, "let ") {
+        let rest = rest.trim();
+        const LET_TAILS: &[&str] = &[
+            " take over",
+            " handle this",
+            " handle it",
+            " answer",
+            " reply",
+            " respond",
+            " handle",
+            " talk",
+            " chat",
+        ];
+        for tail in LET_TAILS {
+            if let Some(before) = strip_suffix_ci(rest, tail) {
+                let who_raw = before.trim();
+                if let Some((sel, hint)) = parse_typed_target_selector(who_raw)
+                    && is_valid_bare_english_selector(&sel)
+                {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint,
+                        follow_up,
+                    });
+                }
+                let sel = normalize_numeric_or_name(who_raw);
+                if is_valid_bare_english_selector(&sel) {
+                    return Some(HubNlIntent::SwitchTarget {
+                        selector: sel,
+                        hint: SwitchTargetHint::Auto,
+                        follow_up,
+                    });
+                }
+            }
+        }
     }
 
     None
@@ -3081,7 +3987,21 @@ fn parse_nl_switch_intent(raw: &str) -> Option<HubNlIntent> {
 fn split_switch_head_and_followup(text: &str) -> (&str, Option<String>) {
     let mut best_split: Option<(usize, usize)> = None;
     for sep in ["，", "：", ",", ":", "\n", "然后"] {
-        if let Some(pos) = text.find(sep) {
+        for (pos, _) in text.match_indices(sep) {
+            if sep == ":" {
+                // Never split URL schemes (http://, https://), host:port (localhost:5432),
+                // or Orca session prefixes (orca_session_id:xxx, chat:xxx).
+                let after = &text[pos + 1..];
+                if after.starts_with("//")
+                    || after.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    continue;
+                }
+                let before = &text[..pos];
+                if before.ends_with("orca_session_id") || before.ends_with("chat") {
+                    continue;
+                }
+            }
             let head_chars = text[..pos].chars().count();
             if (2..=32).contains(&head_chars)
                 && best_split.map(|(p, _)| pos < p).unwrap_or(true)
@@ -3152,17 +4072,18 @@ fn parse_typed_target_selector(raw: &str) -> Option<(String, SwitchTargetHint)> 
 }
 
 fn normalize_numeric_or_name(raw: &str) -> String {
-    let s = raw
+    let trimmed = raw
         .trim()
         .trim_start_matches('第')
         .trim_end_matches('个')
         .trim_end_matches('号')
         .trim_end_matches('的')
         .trim();
-    if let Some(n) = parse_zh_or_ascii_index(s) {
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(n) = parse_zh_or_ascii_index(&collapsed) {
         return n.to_string();
     }
-    s.to_string()
+    collapsed
 }
 
 fn normalize_target_token(raw: &str, strip_nouns: &[&str]) -> String {
@@ -3178,20 +4099,185 @@ fn normalize_target_token(raw: &str, strip_nouns: &[&str]) -> String {
     normalize_numeric_or_name(&s)
 }
 
+fn has_forbidden_target_suffix(s: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "模式", "主题", "分支", "颜色", "字体", "样式", "语言", "版本", "环境", "端口", "目录",
+        "路径", "文件", "数据库", "蓝色", "红色", "绿色", "黑色", "白色", "暗色", "亮色", "深色",
+        "浅色",
+    ];
+    SUFFIXES.iter().any(|suf| s.ends_with(suf))
+}
+
+fn is_mode_keyword(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "native" | "orca" | "orca-hub" | "orcahub" | "hub"
+    )
+}
+
 fn is_valid_switch_selector(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().count() <= 32
-        && !s.contains(['，', ',', '。', '？', '?', '！', '!', ';', '；', '\n'])
-        && !matches!(
-            s.to_ascii_lowercase().as_str(),
-            "这个" | "那个" | "下一个" | "上一个" | "别的" | "其他" | "一下" | "这里" | "那里"
-        )
+    if s.is_empty() || s.chars().count() > 32 {
+        return false;
+    }
+    if s.contains([
+        '，', ',', '。', '？', '?', '！', '!', ';', '；', '\n', '`', '"', '\'', '(', ')', '[',
+        ']', '{', '}',
+    ]) {
+        return false;
+    }
+    if s.split_whitespace().count() > 3 {
+        return false;
+    }
+    !matches!(
+        s.to_ascii_lowercase().as_str(),
+        "这个" | "那个" | "下一个" | "上一个" | "别的" | "其他" | "一下" | "这里" | "那里"
+    )
+}
+
+fn is_valid_bare_switch_selector(s: &str) -> bool {
+    if !is_valid_switch_selector(s) {
+        return false;
+    }
+    let has_valid_colon = s.starts_with("orca_session_id:") || s.starts_with("chat:");
+    if s.contains(':') && !has_valid_colon {
+        return false;
+    }
+    if s.contains(['/', '\\', '.', '=', '<', '>', '*', '$', '@', '#', '+', '|']) {
+        return false;
+    }
+    if s.starts_with('的')
+        || s.contains("是谁")
+        || s.contains("哪个")
+        || s.contains("什么")
+    {
+        return false;
+    }
+    !matches!(
+        s.to_ascii_lowercase().as_str(),
+        "它" | "他"
+            | "她"
+            | "我"
+            | "你"
+            | "谁"
+            | "自己"
+            | "默认"
+            | "自动"
+            | "手动"
+            | "本地"
+            | "远程"
+            | "中文"
+            | "英文"
+            | "暗色"
+            | "深色"
+            | "浅色"
+            | "亮色"
+            | "目标"
+            | "角色"
+            | "会话"
+            | "对话"
+            | "bot"
+            | "机器人"
+            | "session"
+    )
+}
+
+fn is_valid_bare_english_selector(s: &str) -> bool {
+    if !is_valid_bare_switch_selector(s) {
+        return false;
+    }
+    const STOPWORDS: &[&str] = &[
+        "for", "instead", "to", "in", "with", "from", "by", "as", "on", "at", "of", "and", "or",
+        "but", "if", "whether", "when", "where", "how", "why", "what", "who", "about", "that",
+        "this", "these", "those", "the", "a", "an", "my", "our", "your", "me", "us", "him", "her",
+        "them", "it", "you", "question", "fn", "async", "await", "const", "let", "mut", "struct",
+        "impl", "trait", "class", "function", "var", "import", "return", "select", "into",
+    ];
+    for word in s.split_whitespace() {
+        let lw = word.to_ascii_lowercase();
+        if STOPWORDS.contains(&lw.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_causative_selector(s: &str) -> bool {
+    if !is_valid_bare_switch_selector(s) || s.chars().count() > 24 || s.contains('的') {
+        return false;
+    }
+    !matches!(
+        s.to_ascii_lowercase().as_str(),
+        "我们"
+            | "你们"
+            | "大家"
+            | "用户"
+            | "系统"
+            | "代码"
+            | "程序"
+            | "服务"
+            | "接口"
+            | "页面"
+            | "组件"
+            | "按钮"
+            | "测试"
+            | "脚本"
+            | "定时任务"
+    )
+}
+
+fn is_valid_find_selector(s: &str) -> bool {
+    if !is_valid_causative_selector(s) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "报错", "错误", "原因", "问题", "文件", "代码", "日志", "资料", "文档", "配置", "依赖",
+        "方法", "函数", "路径", "位置", "答案", "方案", "办法", "不到",
+    ];
+    if FORBIDDEN_SUBSTRINGS.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "bug"
+            | "bugs"
+            | "log"
+            | "logs"
+            | "error"
+            | "errors"
+            | "file"
+            | "files"
+            | "code"
+            | "issue"
+            | "pr"
+            | "doc"
+            | "docs"
+            | "test"
+            | "tests"
+            | "todo"
+            | "config"
+            | "人"
+            | "找"
+            | "出来"
+    )
 }
 
 fn strip_any_prefix_ci<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     for p in prefixes {
         if let Some(rest) = strip_prefix_ci(s, p) {
             return Some(rest);
+        }
+    }
+    None
+}
+
+fn strip_any_prefix_ci_with_match<'a, 'b>(
+    s: &'a str,
+    prefixes: &'b [&'b str],
+) -> Option<(&'b str, &'a str)> {
+    for p in prefixes {
+        if let Some(rest) = strip_prefix_ci(s, p) {
+            return Some((p, rest));
         }
     }
     None
@@ -3699,5 +4785,659 @@ mod tests {
             parse_nl_hub_intent("我们上次讨论 Inkflit 项目的时候，你提到过会话切换方案，请展开讲讲"),
             None
         );
+    }
+
+    #[test]
+    fn parses_production_failure_sentences_and_topic_prefixed_switches() {
+        // Historical production Feishu failure sentences
+        assert_eq!(
+            parse_nl_hub_intent("orca 连接角色换成 master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "master".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("当前绑定目标是谁"),
+            Some(HubNlIntent::CurrentTarget)
+        );
+        assert_eq!(
+            parse_nl_hub_intent("绑定目标换成 master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "master".into(),
+                hint: SwitchTargetHint::ExplicitAny,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("@_user_1 绑定目标换成 master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "master".into(),
+                hint: SwitchTargetHint::ExplicitAny,
+                follow_up: None,
+            })
+        );
+
+        // Topic-prefixed Chinese & English variants + multi-word Bot names
+        assert_eq!(
+            parse_nl_hub_intent("把 orca 连接角色换成 Engineer Codex"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("把绑定目标换成 Engineer AGY"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer AGY".into(),
+                hint: SwitchTargetHint::ExplicitAny,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("把当前机器人改为 Master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("将会话切换到第 3 个"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "3".into(),
+                hint: SwitchTargetHint::PreferSession,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("把 bot 换成 Master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("会话切到 namo"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "namo".into(),
+                hint: SwitchTargetHint::PreferSession,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("把连接角色绑定到 PM，帮我看下需求"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "PM".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: Some("帮我看下需求".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("switch bot to Engineer Codex"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("use bot Engineer AGY"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer AGY".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("use session namo"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "namo".into(),
+                hint: SwitchTargetHint::PreferSession,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("change target to Master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::ExplicitAny,
+                follow_up: None,
+            })
+        );
+
+        // Multi-word Bot names across bare verbs, conversational & causative phrases
+        assert_eq!(
+            parse_nl_hub_intent("找 Engineer Codex 聊"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("切到 Engineer Codex，看下测试"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: Some("看下测试".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("talk to Engineer Codex"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::PreferBot,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("use Engineer AGY"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer AGY".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("换成 master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "master".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("交给 Engineer AGY"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer AGY".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("去 Master"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("让 Master 来回答"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("让 PM 来，看下进度"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "PM".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: Some("看下进度".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("叫 Engineer Codex 来聊"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("换 Master 来"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("找一下 PM"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "PM".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("ask PM: how is release"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "PM".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: Some("how is release".into()),
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("let Master answer"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Master".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("切到 orca_session_id:0e4b1879"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "orca_session_id:0e4b1879".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: None,
+            })
+        );
+        assert_eq!(
+            parse_nl_hub_intent("切到 Engineer Codex\n帮我查下这三行代码：\nfn main() {}"),
+            Some(HubNlIntent::SwitchTarget {
+                selector: "Engineer Codex".into(),
+                hint: SwitchTargetHint::Auto,
+                follow_up: Some("帮我查下这三行代码：\nfn main() {}".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_current_target_and_status_queries_without_hijacking_bot_identity_greetings() {
+        for q in [
+            "当前绑定目标是谁",
+            "当前绑定的是谁",
+            "绑定目标是谁",
+            "绑定的是谁",
+            "现在绑定的是谁？",
+            "目前绑定的是谁",
+            "当前绑定目标",
+            "绑定目标",
+            "当前连接角色",
+            "当前连接角色是谁",
+            "连接角色是谁",
+            "现在连接的是谁",
+            "当前连的是哪个",
+            "现在连的哪个",
+            "当前是哪个bot",
+            "现在是哪个bot",
+            "当前哪个bot",
+            "现在是谁在回复",
+            "现在是谁",
+            "当前是谁",
+            "当前对话是谁",
+            "和谁在聊",
+            "跟谁在聊",
+            "当前绑定的bot",
+            "当前绑定的会话",
+            "当前连接目标",
+            "orca 当前绑定目标是谁",
+            "who am i talking to?",
+            "who is this?",
+            "current target",
+            "current bot",
+            "current session",
+            "bound target",
+        ] {
+            assert_eq!(
+                parse_nl_hub_intent(q),
+                Some(HubNlIntent::CurrentTarget),
+                "expected CurrentTarget for `{q}`"
+            );
+        }
+
+        for s in [
+            "运行状态",
+            "hub状态",
+            "orca状态",
+            "orca-hub状态",
+            "status",
+            "hub status",
+        ] {
+            assert_eq!(
+                parse_nl_hub_intent(s),
+                Some(HubNlIntent::Status),
+                "expected Status for `{s}`"
+            );
+        }
+
+        // CRITICAL: Greetings & identity questions directed at the bound Bot must pass through!
+        for passthrough in [
+            "你好, 你是谁",
+            "你好，你是谁？",
+            "你是谁",
+            "你是谁？",
+            "请问你是谁",
+            "who are you",
+            "who are you?",
+            "是谁",
+            "git status",
+            "目标",
+            "角色",
+            "会话",
+            "bot",
+        ] {
+            assert_eq!(
+                parse_nl_hub_intent(passthrough),
+                None,
+                "must NOT intercept `{passthrough}` as Hub command"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_false_positive_dev_conversations_at_parse_time() {
+        for msg in [
+            "把数据库换成 postgres",
+            "把数据库换成 sqlite",
+            "把按钮改成蓝色",
+            "把按钮颜色改成蓝色",
+            "把颜色改成红色",
+            "把主题换成暗色",
+            "把分支切到 main，然后跑一下测试",
+            "use Redis for cache",
+            "use rustls instead",
+            "use async fn",
+            "select * from users",
+            "connect to localhost:5432",
+            "切到深色主题",
+            "切到 `main` 分支",
+            "换成 `postgres`",
+            "连接到 https://example.com",
+            "切到 http://127.0.0.1:8080",
+            "去掉这个注释",
+            "去重一下",
+            "去看看日志",
+            "去跑测试",
+            "找 bug",
+            "找一下报错原因",
+            "找昨天改的文件",
+            "ask a question",
+            "ask why CI failed",
+            "ask about the PR",
+            "let me answer",
+            "let it handle",
+            "let the user decide",
+            "换成 postgres 吗？",
+            "use Redis?",
+        ] {
+            assert_eq!(
+                parse_nl_hub_intent(msg),
+                None,
+                "false positive detected for `{msg}`"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_auto_matching_supports_multi_word_bots_and_blocks_short_substring_false_hits() {
+        let bots = vec![
+            CachedBotItem {
+                id: "b_master".into(),
+                name: "Master".into(),
+                agent: Some("claude".into()),
+                paused: false,
+                home_session_id: Some("s_master".into()),
+                all_chat_ids: vec![("s_master".into(), true)],
+            },
+            CachedBotItem {
+                id: "b_codex".into(),
+                name: "Engineer Codex".into(),
+                agent: Some("codex".into()),
+                paused: false,
+                home_session_id: Some("s_codex".into()),
+                all_chat_ids: vec![("s_codex".into(), true)],
+            },
+            CachedBotItem {
+                id: "b_agy".into(),
+                name: "Engineer AGY".into(),
+                agent: Some("agy".into()),
+                paused: false,
+                home_session_id: Some("s_agy".into()),
+                all_chat_ids: vec![("s_agy".into(), true)],
+            },
+            CachedBotItem {
+                id: "b_pm".into(),
+                name: "PM".into(),
+                agent: Some("claude".into()),
+                paused: false,
+                home_session_id: Some("s_pm".into()),
+                all_chat_ids: vec![("s_pm".into(), true)],
+            },
+        ];
+
+        // Case-insensitive exact & unique word-boundary partial matches work in Auto mode
+        assert_eq!(
+            resolve_bot_choice_with_mode(&bots, "master", true)
+                .unwrap()
+                .name,
+            "Master"
+        );
+        assert_eq!(
+            resolve_bot_choice_with_mode(&bots, "engineer codex", true)
+                .unwrap()
+                .name,
+            "Engineer Codex"
+        );
+        assert_eq!(
+            resolve_bot_choice_with_mode(&bots, "agy", true)
+                .unwrap()
+                .name,
+            "Engineer AGY"
+        );
+        assert_eq!(
+            resolve_bot_choice_with_mode(&bots, "pm", true)
+                .unwrap()
+                .name,
+            "PM"
+        );
+
+        // Short/mid-word substrings must NOT falsely hit in Auto mode
+        assert!(resolve_bot_choice_with_mode(&bots, "er", true).is_err());
+        assert!(resolve_bot_choice_with_mode(&bots, "ter", true).is_err());
+        assert!(resolve_bot_choice_with_mode(&bots, "a", true).is_err());
+
+        let sessions = vec![
+            CachedSessionItem {
+                orca_session_id: "0e4b1879-aa02-47e3-8240-ca453c78cf2a".into(),
+                label: "namo / fix-ui-layout".into(),
+                agent: "codex".into(),
+                state: "idle".into(),
+                is_bot: false,
+                snippet: None,
+            },
+            CachedSessionItem {
+                orca_session_id: "bad12345-aa02-47e3-8240-ca453c78cf2a".into(),
+                label: "backend / db-migration".into(),
+                agent: "codex".into(),
+                state: "idle".into(),
+                is_bot: false,
+                snippet: None,
+            },
+        ];
+
+        // "ui" / "db" / 3-char hex word "bad" must NOT hijack sessions in Auto mode
+        assert!(resolve_session_choice_with_mode(&sessions, "ui", true).is_err());
+        assert!(resolve_session_choice_with_mode(&sessions, "db", true).is_err());
+        assert!(resolve_session_choice_with_mode(&sessions, "bad", true).is_err());
+        // Legitimate token & >=6 hex prefix matches still succeed
+        assert_eq!(
+            resolve_session_choice_with_mode(&sessions, "namo", true)
+                .unwrap()
+                .label,
+            "namo / fix-ui-layout"
+        );
+        assert_eq!(
+            resolve_session_choice_with_mode(&sessions, "bad12345", true)
+                .unwrap()
+                .label,
+            "backend / db-migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_slash_and_nl_replies_are_recorded_as_outbound_messages_in_db() {
+        use crate::config::{AgentConfig, FeishuCredentials};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("orca-hub-audit.sock");
+        let orca_listener = UnixListener::bind(&sock_path).unwrap();
+        let meta = json!({
+            "version": 1,
+            "pid": 22334,
+            "runtimeId": "rt-audit-1",
+            "authToken": "tok-audit",
+            "transports": [
+                { "kind": "unix", "endpoint": sock_path.to_string_lossy() }
+            ]
+        });
+        std::fs::write(tmp.path().join("orca-runtime.json"), meta.to_string()).unwrap();
+
+        let orca_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = orca_listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req["id"].as_str().unwrap().to_string();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "bots.list" => json!({
+                        "botsEnabled": true,
+                        "bots": [
+                            { "id": "bot_master", "name": "Master", "agent": "claude", "paused": false }
+                        ]
+                    }),
+                    "bots.chats" => json!({
+                        "chats": [
+                            { "id": "orca_session_id:sess-master-1", "home": true, "closed": false }
+                        ]
+                    }),
+                    "agent.read" => json!({
+                        "orcaSessionId": "sess-master-1",
+                        "kind": "chat",
+                        "agent": "claude",
+                        "state": "idle",
+                        "entries": []
+                    }),
+                    _ => json!({}),
+                };
+                let resp = json!({
+                    "id": id,
+                    "ok": true,
+                    "result": result,
+                    "_meta": { "runtimeId": "rt-audit-1" }
+                });
+                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+            }
+        });
+
+        let feishu_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let feishu_addr = feishu_listener.local_addr().unwrap();
+        let feishu_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = feishu_listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/tenant_access_token/") {
+                    r#"{"code":0,"tenant_access_token":"tok_test","expire":7200}"#
+                } else {
+                    r#"{"code":0,"data":{"message_id":"om_reply_1"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let config: AgentConfig = toml::from_str(
+            r#"
+[agent]
+id = "mimi"
+display_name = "MiMi"
+mode = "orca-hub"
+"#,
+        )
+        .unwrap();
+        let db_path = tmp.path().join("namo.db");
+        let store = Store::open(&db_path).unwrap();
+        let bundle = AgentBundle {
+            dir: tmp.path().to_path_buf(),
+            config,
+            persona_text: String::new(),
+            db_path,
+            ipc_socket: tmp.path().join("daemon.sock"),
+            attachments_dir: tmp.path().join("attachments"),
+            memory_dir: tmp.path().join("memory"),
+        };
+        let api = FeishuApi::new(
+            format!("http://{feishu_addr}"),
+            FeishuCredentials {
+                app_id: "cli_test".into(),
+                app_secret: "sec_test".into(),
+                verification_token: None,
+            },
+        );
+        let client = OrcaRpcClient::from_user_data_dir(tmp.path()).unwrap();
+        let (mode_tx, _mode_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _) = watch::channel(false);
+        let runtime = OrcaHubRuntime {
+            bundle: Arc::new(RwLock::new(bundle)),
+            store: store.clone(),
+            api,
+            orca: Arc::new(RwLock::new(client)),
+            extra_allow_users: vec![],
+            bot_open_id: Arc::new(RwLock::new(None)),
+            chat_locks: Arc::new(Mutex::new(HashMap::new())),
+            concurrency_sem: Arc::new(Semaphore::new(2)),
+            targets: Arc::new(Mutex::new(HashMap::new())),
+            browse_cache: Arc::new(Mutex::new(HashMap::new())),
+            mode_switch_tx: mode_tx,
+            pending_mode_origin: Arc::new(Mutex::new(None)),
+            shutdown_tx,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            in_flight_notify: Arc::new(Notify::new()),
+        };
+
+        let make_msg = |id: &str, text: &str| InboundMessage {
+            message_id: id.into(),
+            chat_id: "oc_audit_1".into(),
+            chat_type: "p2p".into(),
+            sender_open_id: "ou_user_1".into(),
+            text: text.into(),
+            attachments: vec![],
+            mentions_bot: true,
+        };
+
+        // 1. Slash command `/bot master`
+        runtime
+            .process_authorized_message(make_msg("om_in_1", "/bot master"))
+            .await
+            .unwrap();
+        // 2. NL query `当前绑定目标是谁`
+        runtime
+            .process_authorized_message(make_msg("om_in_2", "当前绑定目标是谁"))
+            .await
+            .unwrap();
+
+        let out_rows: Vec<_> = store
+            .search_messages(None, Some("mimi"), None, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.direction == "out")
+            .collect();
+        assert_eq!(out_rows.len(), 2, "expected 2 outbound audit rows, got {out_rows:?}");
+        assert!(out_rows.iter().any(|r| r.content.contains("已切换到 **Master**")));
+        assert!(out_rows.iter().any(|r| r.content.contains("当前会话：**Master**")));
+
+        orca_srv.abort();
+        feishu_srv.abort();
     }
 }
