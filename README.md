@@ -282,7 +282,7 @@ In `native` and `orca-hub`, Namo processes supported commands before sending any
 | `/mode orca-hub` | "switch to orca-hub", "切到 orca-hub" |
 | `/mode orca [bot]` | "switch to orca Engineer", "切到 orca 模式" |
 
-**To change bots for this chat only, stay in Hub and use `/bot Master`.** Mode changes affect the entire instance. In Hub, a user listed in `allow_users` or `--allow-user` can send `/mode orca` on its own or say “切到 orca 模式” to hand the whole Feishu app to this chat’s active bot. An explicit name or ID takes precedence. Missing, paused, closed or ambiguous targets leave Hub in place. Ordinary startup does not inherit a chat target.
+**To change bots for this chat only, stay in Hub and use `/bot Master`.** Mode changes affect the entire instance. Mode changes require the paired owner of the current Feishu app and region or a user explicitly listed in `allow_users` or `--allow-user`. Neither `allow_all` nor group access grants this control. In Hub, an authorized user can send `/mode orca` on its own or say “切到 orca 模式” to hand the whole Feishu app to this chat’s active bot. An explicit name or ID takes precedence. Missing, paused, closed or ambiguous targets leave Hub in place. Ordinary startup does not inherit a chat target.
 
 Namo writes the mode and bot ID together. On a handoff error, it tries to restore the original configuration. If the file has changed in the meantime, rollback stops to protect those edits.
 
@@ -320,7 +320,7 @@ Orca owns the Feishu connection. **An Orca model reply may arrive first, followe
 
 - In the original handoff chat, the paired owner or an explicitly allowed user can send `/mode` for status, `/mode native` or `/mode orca-hub`. Groups that require a mention must tag the bot. Check the destination mode’s confirmation.
 - `/bot Master`, `/mode orca Master` and clear requests to change bots only prompt you to enter Hub. They leave the binding alone. Quotes, edits, recalls, multiline text and discussions of commands do not trigger a switch.
-- Namo needs a fresh Orca activity timestamp and Feishu chat history access. It checks new messages in the last 20 items of the handoff chat within 30 seconds. Only the newest eligible message can change the mode. Without a trusted origin, fresh activity or readable history, use `namo mode orca-hub` locally. Namo never infers commands from other chats or a bot’s last prompt.
+- Namo needs a fresh Orca activity timestamp and Feishu chat history access. It checks new messages in the last 20 items of the handoff chat within 30 seconds. Only the newest eligible message can change the mode. Before enabling commands, Namo takes a history snapshot to exclude pre-existing messages. A failed read is retried. After a cold start, upgrade or CLI entry with no saved origin, Namo can recover a unique private chat from authorized inbound IDs only after verifying the chat type and message against the current app. This needs chat metadata and message read permissions. When the source cannot be verified, the timestamp stops advancing or history is unavailable, use `namo mode orca-hub` locally. Namo never infers commands from other chats or a bot’s last prompt.
 
 The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership.
 

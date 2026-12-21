@@ -1,9 +1,9 @@
 //! The Hub chooses a bot only on an explicit handoff. Ordinary Orca startup
 //! still uses its own configured selection and has no access to Hub targets.
 use super::{
-    HUB_SESSION_ENGINE, HubNlIntent, InboundMessage, OrcaHubRuntime, OrcaRpcClient,
-    SwitchTargetHint, fetch_orca_bots, hub_session_key, list_orca_bot_chats,
-    normalize_whitespace_lower, parse_nl_hub_intent, strip_orca_session_prefix,
+    CachedBotItem, HUB_SESSION_ENGINE, HubNlIntent, InboundMessage, OrcaHubRuntime, OrcaRpcClient,
+    ResolveOutcome, SwitchTargetHint, fetch_orca_bots, hub_session_key, list_orca_bot_chats,
+    parse_nl_hub_intent, resolve_bot_choice_detailed, strip_orca_session_prefix,
 };
 use crate::config::{AgentConfig, AgentMode, set_agent_mode_in_toml, set_orca_bot_id_in_toml};
 use crate::db::{SessionRecord, Store};
@@ -14,39 +14,36 @@ use std::path::Path;
 
 // A generic switch verb is insufficient evidence on its own ("switch to dark mode").
 pub(crate) async fn is_direct_bot_request(client: &OrcaRpcClient, text: &str) -> bool {
-    let Some(HubNlIntent::SwitchTarget {
-        selector,
-        hint,
-        follow_up: None,
-    }) = parse_nl_hub_intent(text)
-    else {
+    let Some(HubNlIntent::SwitchTarget { selector, hint, .. }) = parse_nl_hub_intent(text) else {
         return false;
     };
     match hint {
-        SwitchTargetHint::PreferSession => false,
-        SwitchTargetHint::Auto | SwitchTargetHint::ExplicitAny | SwitchTargetHint::PreferBot => {
-            matches!(fetch_orca_bots(client).await, Ok((true, bots)) if bots.iter().any(|b|
-                b.id == selector || normalize_whitespace_lower(&b.name) == normalize_whitespace_lower(&selector)
-            ))
-        }
+        SwitchTargetHint::PreferSession => return false,
+        SwitchTargetHint::PreferBot => return true,
+        SwitchTargetHint::Auto | SwitchTargetHint::AutoBotOnly | SwitchTargetHint::ExplicitAny => {}
     }
-}
-
-// Only the handoff consumes this stricter gate. Keep normal conversation and
-// the Hub's per-chat commands on their existing paths.
-pub(super) fn is_handoff(text: &str) -> bool {
-    let mut words = text.split_whitespace();
-    (words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("/mode"))
-        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("orca")))
-        || matches!(
-            super::parse_nl_mode_command(text),
-            Some(super::NlModeCommand::Switch {
-                target: AgentMode::Orca,
-                ..
-            })
-        )
+    let Ok((true, bots)) = fetch_orca_bots(client).await else {
+        return false;
+    };
+    let choices: Vec<_> = bots
+        .into_iter()
+        .map(|bot| CachedBotItem {
+            id: bot.id,
+            name: bot.name,
+            paused: bot.paused,
+            agent: bot.agent,
+            home_session_id: None,
+            all_chat_ids: Vec::new(),
+        })
+        .collect();
+    matches!(
+        resolve_bot_choice_detailed(
+            &choices,
+            &selector,
+            matches!(hint, SwitchTargetHint::Auto | SwitchTargetHint::AutoBotOnly)
+        ),
+        ResolveOutcome::Matched(_) | ResolveOutcome::Ambiguous(_)
+    )
 }
 
 pub(super) struct Pending {
@@ -125,24 +122,23 @@ const FAILED: &str = "无法安全完成切换，未接管飞书应用。请检�
 
 impl OrcaHubRuntime {
     pub(super) async fn may_handoff(&self, msg: &InboundMessage) -> bool {
-        let user = &msg.sender_open_id;
-        !user.is_empty()
-            && user != "namo-trigger"
-            && !msg.message_id.starts_with("namo_syn_")
-            && !msg.message_id.trim().is_empty()
-            && !msg.chat_id.trim().is_empty()
-            && !msg.text.trim().contains(['\n', '\r'])
-            && msg.attachments.is_empty()
-            && self
-                .bundle
-                .read()
-                .await
-                .config
-                .access
-                .allow_users
-                .iter()
-                .chain(&self.extra_allow_users)
-                .any(|id| id == user)
+        let bundle = self.bundle.read().await.clone();
+        self.handoff_snapshot(&bundle, msg).await.is_some()
+    }
+
+    pub(super) async fn handoff_snapshot(
+        &self,
+        bundle: &crate::config::AgentBundle,
+        msg: &InboundMessage,
+    ) -> Option<String> {
+        crate::feishu::mode::authorized_snapshot(
+            msg,
+            bundle,
+            &self.api,
+            &self.extra_allow_users,
+            Some(&self.orca_client().await),
+        )
+        .await
     }
 
     pub(super) async fn begin_handoff(
@@ -151,24 +147,8 @@ impl OrcaHubRuntime {
         bot_id: String,
         explicit: bool,
     ) -> Result<(), &'static str> {
-        if !self.may_handoff(msg).await {
-            return Err("直连会接管整个飞书应用，仅允许明确授权的用户发起。");
-        }
         let bundle = self.bundle.read().await.clone();
-        let user = &msg.sender_open_id;
-        let before = fs::read_to_string(bundle.dir.join("agent.toml")).map_err(|_| FAILED)?;
-        let disk: AgentConfig = toml::from_str(&before).map_err(|_| FAILED)?;
-        if disk.agent.id != bundle.config.agent.id
-            || disk.agent.mode != AgentMode::OrcaHub
-            || !disk
-                .access
-                .allow_users
-                .iter()
-                .chain(&self.extra_allow_users)
-                .any(|id| id == user)
-        {
-            return Err(FAILED);
-        }
+        let before = self.handoff_snapshot(&bundle, msg).await.ok_or(FAILED)?;
         let client = self.orca_client().await;
         let (true, bots) = fetch_orca_bots(&client).await.map_err(|_| FAILED)? else {
             return Err(FAILED);
@@ -215,17 +195,24 @@ impl OrcaHubRuntime {
         if pending.is_some() || self.is_shutting_down() || self.mode_switch_tx.is_closed() {
             return Err(FAILED);
         }
+        let origin = ModeOrigin::from(msg).staged(
+            &self.api,
+            &bundle,
+            change.before.clone(),
+            change.after.clone(),
+            None,
+        );
         change.apply(&bundle.dir).map_err(|_| FAILED)?;
         if self
             .mode_switch_tx
-            .send((AgentMode::Orca, Some(ModeOrigin::from(msg))))
+            .send((AgentMode::Orca, Some(origin.clone())))
             .is_err()
         {
             change.rollback(&bundle.dir).map_err(|_| FAILED)?;
             return Err(FAILED);
         }
         *pending = Some(Pending {
-            origin: ModeOrigin::from(msg),
+            origin,
             change: Some(change),
         });
         Ok(())

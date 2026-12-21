@@ -90,11 +90,39 @@ struct FragmentBucket {
     created: Instant,
 }
 
-/// Runs the Feishu WebSocket Long Connection loop forever, emitting parsed event JSON payloads.
-pub async fn run_ws_loop(
+/// Only staged handoffs wait for a successful first handshake. Ordinary
+/// startup and subsequent reconnects retain the normal backoff loop.
+pub async fn start_ws_loop(
     api_host: String,
     creds: FeishuCredentials,
     event_tx: mpsc::UnboundedSender<Value>,
+    staged: bool,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let (ready, received) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(run_ws_loop(
+        api_host,
+        creds,
+        event_tx,
+        staged.then_some(ready),
+    ));
+    if staged
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(20), received).await,
+            Ok(Ok(()))
+        )
+    {
+        task.abort();
+        let _ = task.await;
+        bail!("Feishu WebSocket did not connect during mode transition");
+    }
+    Ok(task)
+}
+
+async fn run_ws_loop(
+    api_host: String,
+    creds: FeishuCredentials,
+    event_tx: mpsc::UnboundedSender<Value>,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -107,13 +135,18 @@ pub async fn run_ws_loop(
             Ok((ws_url, cfg, service_id)) => {
                 backoff_secs = cfg.reconnect_interval.clamp(2, 30);
                 info!(service_id, "connecting to Feishu WebSocket long connection");
-                if let Err(e) = serve_connection(&ws_url, service_id, cfg, &event_tx).await {
+                if let Err(e) =
+                    serve_connection(&ws_url, service_id, cfg, &event_tx, &mut ready).await
+                {
                     warn!("Feishu WebSocket disconnected: {e}");
                 }
             }
             Err(e) => {
                 error!("failed to fetch Feishu WS endpoint: {e}");
             }
+        }
+        if ready.is_some() {
+            return;
         }
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(60);
@@ -155,11 +188,15 @@ async fn serve_connection(
     service_id: i32,
     mut cfg: ClientConfig,
     event_tx: &mpsc::UnboundedSender<Value>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
     let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .context("WS handshake failed")?;
     info!(service_id, "Feishu WebSocket connected");
+    if let Some(ready) = ready.take() {
+        let _ = ready.send(());
+    }
 
     let (mut sink, mut stream) = ws_stream.split();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(cfg.ping_interval.max(15)));

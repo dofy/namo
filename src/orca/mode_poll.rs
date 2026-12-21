@@ -4,13 +4,18 @@ use super::{
     AgentBundle, BridgeExit, FeishuApi, FeishuModeCommand, HandoffBinding, OrcaLarkAppStatus,
     OrcaRpcClient, parse_feishu_mode_command,
 };
-use crate::config::{AgentConfig, AgentMode, replace_agent_config, set_agent_mode_in_toml};
+use crate::config::{AgentConfig, AgentMode, set_agent_mode_in_toml};
 use crate::db::Store;
 use crate::feishu::ModeOrigin;
 use serde_json::Value;
+use std::collections::HashSet;
+
+mod recovery;
+pub(super) use recovery::Recovery;
 use tracing::{info, warn};
 
 const MAX_AGE_MS: u64 = 30_000;
+const SKEW_MS: u64 = 5_000;
 const HISTORY_ATTEMPTS: u8 = 3;
 const HUB_HINT: &str = "请先发送 /mode orca-hub，再切换 Bot";
 
@@ -32,8 +37,14 @@ pub(super) struct ModePoll {
     store: Store,
     origin: ModeOrigin,
     bot: String,
-    // The lower bound is exclusive. Retrying a history read keeps the same window.
-    since: u64,
+    app_id: String,
+    region: String,
+    // Only Feishu create_time advances this watermark. Ties need message IDs.
+    since_feishu_ms: Option<u64>,
+    boundary_ids: HashSet<String>,
+    // Bound delayed pre-handoff history even if the last observed message is years old.
+    opened_ms: u64,
+    // Orca's local timestamp is only a wake-up hint.
     signal: u64,
     remaining: u8,
 }
@@ -59,32 +70,69 @@ impl ModePoll {
         let start = now_ms();
         Some(Self {
             store,
-            origin: ModeOrigin {
-                chat_id: chat,
-                private,
-            },
+            origin: ModeOrigin::new(chat, private),
             bot: binding.bot_id.clone(),
-            since: start,
+            app_id: binding.app_id.clone(),
+            region: binding.region.clone(),
+            since_feishu_ms: None,
+            boundary_ids: HashSet::new(),
+            opened_ms: start,
             signal: start,
             remaining: 0,
         })
     }
 
     pub(super) fn clear(self) {
-        if self.store.clear_orca_mode_origin().is_err() {
+        if self
+            .store
+            .clear_orca_mode_origin(&self.region, &self.app_id, &self.bot, &self.origin.chat_id)
+            .is_err()
+        {
             warn!("could not clear Orca mode origin");
         }
     }
 
+    // Snapshot the handoff before acknowledging it. If history is unavailable
+    // the first successful read establishes a baseline, never executes backlog.
+    pub(super) async fn prime(&mut self, api: &FeishuApi) -> Option<()> {
+        if self.since_feishu_ms.is_some() {
+            return Some(());
+        }
+        let items = api
+            .list_recent_messages(&self.origin.chat_id, 20)
+            .await
+            .ok()?;
+        let now = now_ms();
+        let mut watermark = 0;
+        for item in items {
+            if item["chat_id"] != self.origin.chat_id
+                || item.get("app_id").is_some_and(|a| a != &self.app_id)
+            {
+                return None;
+            }
+            let at = created_at(&item)?;
+            let id = item["message_id"].as_str()?;
+            if at > now + SKEW_MS || id.is_empty() {
+                return None;
+            }
+            if at > watermark {
+                self.boundary_ids.clear();
+                watermark = at;
+            }
+            if at == watermark {
+                self.boundary_ids.insert(id.to_owned());
+            }
+        }
+        self.since_feishu_ms = Some(watermark);
+        Some(())
+    }
+
     fn due(&mut self, signal: Option<u64>, now: u64) -> bool {
         let Some(at) = signal else { return false };
-        if at > now || now - at > MAX_AGE_MS || at < self.signal {
+        if at > now + SKEW_MS || now.saturating_sub(at) > MAX_AGE_MS || at < self.signal {
             return false;
         }
         if at > self.signal {
-            if self.remaining == 0 {
-                self.since = self.signal;
-            }
             self.signal = at;
             self.remaining = HISTORY_ATTEMPTS;
         }
@@ -107,19 +155,29 @@ impl ModePoll {
         if bound_app(std::slice::from_ref(app), binding).is_none()
             || api.app_id() != binding.app_id
             || self.bot != binding.bot_id
+            || self.app_id != binding.app_id
+            || self.region != binding.region
             || bundle.feishu_region() != binding.region
             || app.ws_state != "connected"
-            || !self.due(app.last_inbound_message_at, now_ms())
         {
+            return None;
+        }
+        if self.since_feishu_ms.is_none() {
+            self.prime(api).await?;
+            return None;
+        }
+        if !self.due(app.last_inbound_message_at, now_ms()) {
             return None;
         }
 
         // An unavailable or not-yet-visible history is retried on the next local tick.
         // bots.chats.lastAsked has no trustworthy Feishu origin or message identity.
-        let items = api
+        let mut items = api
             .list_recent_messages(&self.origin.chat_id, 20)
             .await
             .ok()?;
+        items.sort_by_key(|v| std::cmp::Reverse(created_at(v)));
+        let floor = self.since_feishu_ms?;
         let now = now_ms();
         let mut newest = true;
         for item in items {
@@ -128,15 +186,22 @@ impl ModePoll {
             else {
                 continue;
             };
-            if created <= self.since
-                || created > self.signal
+            if created < floor
+                || self.opened_ms.saturating_sub(created) > SKEW_MS
+                || created > now + SKEW_MS
                 || now.saturating_sub(created) > MAX_AGE_MS
             {
                 continue;
             }
-            // Feishu returns newest first. An ordinary, edited or quoted newer
-            // message must not uncover an older command on a later wake-up.
-            self.remaining = 0;
+            // Advance even on ordinary messages. Delayed history must not revive
+            // a superseded switch. Equal timestamps still admit new IDs.
+            if created > self.since_feishu_ms? {
+                self.boundary_ids.clear();
+                self.since_feishu_ms = Some(created);
+            }
+            if Some(created) == self.since_feishu_ms && !self.boundary_ids.insert(id.to_owned()) {
+                continue;
+            }
             let text = crate::feishu::standalone_control_text(
                 &item,
                 app.bot_open_id.as_deref(),
@@ -171,8 +236,9 @@ impl ModePoll {
                 let disk: AgentConfig = toml::from_str(raw).ok()?;
                 if disk.agent.mode != AgentMode::Orca
                     || disk.agent.id != bundle.config.agent.id
+                    || !crate::feishu::mode::same_app_settings(&bundle.config, &disk)
                     || disk.orca.bot_id != bundle.config.orca.bot_id
-                    || !authorized(app, &disk, extra_users, sender)
+                    || !authorized(app.owner_open_id.as_deref(), &disk, extra_users, sender)
                     || (!self.origin.private
                         && disk.access.require_mention_in_group
                         && !text.starts_with("@_user_"))
@@ -184,10 +250,13 @@ impl ModePoll {
             }
             // Shared with native/Hub inbound dedup, including after a restart or
             // WS redelivery. Claim before any side effect, also on unknown send outcome.
-            match self
-                .store
-                .record_message(id, &self.origin.chat_id, sender, "in", &text)
-            {
+            match self.store.claim_direct_command(
+                (&self.region, &self.app_id, &self.bot),
+                (&self.origin.chat_id, self.origin.private),
+                id,
+                sender,
+                &text,
+            ) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(_) => return None,
@@ -196,19 +265,26 @@ impl ModePoll {
                 FeishuModeCommand::SwitchMode(target) => {
                     let persisted = snapshot.map_err(anyhow::Error::from).and_then(|raw| {
                         let updated = set_agent_mode_in_toml(&raw, target)?;
-                        replace_agent_config(&bundle.dir, &raw, &updated)
+                        let origin = self.origin.clone().staged(
+                            api,
+                            bundle,
+                            raw,
+                            updated,
+                            Some(binding.bot_id.clone()),
+                        );
+                        origin.apply()?;
+                        Ok(origin)
                     });
-                    if persisted.is_err() {
-                        warn!("Orca mode switch was not persisted; keeping the current connection");
-                        "切换失败，无法保存模式，仍由 Orca 直连。".to_owned()
-                    } else {
+                    if let Ok(origin) = persisted {
                         info!(%target, "accepted verified Feishu mode switch");
-                        // Only the destination runtime sends a confirmation.
+                        // The destination retires the direct origin only once ready.
                         return Some(BridgeExit::SwitchMode {
                             target,
-                            origin: Some(self.origin.clone()),
+                            origin: Some(origin),
                         });
                     }
+                    warn!("Orca mode switch was not persisted; keeping the current connection");
+                    "切换失败，无法保存模式，仍由 Orca 直连。".to_owned()
                 }
                 FeishuModeCommand::Status => format!(
                     "当前模式：orca（整个应用直连 {}，WS：{}）",
@@ -218,16 +294,84 @@ impl ModePoll {
                 FeishuModeCommand::AlreadyOrca => "当前已是 Orca 直连模式。".to_owned(),
                 FeishuModeCommand::HubOnly => HUB_HINT.to_owned(),
             };
-            if api
-                .send_markdown_post(&self.origin.chat_id, &reply)
-                .await
-                .is_err()
-            {
-                warn!("Orca control reply not confirmed; not retrying");
-            }
+            send_notice(api, bundle, &self.origin.chat_id, &reply, false).await;
         }
         None
     }
+}
+
+/// Never start another receiver while the previous WebSocket may still own the app.
+pub(super) async fn finish(
+    client: &OrcaRpcClient,
+    binding: &HandoffBinding,
+    poll: Option<ModePoll>,
+    exit: BridgeExit,
+    disconnect_on_stop: bool,
+) -> anyhow::Result<BridgeExit> {
+    if matches!(exit, BridgeExit::Shutdown) && !disconnect_on_stop {
+        return Ok(exit);
+    }
+    if super::disconnect_feishu_handoff(client, &binding.bot_id, &binding.app_id)
+        .await
+        .is_err()
+    {
+        warn!("Orca disconnect was not confirmed");
+        if let BridgeExit::SwitchMode { origin, .. } = &exit {
+            if let Some(origin) = origin
+                && origin.fail().await
+            {
+                // Re-enter the restored direct runtime, keeping its original pin.
+                return Ok(BridgeExit::SwitchMode {
+                    target: crate::config::AgentMode::Orca,
+                    origin: None,
+                });
+            }
+            anyhow::bail!("cannot start another Feishu receiver without a confirmed disconnect");
+        }
+    } else if matches!(exit, BridgeExit::SwitchMode { origin: None, .. })
+        && let Some(poll) = poll
+    {
+        poll.clear();
+    }
+    Ok(exit)
+}
+
+pub(crate) async fn send_notice(
+    api: &FeishuApi,
+    bundle: &AgentBundle,
+    chat: &str,
+    text: &str,
+    sensitive: bool,
+) {
+    let Ok(id) = api.send_markdown_post(chat, text).await else {
+        warn!("Orca notice not confirmed; not retrying");
+        return;
+    };
+    let content = if sensitive {
+        "Orca 直连需要配对（配对码已隐藏）"
+    } else {
+        text
+    };
+    if id.trim().is_empty()
+        || Store::open(&bundle.db_path)
+            .and_then(|store| {
+                store.record_message(
+                    &format!("out_{id}"),
+                    chat,
+                    &bundle.config.agent.id,
+                    "out",
+                    content,
+                )
+            })
+            .is_err()
+    {
+        warn!("Orca notice audit not confirmed; not resending");
+    }
+}
+
+fn created_at(item: &Value) -> Option<u64> {
+    let at = &item["create_time"];
+    at.as_u64().or_else(|| at.as_str()?.parse().ok())
 }
 
 fn source<'a>(
@@ -239,8 +383,7 @@ fn source<'a>(
 ) -> Option<(&'a str, &'a str, u64)> {
     let id = item["message_id"].as_str()?;
     let sender = item["sender"]["id"].as_str()?;
-    let at = &item["create_time"];
-    let created = at.as_u64().or_else(|| at.as_str()?.parse().ok())?;
+    let created = created_at(item)?;
     if id.trim().is_empty()
         || sender.trim().is_empty()
         || item["chat_id"] != chat
@@ -252,23 +395,25 @@ fn source<'a>(
     {
         return None;
     }
-    authorized(app, &bundle.config, extra, sender).then_some((id, sender, created))
+    authorized(app.owner_open_id.as_deref(), &bundle.config, extra, sender)
+        .then_some((id, sender, created))
 }
 
-fn authorized(
-    app: &OrcaLarkAppStatus,
+pub(crate) fn authorized(
+    owner: Option<&str>,
     config: &AgentConfig,
     extra: &[String],
     sender: &str,
 ) -> bool {
     // A public chat/allow_all grants conversation access, not daemon control.
-    app.owner_open_id.as_deref() == Some(sender)
-        || config
-            .access
-            .allow_users
-            .iter()
-            .chain(extra)
-            .any(|u| u == sender)
+    !sender.trim().is_empty()
+        && (owner == Some(sender)
+            || config
+                .access
+                .allow_users
+                .iter()
+                .chain(extra)
+                .any(|u| u == sender))
 }
 
 #[cfg(test)]

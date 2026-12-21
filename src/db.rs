@@ -247,8 +247,8 @@ impl Store {
         Ok(res)
     }
 
-    // Only a Feishu handoff can pin a control chat. The most recent inbound
-    // message may be from an unrelated (even quarantined) conversation.
+    // Only an explicit handoff may replace an origin. Recovery must use the
+    // insert-only path below, never an arbitrary last active conversation.
     pub fn orca_mode_origin(
         &self,
         region: &str,
@@ -274,11 +274,69 @@ impl Store {
             .optional()?)
     }
 
-    pub fn clear_orca_mode_origin(&self) -> Result<()> {
+    // Check the currently pinned scope and claim the message in one statement.
+    // A network lookup started before another handoff cannot revive its old chat.
+    pub(crate) fn claim_direct_command(
+        &self,
+        scope: (&str, &str, &str),
+        origin: (&str, bool),
+        id: &str,
+        sender: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO messages (message_id, chat_id, sender_id, direction, content, created_at)
+             SELECT ?6, chat_id, ?7, 'in', ?8, ?9 FROM orca_mode_origin
+             WHERE singleton = 1 AND region = ?1 AND app_id = ?2 AND bot_id = ?3 AND chat_id = ?4 AND private = ?5",
+            params![scope.0, scope.1, scope.2, origin.0, origin.1, id, sender, text, Utc::now().to_rfc3339()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    // Historical IDs are lookup hints only. Do not read message text or
+    // quarantine, and take at most one message per chat for this sender.
+    pub(crate) fn inbound_anchors(&self, sender: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT chat_id, message_id FROM messages
+             WHERE rowid IN (
+                 SELECT MAX(rowid) FROM messages
+                 WHERE direction = 'in' AND sender_id = ?1
+                   AND chat_id GLOB 'oc_?*' AND message_id GLOB 'om_?*'
+                 GROUP BY chat_id
+             ) ORDER BY rowid DESC LIMIT 9",
+        )?;
+        let rows = stmt.query_map([sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn recover_private_origin(
+        &self,
+        region: &str,
+        app_id: &str,
+        bot_id: &str,
+        chat: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO orca_mode_origin (singleton, region, app_id, bot_id, chat_id, private)
+             VALUES (1, ?1, ?2, ?3, ?4, 1)",
+            params![region, app_id, bot_id, chat],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn clear_orca_mode_origin(
+        &self,
+        region: &str,
+        app_id: &str,
+        bot_id: &str,
+        chat: &str,
+    ) -> Result<()> {
         self.conn
             .lock()
             .unwrap()
-            .execute("DELETE FROM orca_mode_origin", [])?;
+            .execute("DELETE FROM orca_mode_origin WHERE region=?1 AND app_id=?2 AND bot_id=?3 AND chat_id=?4",
+                params![region, app_id, bot_id, chat])?;
         Ok(())
     }
 

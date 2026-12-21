@@ -25,6 +25,7 @@ use crate::feishu::api::FeishuApi;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod mode_poll;
+pub(crate) use mode_poll::{authorized as mode_authorized, send_notice as send_mode_notice};
 
 const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
 const MAX_LOCAL_RPC_BYTES: usize = 16 * 1024 * 1024;
@@ -118,6 +119,25 @@ pub enum NlModeCommand {
     },
 }
 
+// An explicit slash request only gives guidance. An unfamiliar, ambiguous or
+// long name is still a request, but a discussion or a second command isn't.
+fn direct_selector(s: &str) -> bool {
+    !s.contains([
+        '?', '？', '。', '，', ',', ';', '；', '`', '/', '\\', ':', '：', '"', '“', '”',
+    ]) && ![
+        "为什么",
+        "怎么办",
+        "怎么用",
+        "是什么意思",
+        "这个命令",
+        "指令失效",
+        "命令失效",
+        "有什么用",
+    ]
+    .iter()
+    .any(|phrase| s.contains(phrase))
+}
+
 /// Accept a standalone Feishu command, never the last line of a prompt or quote.
 pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
     let candidate = raw.trim();
@@ -129,14 +149,13 @@ pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
     let verb = parts.next()?;
     if verb.eq_ignore_ascii_case("/bot") {
         let selector = parts.collect::<Vec<_>>().join(" ");
-        return (selector.is_empty() || is_valid_nl_mode_bot_selector(&selector))
-            .then_some(FeishuModeCommand::HubOnly);
+        return direct_selector(&selector).then_some(FeishuModeCommand::HubOnly);
     }
     if verb.eq_ignore_ascii_case("/mode") {
         let target = parts.next().map(str::to_ascii_lowercase);
         let selector = parts.collect::<Vec<_>>().join(" ");
         if !selector.is_empty() {
-            return (target.as_deref() == Some("orca") && is_valid_nl_mode_bot_selector(&selector))
+            return (target.as_deref() == Some("orca") && direct_selector(&selector))
                 .then_some(FeishuModeCommand::HubOnly);
         }
         return match target.as_deref() {
@@ -1734,6 +1753,22 @@ pub(crate) fn normalize_orca_session_addr(raw: &str) -> String {
     format!("orca_session_id:{bare}")
 }
 
+pub(crate) async fn paired_owner(
+    client: &OrcaRpcClient,
+    app_id: &str,
+    region: &str,
+) -> Option<String> {
+    let apps = fetch_orca_lark_apps(client).await.ok()?;
+    let mut matches = apps
+        .into_iter()
+        .filter(|a| a.app_id == app_id && a.region == region);
+    let app = matches.next()?;
+    if matches.next().is_some() || app.pairing_code.is_some() {
+        return None;
+    }
+    app.owner_open_id.filter(|s| !s.trim().is_empty())
+}
+
 async fn fetch_orca_lark_apps(client: &OrcaRpcClient) -> Result<Vec<OrcaLarkAppStatus>> {
     let val = client.call("bots.lark.state", None, RPC_TIMEOUT).await?;
     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -2114,8 +2149,13 @@ pub async fn run_orca_bridge(
     confirm_target(&binding);
     log_handoff_binding(&binding);
     let mut mode_poll = mode_poll::ModePoll::open(&initial, &binding, origin);
+    let mut recovery = mode_poll::Recovery::default();
+    if let Some(poll) = mode_poll.as_mut() {
+        poll.prime(&feishu_api).await;
+    }
 
     if let Some(origin) = origin {
+        origin.commit();
         let cid = &origin.chat_id;
         let notice = if binding.pairing_code.is_some() && !origin.private {
             "Orca 直连尚需确认归属。请在本机 Orca 查看配对码，在私聊中完成配对。".to_owned()
@@ -2138,17 +2178,14 @@ pub async fn run_orca_bridge(
                 binding.bot_name, binding.ws_state
             )
         };
-        if let Err(e) = feishu_api.send_markdown_post(cid, &notice).await {
-            warn!("failed to send Orca switch confirmation to Feishu: {e}");
-        } else if let Ok(store) = Store::open(&initial.db_path) {
-            let _ = store.record_message(
-                &format!("out_{}", Uuid::new_v4()),
-                cid,
-                &initial.config.agent.id,
-                "out",
-                &notice,
-            );
-        }
+        mode_poll::send_notice(
+            &feishu_api,
+            &initial,
+            cid,
+            &notice,
+            binding.pairing_code.is_some(),
+        )
+        .await;
     }
 
     let state = Arc::new(RwLock::new(binding.clone()));
@@ -2282,6 +2319,9 @@ pub async fn run_orca_bridge(
                         *state.write().await = binding.clone();
                     }
 
+                    if mode_poll.is_none() {
+                        mode_poll = recovery.try_open(&current_api, &current_bundle, &binding, app, extra_allow_users).await;
+                    }
                     if let Some(poll) = mode_poll.as_mut()
                         && let Some(exit) = poll.check(
                             &managed.client,
@@ -2357,30 +2397,17 @@ pub async fn run_orca_bridge(
     };
 
     ipc_task.abort();
-    if matches!(exit_reason, BridgeExit::SwitchMode { .. })
-        && let Some(poll) = mode_poll
-    {
-        poll.clear();
-    }
-
-    // Always disconnect Orca's Lark WS when explicitly switching to another mode so the
-    // two runtimes never fight over the same Feishu app_id; on normal shutdown honor `disconnect_on_stop`.
-    let should_disconnect = current_bundle.config.orca.disconnect_on_stop
-        || matches!(exit_reason, BridgeExit::SwitchMode { .. });
-    if should_disconnect {
-        match disconnect_feishu_handoff(&managed.client, &binding.bot_id, &binding.app_id).await {
-            Ok(()) => info!(
-                bot_id = %binding.bot_id,
-                app_id = %binding.app_id,
-                "disconnected Feishu app from Orca cleanly"
-            ),
-            Err(e) => warn!("could not disconnect Feishu app from Orca on shutdown: {e}"),
-        }
-    }
-
+    let result = mode_poll::finish(
+        &managed.client,
+        &binding,
+        mode_poll,
+        exit_reason,
+        current_bundle.config.orca.disconnect_on_stop,
+    )
+    .await;
     managed.stop_managed_child().await;
     let _ = fs::remove_file(&ipc_socket);
-    Ok(exit_reason)
+    result
 }
 
 fn log_handoff_binding(b: &HandoffBinding) {

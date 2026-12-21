@@ -91,7 +91,13 @@ async fn real_hub_entry_checks_sender_and_inherits_only_this_chats_live_bot_once
         json!(json!({"text":"@_user_1 /mode orca"}).to_string());
     rt.clone().handle_raw_event(mention).await;
     assert!(rx.try_recv().is_err());
-    assert!(f.calls.lock().unwrap().is_empty());
+    assert!(
+        f.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(name, _)| name == "bots.lark.state")
+    );
     rt.clone().handle_raw_event(event("real", "owner")).await;
     rt.clone().handle_raw_event(event("real", "owner")).await;
     let received = timeout(Duration::from_secs(4), rx.recv()).await.unwrap();
@@ -114,13 +120,10 @@ async fn real_hub_entry_checks_sender_and_inherits_only_this_chats_live_bot_once
             .session_id,
         "home-old"
     );
-    assert!(
-        f.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(m, _)| matches!(m.as_str(), "status.get" | "bots.list" | "bots.chats"))
-    );
+    assert!(f.calls.lock().unwrap().iter().all(|(m, _)| matches!(
+        m.as_str(),
+        "status.get" | "bots.list" | "bots.chats" | "bots.lark.state"
+    )));
     assert!(
         f.history.lock().unwrap().sent.is_empty(),
         "no extra pending receipt"
@@ -224,7 +227,13 @@ async fn natural_language_inherits_only_the_senders_chat_and_chat_grants_cannot_
     guest.sender_open_id = "guest".into();
     rt.process_authorized_message(guest).await.unwrap();
     assert!(rx.try_recv().is_err());
-    assert!(f.calls.lock().unwrap().is_empty());
+    assert!(
+        f.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(name, _)| name == "bots.lark.state")
+    );
     rt.process_authorized_message(msg("origin", "切到 orca 模式"))
         .await
         .unwrap();
@@ -337,4 +346,121 @@ fn failed_write_and_rollback_do_not_clobber_later_edits() {
     assert!(
         help.contains("整个应用") && help.contains("模型回复") && help.contains("一次 Namo 回执")
     );
+}
+
+fn paired(f: &Fixture, region: &str, user: &str) -> serde_json::Value {
+    json!({"appId":f.api.app_id(),"region":region,"ownerOpenId":user,"botId":"master","wsState":"connected"})
+}
+
+#[tokio::test]
+async fn only_paired_owner_of_this_app_region_can_switch_hub_without_explicit_grant() {
+    for command in [
+        "/mode native",
+        "切回原生模式",
+        "/mode orca",
+        "切到 orca 模式",
+    ] {
+        let (f, rt, mut rx) = setup().await;
+        let raw = f.config().replace(
+            "allow_users = [\"owner\"]",
+            "allow_users = []\nallow_all = true\nallow_chats = [\"origin\"]",
+        );
+        fs::write(f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        rt.bundle.write().await.config = toml::from_str(&raw).unwrap();
+        bind(&rt, "origin", "home-master");
+        let allowed = paired(&f, "feishu", "owner");
+        let mut wrong_app = allowed.clone();
+        wrong_app["appId"] = json!("other");
+        let mut pending = allowed.clone();
+        pending["pairingCode"] = json!("pending");
+        for apps in [
+            json!([]),
+            json!([wrong_app]),
+            json!([paired(&f, "lark", "owner")]),
+            json!([paired(&f, "feishu", "guest")]),
+            json!([allowed, allowed]),
+            json!([pending]),
+        ] {
+            *f.apps.lock().unwrap() = apps;
+            rt.process_authorized_message(msg("origin", command))
+                .await
+                .unwrap();
+            assert!(rx.try_recv().is_err(), "{command}");
+            assert_eq!(f.config(), raw);
+        }
+        *f.apps.lock().unwrap() = json!([allowed]);
+        rt.process_authorized_message(msg("origin", command))
+            .await
+            .unwrap();
+        let (mode, origin) = rx.try_recv().unwrap();
+        assert_eq!(
+            mode,
+            if command.contains("orca") {
+                AgentMode::Orca
+            } else {
+                AgentMode::Native
+            }
+        );
+        assert_eq!(
+            f.history.lock().unwrap().sent.len(),
+            6,
+            "denials only, no pre-ack"
+        );
+        assert!(origin.unwrap().fail().await);
+        assert_eq!(f.config(), raw);
+    }
+}
+
+#[tokio::test]
+async fn hub_native_compare_and_replace_preserves_a_concurrent_edit() {
+    let (f, rt, mut rx) = setup().await;
+    let message = msg("origin", "/mode native");
+    let before = rt.handoff_snapshot(&f.bundle, &message).await.unwrap();
+    let change = crate::feishu::mode::prepare(
+        &message,
+        &f.api,
+        &f.bundle,
+        before.clone(),
+        AgentMode::Native,
+        None,
+    )
+    .unwrap();
+    let edited = format!("{before}# external update\n");
+    fs::write(f.bundle.dir.join("agent.toml"), &edited).unwrap();
+    assert!(change.apply().is_err());
+    assert_eq!(f.config(), edited);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn later_disconnect_after_confirmed_selection_never_rewinds_hub_or_config() {
+    let (f, rt, mut rx) = setup().await;
+    bind(&rt, "origin", "home-old");
+    rt.process_authorized_message(msg("origin", "/mode orca Master"))
+        .await
+        .unwrap();
+    let origin = rx.try_recv().unwrap().1.unwrap();
+    let change = rt
+        .pending_mode_origin
+        .lock()
+        .await
+        .take()
+        .unwrap()
+        .change
+        .unwrap();
+    let config = f.config();
+    change.sync_hub_active_target_to_bot().unwrap();
+    origin.commit();
+    bind(&rt, "origin", "newer-choice");
+    assert!(!origin.fail().await);
+    assert_eq!(f.config(), config);
+    assert_eq!(
+        rt.store
+            .get_session(&hub_session_key("origin"))
+            .unwrap()
+            .unwrap()
+            .session_id,
+        "newer-choice"
+    );
+    assert!(f.history.lock().unwrap().sent.is_empty());
 }

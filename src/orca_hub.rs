@@ -11,13 +11,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{AgentBundle, AgentMode, set_agent_mode_in_dir};
+use crate::config::{AgentBundle, AgentMode};
 use crate::daemon::{IpcRequest, IpcResponse};
 use crate::db::Store;
 use crate::engine::ToolStepInfo;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{self, CardPhase, CardRenderState};
-use crate::feishu::ws::run_ws_loop;
+use crate::feishu::ws::start_ws_loop;
 use crate::feishu::{
     CardDelivery, InFlightGuard, InboundMessage, format_shutdown_interrupted_body,
     parse_inbound_event, prepare_outbound_reply, send_plain_reply_to,
@@ -179,7 +179,7 @@ pub async fn run_orca_hub(
     agent_dir: &Path,
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
-    switched_notify_chat: Option<String>,
+    switched_notify_chat: Option<&ModeOrigin>,
 ) -> Result<HubExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -239,6 +239,26 @@ pub async fn run_orca_hub(
     });
     runtime.init_bot_identity().await;
 
+    // Do not start other tasks or announce success before a staged handoff connects.
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let ws_task = match start_ws_loop(api_host, creds, ev_tx, switched_notify_chat.is_some()).await
+    {
+        Ok(task) => task,
+        Err(err) => {
+            managed.stop_managed_child().await;
+            return Err(err);
+        }
+    };
+
+    if let Some(origin) = switched_notify_chat
+        && let Err(err) = origin.verify(&*bundle_lock.read().await, creds_override)
+    {
+        ws_task.abort();
+        let _ = ws_task.await;
+        managed.stop_managed_child().await;
+        return Err(err);
+    }
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to native / orca)
     let _watcher = start_hub_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
 
@@ -252,11 +272,9 @@ pub async fn run_orca_hub(
         }
     });
 
-    // 3. Feishu WebSocket long-connection loop
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let ws_task = tokio::spawn(run_ws_loop(api_host, creds, ev_tx));
-
-    if let Some(cid) = switched_notify_chat.as_deref() {
+    if let Some(origin) = switched_notify_chat {
+        origin.commit();
+        let cid = &origin.chat_id;
         let active_hint = match runtime.resolve_active_target(cid).await {
             Some(t) => format!(
                 "\n- 当前绑定目标：**{}**（`{}` · `{}`）",
@@ -271,18 +289,8 @@ pub async fn run_orca_hub(
              - 常用指令：`/projects` · `/sessions` · `/bots` · `/use <编号>` · `/bot <名称>` · `/new <项目>` · `/history` · `/help`\n\
              - 切换模式：`/mode native` | `/mode orca [Bot名]`"
         );
-        if let Err(e) = api.send_markdown_post(cid, &notice).await {
-            warn!("failed to send orca-hub confirmation to Feishu: {e}");
-        } else {
-            let agent_id = bundle_lock.read().await.config.agent.id.clone();
-            let _ = store.record_message(
-                &format!("out_{}", uuid::Uuid::new_v4()),
-                cid,
-                &agent_id,
-                "out",
-                &notice,
-            );
-        }
+        let bundle = bundle_lock.read().await.clone();
+        crate::orca::send_mode_notice(&api, &bundle, cid, &notice, false).await;
     }
 
     let rt_ev = runtime.clone();
@@ -355,6 +363,7 @@ pub async fn run_orca_hub(
     };
 
     ws_task.abort();
+    let _ = ws_task.await;
     ipc_task.abort();
 
     runtime.begin_shutdown();
@@ -445,22 +454,9 @@ impl OrcaHubRuntime {
             return;
         }
 
-        let handoff = handoff::is_handoff(&msg.text);
-        if handoff {
-            let raw = &ev["event"]["message"];
-            if ev["header"]["app_id"] != self.api.app_id()
-                || ev["event"]["sender"]["sender_type"] != "user"
-                || !matches!(raw["chat_type"].as_str(), Some("p2p" | "group"))
-                || crate::feishu::standalone_control_text(
-                    raw,
-                    bot_oid.as_deref(),
-                    raw["message_type"].as_str().unwrap_or_default(),
-                    raw["content"].as_str().unwrap_or_default(),
-                )
-                .is_none()
-            {
-                return;
-            }
+        let handoff = crate::feishu::mode::switches_mode(&msg.text, AgentMode::OrcaHub);
+        if handoff && !crate::feishu::mode::is_control_event(&ev, &self.api, bot_oid.as_deref()) {
+            return;
         }
         match self.store.record_message(
             &msg.message_id,
@@ -490,7 +486,8 @@ impl OrcaHubRuntime {
                 .extra_allow_users
                 .iter()
                 .any(|u| u == &msg.sender_open_id)
-            || access.allow_chats.iter().any(|c| c == &msg.chat_id);
+            || access.allow_chats.iter().any(|c| c == &msg.chat_id)
+            || (handoff && self.may_handoff(&msg).await);
 
         if !allowed {
             warn!(
@@ -632,10 +629,12 @@ impl OrcaHubRuntime {
             InFlightGuard::new(self.in_flight.clone(), self.in_flight_notify.clone());
 
         let trimmed = msg.text.trim();
-        if handoff::is_handoff(trimmed) && !self.may_handoff(&msg).await {
+        if crate::feishu::mode::switches_mode(trimmed, AgentMode::OrcaHub)
+            && !self.may_handoff(&msg).await
+        {
             self.send_and_record_plain_reply(
                 &msg,
-                "直连会接管整个飞书应用，仅允许明确授权的用户发起。",
+                "切换模式影响整个应用，仅允许已配对机主或明确授权的用户发起。",
             )
             .await?;
             return Ok(());
@@ -672,24 +671,43 @@ impl OrcaHubRuntime {
                     target: AgentMode::Native,
                     ..
                 } => {
-                    let dir = self.bundle.read().await.dir.clone();
+                    let bundle = self.bundle.read().await.clone();
+                    let Some(before) = self.handoff_snapshot(&bundle, &msg).await else {
+                        self.send_and_record_plain_reply(&msg, "权限或配置已变更，未切换模式。")
+                            .await?;
+                        return Ok(());
+                    };
+                    let origin = crate::feishu::mode::prepare(
+                        &msg,
+                        &self.api,
+                        &bundle,
+                        before,
+                        AgentMode::Native,
+                        None,
+                    )?;
                     let mut pending = self.pending_mode_origin.lock().await;
                     if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if set_agent_mode_in_dir(&dir, AgentMode::Native).is_err() {
+                    if self.mode_switch_tx.is_closed() || origin.apply().is_err() {
                         drop(pending);
                         self.send_and_record_plain_reply(&msg, "切换失败，无法保存模式。")
                             .await?;
                         return Ok(());
                     }
+                    if self
+                        .mode_switch_tx
+                        .send((AgentMode::Native, Some(origin.clone())))
+                        .is_err()
+                    {
+                        drop(pending);
+                        origin.fail().await;
+                        return Ok(());
+                    }
                     *pending = Some(handoff::Pending {
-                        origin: ModeOrigin::from(&msg),
+                        origin,
                         change: None,
                     });
-                    let _ = self
-                        .mode_switch_tx
-                        .send((AgentMode::Native, Some(ModeOrigin::from(&msg))));
                 }
                 HubSlashAction::SwitchMode { .. } => return Ok(()),
             }
@@ -2966,7 +2984,7 @@ fn format_hub_help() -> String {
      - `/mode [native|orca [Bot名]|orca-hub]` 或说「切回原生模式 / 切到 orca 模式」：实时切换模式\n\n\
      **路由与模式说明：**\n\
      - Bot 与会话切换仅在 `orca-hub` 模式下按当前聊天独立生效；绑定后直接发普通消息即通过 CardKit 卡片实时对话（与 `Orca.app` 双向同步）。\n\
-     - 无参 `/mode orca`（或说「切到 orca 模式」）会自动继承当前聊天已绑定的 Hub Bot，接管整个应用。显式 Bot 名优先。\n\
+     - 无参 `/mode orca`（或说「切到 orca 模式」）会自动继承当前聊天已绑定的 Hub Bot，接管整个应用。显式 Bot 名优先。切换模式仅限已配对机主或明确授权用户。\n\
      - `orca` 直连模式下不支持换绑 Bot（需先发 `/mode orca-hub` 切回 Hub）；在直连模式下发 `/mode` 命令可能先收到模型回复、再收到一次 Namo 回执。"
         .to_string()
 }

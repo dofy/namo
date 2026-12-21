@@ -13,10 +13,7 @@ fn item(id: &str, at: u64, text: &str) -> Value {
 }
 
 fn origin() -> ModeOrigin {
-    ModeOrigin {
-        chat_id: "origin".into(),
-        private: true,
-    }
+    ModeOrigin::new("origin".into(), true)
 }
 
 struct Case {
@@ -46,7 +43,8 @@ impl Case {
         }))
         .unwrap();
         let mut poll = ModePoll::open(&f.bundle, &binding, Some(&origin())).unwrap();
-        poll.since = at - 100;
+        poll.since_feishu_ms = Some(at - 100);
+        poll.opened_ms = at - 100;
         poll.signal = at - 100;
         Self {
             f,
@@ -118,6 +116,13 @@ async fn trusted_switch_is_persisted_once_before_the_receiving_runtime_confirms(
 async fn direct_bot_requests_only_guide_once_per_id_even_on_unknown_send_outcome() {
     let mut c = Case::new().await;
     let before = c.f.config();
+    c.f.catalog.lock().unwrap()["bots"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"id":"other","name":"Engineer AGY"}),
+            json!({"id":"product","name":"PM"}),
+        ]);
     for (n, text) in [
         "/bot master",
         "/bot master",
@@ -126,12 +131,23 @@ async fn direct_bot_requests_only_guide_once_per_id_even_on_unknown_send_outcome
         "/mode orca Master",
         "切到 orca Engineer Codex",
         "切到 Master",
+        "找 Master",
         "绑定目标换成 Master",
+        "切到 Master，你好",
+        "切到第 2 个 bot",
+        "切到 Engineer",
+        "切到 Engineercodex",
+        "切到 产品经理",
+        "/bot Unknown",
+        "/bot Engineer With A Very Long Multi Word Name 123456789",
+        "/mode orca Unknown Engineering Product Service Team",
+        "/bot Engineer",
     ]
     .iter()
     .enumerate()
     {
         c.f.history.lock().unwrap().fail_send = n == 0;
+        c.f.history.lock().unwrap().no_receipt = n == 1;
         let msg = item(&format!("m{n}"), c.at, text);
         assert_eq!(c.run(msg.clone()).await, None);
         assert_eq!(c.run(msg.clone()).await, None);
@@ -151,6 +167,20 @@ async fn direct_bot_requests_only_guide_once_per_id_even_on_unknown_send_outcome
         drop(state);
         c.next();
     }
+    let sent = c.f.history.lock().unwrap().sent.len();
+    let audited = c
+        .poll
+        .store
+        .search_messages(None, None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.direction == "out" && r.content == HUB_HINT)
+        .count();
+    assert_eq!(
+        audited,
+        sent - 2,
+        "failed and unconfirmed sends have no positive audit"
+    );
     assert_eq!(before, c.f.config());
     assert!(
         c.f.calls
@@ -200,6 +230,11 @@ async fn ignores_unproven_senders_chats_edits_replies_and_non_commands() {
         "/mode native please",
         "/model native",
         "ordinary text",
+        "找一下 namo",
+        "找 bug",
+        "找一下最近的报错",
+        "找 Unknown",
+        "找 Master 分支的提交",
         "切到深色模式",
         "把数据库换成 postgres",
         "切到 Master 分支",
@@ -210,6 +245,8 @@ async fn ignores_unproven_senders_chats_edits_replies_and_non_commands() {
         "@_user_1 /mode native",
         "> /mode native",
         "/bot master?",
+        "/bot Master 这个命令失效了",
+        "/bot Master /mode native",
         "切到 Master？",
     ] {
         assert!(c.run(item(text, c.at, text)).await.is_none(), "{text}");
@@ -285,6 +322,7 @@ async fn restart_restores_only_the_handoff_chat_and_never_replays_messages() {
         .record_message("other", "other", "guest", "in", "/mode native")
         .unwrap();
     c.poll = ModePoll::open(&c.f.bundle, &c.binding, None).unwrap();
+    c.poll.opened_ms = c.at;
     assert_eq!(c.poll.origin, origin());
     assert_eq!(c.run(msg).await, None);
     c.poll.signal = c.at;
@@ -392,12 +430,10 @@ async fn one_tick_distinguishes_new_ids_and_duplicates_without_reviving_a_switch
 #[tokio::test]
 async fn group_origin_still_requires_a_verified_bot_mention_after_restart() {
     let mut c = Case::new().await;
-    let group = ModeOrigin {
-        private: false,
-        ..origin()
-    };
+    let group = ModeOrigin::new("origin".into(), false);
     ModePoll::open(&c.f.bundle, &c.binding, Some(&group)).unwrap();
     c.poll = ModePoll::open(&c.f.bundle, &c.binding, None).unwrap();
+    c.poll.opened_ms = c.at;
     assert_eq!(c.poll.origin, group);
     c.poll.signal = c.at - 1;
     c.f.bundle.config.access.require_mention_in_group = true;
@@ -433,3 +469,5 @@ async fn post_must_be_plain_and_the_only_standalone_text() {
         })
     ));
 }
+
+mod review;

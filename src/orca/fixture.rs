@@ -7,6 +7,9 @@ use tokio::net::TcpListener;
 
 #[derive(Default)]
 pub(crate) struct History {
+    pub metadata: std::collections::HashMap<String, Value>,
+    pub lookups: Vec<String>,
+    pub no_receipt: bool,
     pub items: Vec<Value>,
     pub reads: usize,
     pub fail_read: bool,
@@ -22,6 +25,7 @@ pub(crate) struct Fixture {
     pub history: Arc<Mutex<History>>,
     pub calls: Arc<Mutex<Vec<(String, Value)>>>,
     pub catalog: Arc<Mutex<Value>>,
+    pub apps: Arc<Mutex<Value>>,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -46,6 +50,8 @@ impl Fixture {
             ]
         })));
         let bots = catalog.clone();
+        let apps = Arc::new(Mutex::new(json!([])));
+        let state_apps = apps.clone();
         let rpc = tests::spawn_mock_orca_server(
             tmp.path(),
             "test",
@@ -59,7 +65,9 @@ impl Fixture {
                      "lastActivityAt":chrono::Utc::now().timestamp_millis()},
                     {"id":"closed","closed":true}
                 ]}),
-                "bots.lark.state" => json!({"ok":true,"value":{"apps":[]}}),
+                "bots.lark.state" => {
+                    json!({"ok":true,"value":{"apps":state_apps.lock().unwrap().clone()}})
+                }
                 "bots.lark.connectManual" => json!({"ok":false,"error":"refused"}),
                 _ => json!({}),
             },
@@ -95,19 +103,28 @@ impl Fixture {
                     if path.contains("tenant_access_token") {
                         json!({"code":0,"tenant_access_token":"local"})
                     } else if path.starts_with("GET ") {
-                        assert!(path.contains("container_id=origin"));
-                        state.reads += 1;
-                        if state.fail_read {
-                            json!({"code":1})
+                        if path.contains("/messages?") {
+                            assert!(path.contains("container_id=origin") || path.contains("container_id=oc_origin"));
+                            state.reads += 1;
+                            if state.fail_read {
+                                json!({"code":1})
+                            } else {
+                                json!({"code":0,"data":{"items":state.items}})
+                            }
                         } else {
-                            json!({"code":0,"data":{"items":state.items}})
+                            let key = path.split_whitespace().nth(1).unwrap().strip_prefix("/open-apis/im/v1/").unwrap();
+                            state.lookups.push(key.into());
+                            match state.metadata.get(key) {
+                                Some(value) => json!({"code":0,"data":value}),
+                                None => json!({"code":99991672}),
+                            }
                         }
                     } else {
                         state.sent.push(serde_json::from_slice(&body).unwrap());
                         if state.fail_send {
                             json!({"code":1})
-                        } else {
-                            json!({"code":0,"data":{"message_id":"reply"}})
+                        } else if state.no_receipt { json!({"code":0,"data":{}}) }
+                        else { json!({"code":0,"data":{"message_id":format!("reply-{}",state.sent.len())}})
                         }
                     }
                 }
@@ -131,6 +148,7 @@ impl Fixture {
             client,
             history,
             catalog,
+            apps,
             calls,
             tasks: [rpc, http],
         }
