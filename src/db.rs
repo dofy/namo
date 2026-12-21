@@ -748,6 +748,18 @@ CREATE TABLE IF NOT EXISTS running_binding (
     audit_id INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS last_chat_switch (
+    instance TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    sender_open_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    before_mode TEXT NOT NULL,
+    before_bot_id TEXT,
+    after_mode TEXT NOT NULL,
+    after_bot_id TEXT,
+    consumed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     chat_id TEXT PRIMARY KEY,
     engine TEXT NOT NULL,

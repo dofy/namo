@@ -40,7 +40,7 @@ launch = "serve"       # 没有运行中的 Orca 时：serve | desktop | none
 
 ## 使用提示
 
-- 实例模式或配置的 Bot 变化时，会[私信提醒已配对机主](./#owner-alerts)。`/bot` 和 `/use` 只切换当前聊天的目标，不触发提醒。
+- 经核验的 `/mode orca` 继承当前聊天的 Bot 后只发回执，不另发私信。聊天切换以外的模式或配置 Bot 变更会[私信提醒已配对机主](./#owner-alerts)。`/bot` 和 `/use` 只切换当前聊天的目标。
 - **编号从 1 开始。** `/bot 2`、`/use 2` 和 `/new 2` 分别使用 `/bots`、`/sessions` 和 `/projects` 的编号。「切到 2」按本聊天最近列出的 Bot 或会话选择，保留筛选条件。编号为 0、越界或列表为空时，Hub 只回复一条提示，不切换、不转发。
 - **按名称选择 Bot。** 如果「切到 Engineer」匹配到多个 Bot，Hub 会为每个候选给出可直接发送的命令，例如 `/bot Engineer Freefall`、`/bot Engineer AGY`。重名时使用 Bot ID，不给候选单独编号。
 - **一句话切换并发问。** 「切到 PM，帮我看下进度」会先切到该 Bot，再把问题发过去。

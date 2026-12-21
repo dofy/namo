@@ -2173,14 +2173,13 @@ pub async fn run_orca_bridge(
     log_handoff_binding(&binding);
     let mut mode_poll = mode_poll::ModePoll::open(&initial, &binding, origin);
     let mut recovery = mode_poll::Recovery::default();
+    let switch = origin.and_then(ModeOrigin::commit);
+    owner_alert::observe(&initial, &feishu_api, Some(&managed.client), None, switch);
     let mut receipt = if let Some(origin) = origin {
-        origin.commit();
         receipt::Receipt::start(origin, &initial, &feishu_api, &binding, creds_override)
     } else {
         receipt::Receipt::default()
     };
-    owner_alert::observe(&initial, &feishu_api, Some(&managed.client), None);
-
     let state = Arc::new(RwLock::new(binding.clone()));
     let ipc_sock_c = ipc_socket.clone();
     let ipc_state = state.clone();
@@ -2259,7 +2258,7 @@ pub async fn run_orca_bridge(
                                     // honor access revocations and the new on-disk bot selector.
                                     current_bundle.config.access = reloaded.config.access;
                                     current_bundle.config.orca.bot_id = reloaded.config.orca.bot_id;
-                                    owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None);
+                                    owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None, None);
                                     continue;
                                 }
                                 if binding.app_id != previous.app_id
@@ -2286,7 +2285,7 @@ pub async fn run_orca_bridge(
                                 health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
                                 last_ws_state = binding.ws_state.clone();
                                 log_handoff_binding(&binding);
-                                owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None);
+                                owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None, None);
                             }
                             Err(e) => warn!("hot-reload skipped (invalid Feishu credentials): {e}"),
                         }

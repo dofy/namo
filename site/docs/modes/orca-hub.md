@@ -40,7 +40,7 @@ Or switch a running daemon: `namo mode orca-hub`, `/mode orca-hub` in Feishu, or
 
 ## Tips
 
-- Changing the instance’s mode or configured bot sends a [private alert to the paired owner](./#owner-alerts). `/bot` and `/use` only change this chat’s target, so they do not send an alert.
+- A verified `/mode orca` that inherits this chat’s bot gets a receipt here, not an extra DM. Other changes to the mode or configured bot outside a verified chat switch send a [private alert to the paired owner](./#owner-alerts). `/bot` and `/use` only change this chat’s target.
 - **Numbers start at 1.** `/bot 2`, `/use 2` and `/new 2` use the numbers from `/bots`, `/sessions` and `/projects`, respectively. “Switch to 2” uses the last bot or session list shown in this chat, including any filter. For zero, an out-of-range number or an empty list, Hub replies once without switching or forwarding the message.
 - **Choose a bot by name.** If “switch to Engineer” matches several bots, Hub gives a command for each match, such as `/bot Engineer Freefall` or `/bot Engineer AGY`. It uses bot IDs for duplicate names and never renumbers the matches.
 - **Switch and ask in one message.** "switch to PM, how is the release going?" selects the bot and sends the question.

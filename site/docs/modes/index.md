@@ -47,7 +47,11 @@ From Feishu, with a command or plain language. Namo handles mode commands withou
 
 ### Owner alerts {#owner-alerts}
 
-On startup and reload, Namo compares `[agent].mode` and `[orca].bot_id` with the last running configuration in the instance’s `namo.db`. The first run sets a baseline. An unchanged restart sends nothing. A change sends one Feishu DM to the app’s paired owner with the instance, time, and old and new modes and bot names and IDs.
+On startup and reload, Namo compares `[agent].mode` and `[orca].bot_id` with the last running configuration in the instance’s `namo.db`. The first run and unchanged restarts send nothing.
+
+A verified Feishu mode switch gets a receipt in the chat, not an extra DM. Namo records the source, sender’s `open_id`, chat and old and new values for the last confirmed switch. This covers only the matching change, including a bot inherited from Hub. A failed or rolled-back switch cannot silence later alerts.
+
+Other changes send one Feishu DM to the app’s paired owner with the instance, time, and old and new modes and bot names and IDs.
 
 A matching allowed CLI audit entry adds the command and parent process name, never arguments or the approval reason. Otherwise the message says `no matching change record`. If Namo cannot verify the owner or confirm delivery, it logs an error and keeps running without resending.
 

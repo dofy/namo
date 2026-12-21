@@ -1,8 +1,39 @@
 use super::Store;
-use crate::config::AgentMode;
+use crate::config::{AgentConfig, AgentMode};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+#[derive(PartialEq)]
+pub(crate) struct Binding {
+    instance: String,
+    mode: AgentMode,
+    bot: Option<String>,
+}
+
+impl From<&AgentConfig> for Binding {
+    fn from(config: &AgentConfig) -> Self {
+        Self {
+            instance: config.agent.id.clone(),
+            mode: config.agent.mode,
+            bot: config
+                .orca
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        }
+    }
+}
+
+// Only the receiver committing a verified switch can supply this one-shot value.
+pub(crate) struct ChatSwitch {
+    pub sender_open_id: String,
+    pub chat_id: String,
+    pub before: Binding,
+    pub after: Binding,
+}
 
 pub(crate) struct BindingChange {
     pub before_mode: String,
@@ -18,10 +49,13 @@ pub(crate) struct BindingChange {
 impl Store {
     pub(crate) fn claim_binding_change(
         &self,
-        instance: &str,
-        mode: AgentMode,
-        bot: Option<&str>,
+        config: &AgentConfig,
+        switch: Option<ChatSwitch>,
     ) -> Result<Option<BindingChange>> {
+        let current = Binding::from(config);
+        let instance = &current.instance;
+        let mode = current.mode;
+        let bot = current.bot.as_deref();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let at = Utc::now().to_rfc3339();
@@ -43,19 +77,46 @@ impl Store {
              audit_id=excluded.audit_id",
             params![instance, mode.as_str(), bot, at, last_audit],
         )?;
-        // Claim before network I/O: never resend after an uncertain delivery.
-        tx.commit()?;
         let Some((before_mode, before_bot, since, first_audit)) = previous else {
+            tx.commit()?;
             return Ok(None);
         };
-        if before_mode == mode.as_str() && before_bot.as_deref() == bot {
+        // Persist only the consumed receipt, never a pending exemption that a
+        // rollback, crash or later edit could accidentally reuse.
+        let explained = switch.filter(|s| {
+            s.before.instance == *instance
+                && s.before.mode.as_str() == before_mode
+                && s.before.bot == before_bot
+                && s.after == current
+        });
+        if let Some(s) = &explained {
+            tx.execute(
+                "INSERT OR REPLACE INTO last_chat_switch
+                 (instance, source, sender_open_id, chat_id, before_mode, before_bot_id,
+                  after_mode, after_bot_id, consumed_at)
+                 VALUES (?1,'feishu',?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    instance,
+                    s.sender_open_id,
+                    s.chat_id,
+                    before_mode,
+                    before_bot,
+                    mode.as_str(),
+                    bot,
+                    at
+                ],
+            )?;
+        }
+        // Claim before network I/O: never resend after an uncertain delivery.
+        tx.commit()?;
+        if explained.is_some() || (before_mode == mode.as_str() && before_bot.as_deref() == bot) {
             return Ok(None);
         }
         Ok(Some(BindingChange {
             before_mode,
             before_bot,
             after_mode: mode,
-            after_bot: bot.map(String::from),
+            after_bot: current.bot,
             at,
             since,
             first_audit,

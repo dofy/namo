@@ -10,8 +10,12 @@ async fn setup() -> Fixture {
         "appId":f.api.app_id(), "region":"feishu", "botId":"old",
         "wsState":"connected", "ownerOpenId":"owner"
     }]);
-    assert!(observe(&f.bundle, &f.api, Some(&f.client), None).is_none());
+    assert!(reload(&f).is_none());
     f
+}
+
+fn reload(f: &Fixture) -> Option<JoinHandle<()>> {
+    observe(&f.bundle, &f.api, Some(&f.client), None, None)
 }
 
 fn text(f: &Fixture, index: usize) -> String {
@@ -43,13 +47,13 @@ fn audit(f: &Fixture, result: &str, target: &str, bot: Option<&str>, parent: &st
 #[tokio::test]
 async fn first_start_and_unchanged_restarts_are_silent_and_duplicate_reload_claims_once() {
     let mut f = setup().await;
-    assert!(observe(&f.bundle, &f.api, Some(&f.client), None).is_none());
+    assert!(reload(&f).is_none());
     assert!(f.calls.lock().unwrap().is_empty());
     f.bundle.config.orca.bot_id = Some("master".into());
-    let first = observe(&f.bundle, &f.api, Some(&f.client), None).unwrap();
-    assert!(observe(&f.bundle, &f.api, Some(&f.client), None).is_none());
+    let first = reload(&f).unwrap();
+    assert!(reload(&f).is_none());
     first.await.unwrap();
-    assert!(observe(&f.bundle, &f.api, Some(&f.client), None).is_none());
+    assert!(reload(&f).is_none());
     assert_eq!(f.history.lock().unwrap().sent.len(), 1);
     let msg = text(&f, 0);
     for field in [
@@ -73,10 +77,7 @@ async fn audit_matches_allowed_target_only_and_never_discloses_arguments_or_reas
     audit(&f, "allowed", "native", None, "wrong-mode");
     audit(&f, "allowed", "orca", Some("old"), "wrong-bot");
     f.bundle.config.orca.bot_id = Some("master".into());
-    observe(&f.bundle, &f.api, Some(&f.client), None)
-        .unwrap()
-        .await
-        .unwrap();
+    reload(&f).unwrap().await.unwrap();
     let msg = text(&f, 0);
     assert!(msg.contains("namo mode，父进程：zsh"));
     for private in [
@@ -91,7 +92,7 @@ async fn audit_matches_allowed_target_only_and_never_discloses_arguments_or_reas
     }
 
     f.bundle.config.agent.mode = AgentMode::Native;
-    observe(&f.bundle, &f.api, None, None)
+    observe(&f.bundle, &f.api, None, None, None)
         .unwrap()
         .await
         .unwrap();
@@ -103,10 +104,7 @@ async fn audit_matches_allowed_target_only_and_never_discloses_arguments_or_reas
     );
     f.bundle.config.agent.mode = AgentMode::OrcaHub;
     audit(&f, "allowed", "hub", None, "shell");
-    observe(&f.bundle, &f.api, Some(&f.client), None)
-        .unwrap()
-        .await
-        .unwrap();
+    reload(&f).unwrap().await.unwrap();
     assert!(text(&f, 2).contains("namo mode，父进程：shell"));
 }
 
@@ -122,16 +120,13 @@ async fn mode_handoff_uses_the_verified_owner_even_after_orca_releases_the_app()
         .unwrap();
     *f.apps.lock().unwrap() = json!([]);
     f.bundle.config.agent.mode = AgentMode::OrcaHub;
-    observe(&f.bundle, &f.api, Some(&f.client), Some(departing))
+    observe(&f.bundle, &f.api, Some(&f.client), Some(departing), None)
         .unwrap()
         .await
         .unwrap();
     assert!(text(&f, 0).contains("现在：mode=orca-hub"));
     f.bundle.config.agent.mode = AgentMode::Native;
-    observe(&f.bundle, &f.api, Some(&f.client), None)
-        .unwrap()
-        .await
-        .unwrap();
+    reload(&f).unwrap().await.unwrap();
     assert_eq!(f.history.lock().unwrap().sent.len(), 1);
 }
 
@@ -147,16 +142,13 @@ async fn never_route_to_unpaired_or_ambiguous_users_or_retry_failed_sends() {
     ].into_iter().enumerate() {
         *f.apps.lock().unwrap() = apps;
         f.bundle.config.orca.bot_id = Some(format!("new-{n}"));
-        observe(&f.bundle, &f.api, Some(&f.client), None).unwrap().await.unwrap();
+        reload(&f).unwrap().await.unwrap();
     }
     assert!(f.history.lock().unwrap().sent.is_empty());
     *f.apps.lock().unwrap() = json!([app]);
     f.history.lock().unwrap().fail_send = true;
     f.bundle.config.orca.bot_id = Some("master".into());
-    observe(&f.bundle, &f.api, Some(&f.client), None)
-        .unwrap()
-        .await
-        .unwrap();
-    assert!(observe(&f.bundle, &f.api, Some(&f.client), None).is_none());
+    reload(&f).unwrap().await.unwrap();
+    assert!(reload(&f).is_none());
     assert_eq!(f.history.lock().unwrap().sent.len(), 1);
 }

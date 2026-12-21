@@ -65,7 +65,7 @@ These cost no tokens. Namo handles them before the engine sees the message.
 
 Namo uses this chat’s `/model` override first, then `[agent].model`, then the engine default (`unknown` if unnamed). If the engine reports a model when the session starts, `/status` shows it first. A different requested model stays visible alongside it.
 
-Changes to the instance’s mode or configured Orca bot trigger a [private alert to the paired owner](./#owner-alerts). A chat’s `/engine` or `/model` override does not.
+Changing the mode or configured Orca bot outside a verified chat switch triggers a [private alert to the paired owner](./#owner-alerts). A chat’s `/engine` or `/model` override does not.
 
 ## From the terminal
 

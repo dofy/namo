@@ -2,7 +2,10 @@ use super::{
     AgentBundle, FeishuApi, HandoffBinding, OrcaBotSummary, OrcaRpcClient, PROBE_TIMEOUT,
     fetch_orca_bots, fetch_orca_lark_apps, find_bot_by_selector, mode_poll, try_attach_running,
 };
-use crate::db::{Store, binding::BindingChange};
+use crate::db::{
+    Store,
+    binding::{BindingChange, ChatSwitch},
+};
 use crate::engine::status_name;
 use serde_json::json;
 use std::time::Duration;
@@ -45,17 +48,13 @@ pub(crate) fn observe(
     api: &FeishuApi,
     client: Option<&OrcaRpcClient>,
     departing: Option<DepartingOwner>,
+    switch: Option<ChatSwitch>,
 ) -> Option<JoinHandle<()>> {
     let instance = bundle.config.agent.id.clone();
     let region = bundle.feishu_region();
     let cfg = bundle.config.orca.clone();
-    let bot = cfg
-        .bot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let claimed = Store::open(&bundle.db_path).and_then(|store| {
-        let change = store.claim_binding_change(&instance, bundle.config.agent.mode, bot)?;
+        let change = store.claim_binding_change(&bundle.config, switch)?;
         Ok((store, change))
     });
     let Ok((store, change)) = claimed else {

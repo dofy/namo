@@ -391,7 +391,7 @@ impl FeishuRuntime {
                     if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if tx.is_closed() || origin.apply().is_err() {
+                    if tx.is_closed() || origin.apply(&msg.sender_open_id).is_err() {
                         drop(pending);
                         self.send_plain_reply(&msg, "切换失败，无法保存模式。")
                             .await?;

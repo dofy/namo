@@ -65,7 +65,7 @@ namo cron add "@morning" --prompt "发送每日站会摘要"
 
 模型依次取当前聊天的 `/model` 设置、`[agent].model`、引擎默认值（未提供名称时显示 `unknown`）。如果引擎在会话初始化时报告了实际模型，`/status` 优先显示它；与请求值不同时，两者都会显示。
 
-实例模式或配置的 Orca Bot 变化时，会[私信提醒已配对机主](./#owner-alerts)。聊天中的 `/engine` 和 `/model` 设置不会触发提醒。
+除经核验的聊天切换外，实例模式或配置的 Orca Bot 变化时会[私信提醒已配对机主](./#owner-alerts)。聊天中的 `/engine` 和 `/model` 设置不会触发提醒。
 
 ## 在终端里使用
 

@@ -32,9 +32,9 @@ Namo 首次绑定新的 `app_id` 时，Orca 需要确认归属。在与机器人
 
 ## 状态和指令 {#direct-commands}
 
-模式或 `bot_id` 变化时，会[私信提醒已配对机主](./#owner-alerts)。提醒说明配置发生变化，不代表 Orca 已换绑成功。请用 `/status` 查看实际绑定。
+除经核验的聊天切换外，模式或 `bot_id` 变化时会[私信提醒已配对机主](./#owner-alerts)。提醒说明配置发生变化，不代表 Orca 已换绑成功。请用 `/status` 查看实际绑定。
 
-已配对机主或明确授权用户可在原交接聊天中发 `/status` 或 `/mode`，查看连接状态、配置和实际绑定的 Bot 名称及 ID。Namo 需要读取最近的飞书消息来核实请求。也可以在本机用 `namo status` 或 `namo doctor` 查看。
+已配对机主或明确授权用户可在原交接聊天中发 `/status` 或 `/mode`，查看连接状态、配置和实际绑定的 Bot 名称及 ID。Namo 需要读取最近的飞书消息来核实请求。发送 `/status` 后，除了 Orca 模型可能给出的回复，Namo 核验请求后也会单独回复状态。也可以在本机用 `namo status` 或 `namo doctor` 查看。
 
 重载配置后同步失败时，Namo 记录错误，保留现有连接，不自动换绑或重启。状态会提示不一致，直到同步成功。请在本机用 `namo mode orca --bot <名称或 ID>` 重新指定目标 Bot，或恢复 `agent.toml`。
 

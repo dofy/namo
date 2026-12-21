@@ -286,7 +286,9 @@ In `native` and `orca-hub`, Namo processes supported commands before sending any
 
 Namo writes the mode and bot ID together. On a handoff error, it tries to restore the original configuration. If the file has changed in the meantime, rollback stops to protect those edits.
 
-**Owner alerts.** On startup and reload, Namo compares `[agent].mode` and `[orca].bot_id` with the last running configuration in the instance’s `namo.db`. The first run sets a baseline. An unchanged restart sends nothing. A change sends one Feishu DM to the app’s paired owner with the instance, time, and old and new modes and bots (names and IDs). This reports configuration, not proof that the link changed. A matching allowed CLI audit entry adds only the command and parent process name, never arguments or the approval reason. Otherwise the message says `no matching change record`. If Namo cannot verify the owner or confirm delivery, it logs an error and keeps running without resending.
+**Owner alerts.** On startup and reload, Namo compares `[agent].mode` and `[orca].bot_id` with the last running configuration in the instance’s `namo.db`. A verified Feishu mode switch gets a receipt in the chat, not a second DM, even when Hub hands off the selected bot. This applies only to that exact switch. The first run and unchanged restarts are also silent.
+
+Other changes send one Feishu DM to the app’s paired owner with the instance, time, and old and new modes and bots (names and IDs). This reports configuration, not proof that the link changed. A matching allowed CLI audit entry adds only the command and parent process name, never arguments or the approval reason. Otherwise the message says `no matching change record`. If Namo cannot verify the owner or confirm delivery, it logs an error and keeps running without resending.
 
 Each Feishu mode switch gets one Namo receipt. When leaving direct Orca control for `native` or `orca-hub`, Namo waits for Orca to release the app. The new receiver then has 60 seconds for bot lookup, endpoint requests, WebSocket handshakes and retry delays combined. Each connection attempt has at most 15 seconds. Transient errors retry sequentially after 1, 2 and then 4 seconds, capped by the remaining budget.
 
@@ -326,7 +328,7 @@ The model comes from this chat’s `/model` override, then `[agent].model`, then
 
 ### `orca` mode
 
-Orca owns the Feishu connection. **An Orca model reply may arrive first, followed by one Namo acknowledgement.** Namo cannot intercept delivery or tell whether Orca replied. It claims each Feishu message ID once and does not retry an uncertain send. Ordinary messages and `/help` stay with Orca.
+Orca owns the Feishu connection. **For a verified `/status`, Namo sends its own status reply in addition to any reply from Orca’s model.** Namo cannot intercept delivery or tell whether Orca replied. It claims each Feishu message ID once and does not retry an uncertain send. Ordinary messages and `/help` stay with Orca.
 
 In the original chat, authorized users can send `/status` or `/mode` to see the connection and the configured and linked bot names and IDs. If a reload fails to sync, Namo logs an error and keeps the live binding without restarting or changing bots. `/status`, `namo status` and `namo doctor` flag the mismatch until a sync succeeds. Re-run `namo mode orca --bot <name|id>` locally with the intended bot, or restore `agent.toml`.
 

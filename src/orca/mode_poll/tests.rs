@@ -164,6 +164,70 @@ async fn trusted_switch_is_persisted_once_before_the_receiving_runtime_confirms(
 }
 
 #[tokio::test]
+async fn only_committed_direct_exits_suppress_the_matching_owner_dm() {
+    use crate::orca::owner_alert::observe;
+    for case in [
+        "committed",
+        "rolled-back",
+        "different-bot",
+        "different-baseline",
+    ] {
+        let mut c = Case::new().await;
+        *c.f.apps.lock().unwrap() = json!([{
+            "appId":c.f.api.app_id(), "botId":"old", "region":"feishu",
+            "wsState":"connected", "ownerOpenId":"owner"
+        }]);
+        let mut baseline = c.f.bundle.clone();
+        if case == "different-baseline" {
+            baseline.config.orca.bot_id = Some("unobserved".into());
+        }
+        assert!(observe(&baseline, &c.f.api, Some(&c.f.client), None, None).is_none());
+        let Some(BridgeExit::SwitchMode {
+            origin: Some(origin),
+            ..
+        }) = c.run(item("switch", c.at, "/mode native")).await
+        else {
+            panic!("verified direct exit missing");
+        };
+        let raw = c.f.config();
+        if case == "rolled-back" {
+            assert!(origin.fail().await);
+            fs::write(c.f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        }
+        let switch = origin.commit();
+        assert_eq!(switch.is_none(), case == "rolled-back");
+        if let Some(s) = &switch {
+            assert_eq!(s.sender_open_id, "owner");
+            assert_eq!(s.chat_id, "origin");
+        }
+        if case == "different-bot" {
+            fs::write(
+                c.f.bundle.dir.join("agent.toml"),
+                format!("{raw}\nbot_id = \"master\"\n"),
+            )
+            .unwrap();
+        }
+        c.f.bundle.config = toml::from_str(&c.f.config()).unwrap();
+        let dm = observe(&c.f.bundle, &c.f.api, Some(&c.f.client), None, switch);
+        if case == "committed" {
+            assert!(dm.is_none());
+            assert!(c.f.history.lock().unwrap().sent.is_empty());
+        } else {
+            dm.unwrap().await.unwrap();
+            let history = c.f.history.lock().unwrap();
+            let message = history.sent.last().unwrap();
+            assert_eq!(message["receive_id"], "owner");
+            assert!(
+                message["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no matching change record")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn direct_bot_requests_only_guide_once_per_id_even_on_unknown_send_outcome() {
     let mut c = Case::new().await;
     let before = c.f.config();

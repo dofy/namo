@@ -221,8 +221,10 @@ async fn run_native_up(
         return Err(err);
     }
 
+    let switch = switched_notify_chat.and_then(ModeOrigin::commit);
+    owner_alert::observe(&*bundle_lock.read().await, &api, None, owner, switch);
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to mode=orca)
-    owner_alert::observe(&*bundle_lock.read().await, &api, None, owner);
     let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx, api.clone());
 
     // 2. Unix domain socket IPC server (`namo ask`, `namo inbox --release`)
@@ -239,7 +241,6 @@ async fn run_native_up(
     let trigger_task = tokio::spawn(run_trigger_poller(store.clone(), runtime.clone()));
 
     if let Some(origin) = switched_notify_chat {
-        origin.commit();
         let cid = &origin.chat_id;
         let notice = format!(
             "✅ 已切回 `native` 模式（当前引擎：`{initial_engine}`），Namo 原生卡片与记忆已接管。"
@@ -337,7 +338,7 @@ fn start_hot_reload_watcher(
                         let _ = mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
-                    owner_alert::observe(&reloaded, &api, None, None);
+                    owner_alert::observe(&reloaded, &api, None, None, None);
                     *bundle_lock.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml / agent.md");
                 }

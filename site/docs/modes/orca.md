@@ -32,9 +32,9 @@ The first time Namo links a new `app_id`, Orca asks for an ownership check. Send
 
 ## Status and commands {#direct-commands}
 
-Changes to the mode or `bot_id` trigger a [private alert to the paired owner](./#owner-alerts). The alert reports the configuration change, not proof that Orca switched bots. Check `/status` for the live binding.
+Changing the mode or `bot_id` outside a verified chat switch triggers a [private alert to the paired owner](./#owner-alerts). The alert reports the configuration change, not proof that Orca switched bots. Check `/status` for the live binding.
 
-In the original handoff chat, the paired owner or an explicitly allowed user can send `/status` or `/mode` to see the connection and the configured and linked bot names and IDs. Namo needs recent Feishu history to verify the request. You can also check locally with `namo status` or `namo doctor`.
+In the original handoff chat, the paired owner or an explicitly allowed user can send `/status` or `/mode` to see the connection and the configured and linked bot names and IDs. Namo needs recent Feishu history to verify the request. For `/status`, Namo sends its own status reply in addition to any reply from Orca’s model. You can also check locally with `namo status` or `namo doctor`.
 
 If a reload fails to sync, Namo logs an error and keeps serving with the live binding. It does not restart or switch bots. Status shows a mismatch until a sync succeeds. Re-run `namo mode orca --bot <name|id>` locally with the intended bot, or restore `agent.toml`.
 

@@ -274,8 +274,10 @@ pub async fn run_orca_hub(
         return Err(err);
     }
 
+    let switch = switched_notify_chat.and_then(ModeOrigin::commit);
+    owner_alert::observe(&*bundle_lock.read().await, &api, Some(&managed.client), owner, switch);
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to native / orca)
-    owner_alert::observe(&*bundle_lock.read().await, &api, Some(&managed.client), owner);
     let _watcher = start_hub_watcher(watch_dir, runtime.clone());
 
     // 2. Unix domain socket IPC server (`namo status`, `namo doctor`, `namo ask`, `namo inbox --release`)
@@ -289,7 +291,6 @@ pub async fn run_orca_hub(
     });
 
     if let Some(origin) = switched_notify_chat {
-        origin.commit();
         let cid = &origin.chat_id;
         let active_hint = match runtime.resolve_active_target(cid).await {
             Some(t) => format!(
@@ -705,7 +706,7 @@ impl OrcaHubRuntime {
                     if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if self.mode_switch_tx.is_closed() || origin.apply().is_err() {
+                    if self.mode_switch_tx.is_closed() || origin.apply(&msg.sender_open_id).is_err() {
                         drop(pending);
                         self.send_and_record_plain_reply(&msg, "切换失败，无法保存模式。")
                             .await?;
@@ -5206,7 +5207,7 @@ fn start_hub_watcher(
                         let _ = runtime.mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
-                    owner_alert::observe(&reloaded, &runtime.api, Some(&runtime.orca_client().await), None);
+                    owner_alert::observe(&reloaded, &runtime.api, Some(&runtime.orca_client().await), None, None);
                     *runtime.bundle.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml in orca-hub mode");
                 }
