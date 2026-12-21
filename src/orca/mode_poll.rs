@@ -44,6 +44,8 @@ pub(super) struct ModePoll {
     boundary_ids: HashSet<String>,
     // Bound delayed pre-handoff history even if the last observed message is years old.
     opened_ms: u64,
+    // No observation yet, or the last confirmed owner (possibly unpaired).
+    observed_owner: Option<Option<String>>,
     // Orca's local timestamp is only a wake-up hint.
     signal: u64,
     remaining: u8,
@@ -77,6 +79,7 @@ impl ModePoll {
             since_feishu_ms: None,
             boundary_ids: HashSet::new(),
             opened_ms: start,
+            observed_owner: binding.pairing_code.is_some().then_some(None),
             signal: start,
             remaining: 0,
         })
@@ -158,8 +161,29 @@ impl ModePoll {
             || self.app_id != binding.app_id
             || self.region != binding.region
             || bundle.feishu_region() != binding.region
-            || app.ws_state != "connected"
         {
+            return None;
+        }
+        let owner = app.paired_owner();
+        if self
+            .observed_owner
+            .as_ref()
+            .is_some_and(|prior| prior.as_deref() != owner)
+        {
+            // Never turn a request made before pairing into a privileged command
+            // on the next retry or after an owner change.
+            self.boundary_ids.clear();
+            self.since_feishu_ms = None;
+            self.opened_ms = now_ms();
+            self.remaining = 0;
+            if let Some(at) = app.last_inbound_message_at
+                && at <= self.opened_ms + SKEW_MS
+            {
+                self.signal = self.signal.max(at);
+            }
+        }
+        self.observed_owner = Some(owner.map(str::to_owned));
+        if app.ws_state != "connected" {
             return None;
         }
         if self.since_feishu_ms.is_none() {
@@ -238,7 +262,7 @@ impl ModePoll {
                     || disk.agent.id != bundle.config.agent.id
                     || !crate::feishu::mode::same_app_settings(&bundle.config, &disk)
                     || disk.orca.bot_id != bundle.config.orca.bot_id
-                    || !authorized(app.owner_open_id.as_deref(), &disk, extra_users, sender)
+                    || !authorized(app.paired_owner(), &disk, extra_users, sender)
                     || (!self.origin.private
                         && disk.access.require_mention_in_group
                         && !text.starts_with("@_user_"))
@@ -395,8 +419,7 @@ fn source<'a>(
     {
         return None;
     }
-    authorized(app.owner_open_id.as_deref(), &bundle.config, extra, sender)
-        .then_some((id, sender, created))
+    authorized(app.paired_owner(), &bundle.config, extra, sender).then_some((id, sender, created))
 }
 
 pub(crate) fn authorized(

@@ -27,7 +27,7 @@ impl Recovery {
         // Retry on pairing, on new activity, or after a quiet interval. Don't
         // hold up the local polling loop indefinitely if metadata is unavailable.
         if let Some((last, owner, at)) = &self.attempt
-            && owner == &app.owner_open_id
+            && owner.as_deref() == app.paired_owner()
             && at == &app.last_inbound_message_at
             && last.elapsed() < Duration::from_secs(30)
         {
@@ -35,7 +35,7 @@ impl Recovery {
         }
         self.attempt = Some((
             Instant::now(),
-            app.owner_open_id.clone(),
+            app.paired_owner().map(str::to_owned),
             app.last_inbound_message_at,
         ));
         if let Some(poll) = ModePoll::open(bundle, binding, None) {
@@ -76,11 +76,7 @@ async fn verified_private_chat(
 ) -> Option<String> {
     // Prefer the paired owner's unique private chat. Before pairing, require
     // exactly one verifiable chat across all explicitly allowed users.
-    let mut users: Vec<&str> = if let Some(owner) = app
-        .owner_open_id
-        .as_deref()
-        .filter(|o| !o.trim().is_empty())
-    {
+    let mut users: Vec<&str> = if let Some(owner) = app.paired_owner() {
         vec![owner]
     } else {
         bundle
@@ -100,7 +96,7 @@ async fn verified_private_chat(
     let mut candidate = None;
     let mut remaining = 8usize;
     for user in users {
-        if !authorized(app.owner_open_id.as_deref(), &bundle.config, extra, user) {
+        if !authorized(app.paired_owner(), &bundle.config, extra, user) {
             continue;
         }
         let rows = store.inbound_anchors(user).ok()?;

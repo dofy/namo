@@ -499,3 +499,96 @@ async fn sparse_history_cannot_resurrect_an_unobserved_pre_handoff_switch() {
         );
     }
 }
+
+#[tokio::test]
+async fn pending_pairing_is_not_owner_authority_and_does_not_replay_after_confirmation() {
+    let mut c = Case::new().await;
+    c.app.pairing_code = Some("pending".into());
+    let before = c.f.config();
+    let old = item("pending", c.at, "/mode native");
+    assert!(c.run(old.clone()).await.is_none());
+    assert_eq!(before, c.f.config());
+    assert!(c.f.history.lock().unwrap().sent.is_empty());
+    c.app.pairing_code = None;
+    assert!(c.run(old.clone()).await.is_none());
+    // Use the post-confirmation clock for the new activity. The original
+    // fixture clock is intentionally already at the five-second skew limit.
+    c.at = now_ms();
+    c.next();
+    assert!(c.run(old).await.is_none());
+    assert_eq!(before, c.f.config());
+    assert!(
+        c.run(item("confirmed", c.at, "/mode native"))
+            .await
+            .is_some()
+    );
+
+    let mut c = unpinned().await;
+    let mut recovery = Recovery::default();
+    legacy(&c, "oc_origin", "om_anchor", "owner", "p2p");
+    c.app.pairing_code = Some("pending".into());
+    assert!(restore(&c, &mut recovery).await.is_none());
+    assert!(c.f.history.lock().unwrap().lookups.is_empty());
+    c.app.pairing_code = None;
+    assert!(restore(&c, &mut recovery).await.is_some());
+}
+
+#[tokio::test]
+async fn explicit_user_still_has_authority_while_pairing_is_pending() {
+    let mut c = Case::new().await;
+    c.app.pairing_code = Some("pending".into());
+    c.app.owner_open_id = Some("someone_else".into());
+    let raw = format!("{}\n[access]\nallow_users = [\"owner\"]\n", c.f.config());
+    fs::write(c.f.bundle.dir.join("agent.toml"), &raw).unwrap();
+    c.f.bundle.config = toml::from_str(&raw).unwrap();
+    assert!(
+        c.run(item("explicit", c.at, "/mode native"))
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn changed_owner_baselines_history_even_when_the_first_read_fails() {
+    let mut c = Case::new().await;
+    let before = c.f.config();
+    let mut past = item("prior", c.at, "/mode native");
+    past["sender"]["id"] = json!("next");
+    assert!(c.run(past.clone()).await.is_none());
+    c.app.owner_open_id = Some("next".into());
+    c.f.history.lock().unwrap().fail_read = true;
+    assert!(c.run(past.clone()).await.is_none());
+    c.f.history.lock().unwrap().fail_read = false;
+    assert!(c.run(past.clone()).await.is_none());
+    c.at = now_ms();
+    c.next();
+    assert!(c.run(past).await.is_none());
+    assert!(c.run(item("revoked", c.at, "/mode native")).await.is_none());
+    assert_eq!(c.f.config(), before);
+    assert!(c.f.history.lock().unwrap().sent.is_empty());
+    c.next();
+    let mut fresh = item("current", c.at, "/mode orca-hub");
+    fresh["sender"]["id"] = json!("next");
+    assert!(c.run(fresh).await.is_some());
+}
+
+#[tokio::test]
+async fn revocation_observed_while_disconnected_retires_old_history_and_attempts() {
+    let mut c = Case::new().await;
+    let before = c.f.config();
+    assert!(c.run(item("first", c.at, "ordinary")).await.is_none());
+    c.app.pairing_code = Some("pending".into());
+    c.app.ws_state = "disconnected".into();
+    c.next();
+    let old = item("revoked", c.at, "/mode native");
+    assert!(c.run(old.clone()).await.is_none());
+    assert_eq!(c.poll.remaining, 0);
+    c.app.ws_state = "connected".into();
+    c.app.pairing_code = None;
+    assert!(c.run(old.clone()).await.is_none());
+    c.at = now_ms();
+    c.next();
+    assert!(c.run(old).await.is_none());
+    assert_eq!(c.f.config(), before);
+    assert!(c.run(item("fresh", c.at, "/mode native")).await.is_some());
+}

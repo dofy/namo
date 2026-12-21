@@ -1325,6 +1325,17 @@ struct OrcaLarkAppStatus {
     last_inbound_message_at: Option<u64>,
 }
 
+impl OrcaLarkAppStatus {
+    fn paired_owner(&self) -> Option<&str> {
+        if self.pairing_code.is_some() {
+            return None;
+        }
+        self.owner_open_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
 fn sanitize_orca_bot_name(display_name: &str, fallback_id: &str) -> String {
     let cleaned: String = display_name
         .chars()
@@ -1763,10 +1774,10 @@ pub(crate) async fn paired_owner(
         .into_iter()
         .filter(|a| a.app_id == app_id && a.region == region);
     let app = matches.next()?;
-    if matches.next().is_some() || app.pairing_code.is_some() {
+    if matches.next().is_some() {
         return None;
     }
-    app.owner_open_id.filter(|s| !s.trim().is_empty())
+    app.paired_owner().map(str::to_owned)
 }
 
 async fn fetch_orca_lark_apps(client: &OrcaRpcClient) -> Result<Vec<OrcaLarkAppStatus>> {
