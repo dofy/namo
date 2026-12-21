@@ -8,7 +8,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::{error, info, warn};
 
-use crate::config::{AgentBundle, AgentMode};
+use crate::config::{AgentBundle, AgentMode, FeishuCredentials};
 use crate::db::Store;
 use crate::feishu::FeishuRuntime;
 use crate::feishu::ModeOrigin;
@@ -117,6 +117,36 @@ pub async fn run_up(
     }
 }
 
+/// Share one monotonic startup deadline across identity lookup, endpoint fetch,
+/// handshake attempts and sleeps. On shutdown restore the staged config without
+/// re-entering the previous runtime.
+pub(crate) async fn start_receiver(
+    api_host: String,
+    creds: FeishuCredentials,
+    events: mpsc::UnboundedSender<serde_json::Value>,
+    origin: Option<&ModeOrigin>,
+    identity: impl Future<Output = ()>,
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(origin) = origin else {
+        identity.await;
+        return start_ws_loop(api_host, creds, events, None).await.map(Some);
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm_wait() => {}
+        result = async {
+            tokio::time::timeout_at(deadline, identity)
+                .await
+                .context("Feishu identity lookup exceeded transition deadline")?;
+            start_ws_loop(api_host, creds, events, Some(deadline)).await
+        } => return result.map(Some),
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), origin.fail()).await;
+    Ok(None)
+}
+
 async fn run_native_up(
     agent_dir: &Path,
     creds_override: Option<&Path>,
@@ -162,11 +192,18 @@ async fn run_native_up(
         )
         .with_mode_switch(mode_switch_tx.clone(), pending_mode_origin.clone()),
     );
-    runtime.init_bot_identity().await;
-
-    // Do not start other tasks or announce success before a staged handoff connects.
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let ws_task = start_ws_loop(api_host, creds, ev_tx, switched_notify_chat.is_some()).await?;
+    let Some(ws_task) = start_receiver(
+        api_host,
+        creds,
+        ev_tx,
+        switched_notify_chat,
+        runtime.init_bot_identity(),
+    )
+    .await?
+    else {
+        return Ok(NativeExit::Shutdown);
+    };
 
     if let Some(origin) = switched_notify_chat
         && let Err(err) = origin.verify(&*bundle_lock.read().await, creds_override)

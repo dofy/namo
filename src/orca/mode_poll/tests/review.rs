@@ -411,58 +411,78 @@ async fn first_websocket_handshake_gates_commit_but_a_later_disconnect_cannot_un
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    for accept in [false, true] {
+    for (command, accept) in [
+        ("/mode native", true),
+        ("/mode orca-hub", true),
+        ("/mode orca-hub", false),
+    ] {
         let mut c = Case::new().await;
         let before = c.f.config();
         let Some(BridgeExit::SwitchMode {
             origin: Some(staged),
             ..
-        }) = c.run(item("write", c.at, "/mode orca-hub")).await
+        }) = c.run(item("write", c.at, command)).await
         else {
             panic!("missing handoff")
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line.trim().is_empty() {
-                    break;
+            for attempt in 1..=2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body =
+                    json!({"code":0,"data":{"URL":format!("ws://{addr}/socket")}}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                let (ws, _) = listener.accept().await.unwrap();
+                if !accept {
+                    tokio::time::pause();
+                    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                    tokio::time::resume();
+                    return;
+                }
+                if attempt == 2 {
+                    let _connected = tokio_tungstenite::accept_async(ws).await.unwrap();
                 }
             }
-            let body = json!({"code":0,"data":{"URL":format!("ws://{addr}/socket")}}).to_string();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
-            let (ws, _) = listener.accept().await.unwrap();
-            if accept {
-                let _connected = tokio_tungstenite::accept_async(ws).await.unwrap();
-            }
         });
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = crate::feishu::ws::start_ws_loop(
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = crate::daemon::start_receiver(
             format!("http://{addr}"),
             c.f.bundle.load_feishu_creds(None).unwrap(),
             tx,
-            true,
+            Some(&staged),
+            async {},
         )
         .await;
-        server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
         if accept {
-            let task = result.unwrap();
+            let task = result.unwrap().unwrap();
             staged.commit();
             assert!(!staged.fail().await);
             assert_ne!(c.f.config(), before);
             assert!(ModePoll::open(&c.f.bundle, &c.binding, None).is_none());
             assert!(c.f.history.lock().unwrap().sent.is_empty());
-            task.abort();
-            let _ = task.await;
+            drop(rx);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
         } else {
             assert!(result.is_err());
             assert!(staged.fail().await);

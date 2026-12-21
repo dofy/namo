@@ -286,6 +286,10 @@ In `native` and `orca-hub`, Namo processes supported commands before sending any
 
 Namo writes the mode and bot ID together. On a handoff error, it tries to restore the original configuration. If the file has changed in the meantime, rollback stops to protect those edits.
 
+Each Feishu mode switch gets one Namo receipt. When leaving direct Orca control for `native` or `orca-hub`, Namo waits for Orca to release the app. The new receiver then has 60 seconds for bot lookup, endpoint requests, WebSocket handshakes and retry delays combined. Each connection attempt has at most 15 seconds. Transient errors retry sequentially after 1, 2 and then 4 seconds, capped by the remaining budget.
+
+After Orca accepts a direct handoff, Namo waits up to 180 seconds for a live `connected` status matching the app, region and selected bot. If pairing is required, the receipt gives pairing instructions immediately. If the socket is still connecting at the deadline, direct mode stays active and the connector keeps trying. Check `namo doctor` locally, or send `/mode` in the original chat once connected. Namo reports unverified status separately and sends no second notification when the socket connects later.
+
 ### `native` mode
 
 | Command | Action |

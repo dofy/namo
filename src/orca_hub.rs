@@ -17,7 +17,6 @@ use crate::db::Store;
 use crate::engine::ToolStepInfo;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{self, CardPhase, CardRenderState};
-use crate::feishu::ws::start_ws_loop;
 use crate::feishu::{
     CardDelivery, InFlightGuard, InboundMessage, format_shutdown_interrupted_body,
     parse_inbound_event, prepare_outbound_reply, send_plain_reply_to,
@@ -237,13 +236,21 @@ pub async fn run_orca_hub(
         in_flight: Arc::new(AtomicUsize::new(0)),
         in_flight_notify: Arc::new(Notify::new()),
     });
-    runtime.init_bot_identity().await;
-
-    // Do not start other tasks or announce success before a staged handoff connects.
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let ws_task = match start_ws_loop(api_host, creds, ev_tx, switched_notify_chat.is_some()).await
+    let ws_task = match crate::daemon::start_receiver(
+        api_host,
+        creds,
+        ev_tx,
+        switched_notify_chat,
+        runtime.init_bot_identity(),
+    )
+    .await
     {
-        Ok(task) => task,
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            managed.stop_managed_child().await;
+            return Ok(HubExit::Shutdown);
+        }
         Err(err) => {
             managed.stop_managed_child().await;
             return Err(err);
