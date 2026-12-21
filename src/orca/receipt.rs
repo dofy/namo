@@ -170,6 +170,7 @@ mod tests {
             bot_id: "master".into(),
             bot_name: "Master".into(),
             app_id: f.api.app_id().into(),
+            feishu_app_name: None,
             region: "feishu".into(),
             ws_state: "connected".into(),
             pairing_code: None,
