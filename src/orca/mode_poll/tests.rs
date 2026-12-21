@@ -408,6 +408,39 @@ async fn delayed_history_and_ordinary_newer_text_do_not_resurrect_older_switches
 }
 
 #[tokio::test]
+async fn malformed_newest_skips_to_a_hint_but_still_supersedes_a_switch() {
+    for (path, value) in [
+        ("/msg_type", Value::Null),
+        ("/body/content", Value::Null),
+        ("/body/content", json!("not JSON")),
+    ] {
+        for older in ["/bot Master", "/mode native"] {
+            let mut c = Case::new().await;
+            let before = c.f.config();
+            let mut malformed = item("newest", c.at, "/mode native");
+            *malformed.pointer_mut(path).unwrap() = value.clone();
+            let mut valid = item("older", c.at - 1, older);
+            valid["updated"] = json!(true);
+            valid["update_time"] = json!(c.at - 1 + 93);
+            c.f.history.lock().unwrap().items = vec![valid, malformed];
+            for _ in 0..2 {
+                assert!(
+                    c.poll
+                        .check(&c.f.client, &c.f.api, &c.f.bundle, &c.binding, &c.app, &[])
+                        .await
+                        .is_none()
+                );
+            }
+            assert_eq!(before, c.f.config());
+            let expected = usize::from(older == "/bot Master");
+            assert_eq!(c.f.history.lock().unwrap().sent.len(), expected);
+            let claims = c.poll.store.search_messages(None, None, None, 10).unwrap();
+            assert_eq!(claims.iter().filter(|r| r.direction == "in").count(), expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_tick_distinguishes_new_ids_and_duplicates_without_reviving_a_switch() {
     let mut c = Case::new().await;
     let before = c.f.config();

@@ -323,12 +323,20 @@ After Orca accepts a direct handoff, Namo waits up to 180 seconds for a live `co
 Orca owns the Feishu connection. **An Orca model reply may arrive first, followed by one Namo acknowledgement.** Namo cannot intercept delivery or tell whether Orca replied. It claims each Feishu message ID once and does not retry an uncertain send. Ordinary messages, `/status` and `/help` stay with Orca.
 
 - In the original handoff chat, the paired owner or an explicitly allowed user can send `/mode` for status, `/mode native` or `/mode orca-hub`. Groups that require a mention must tag the bot. Check the destination mode’s confirmation.
-- `/bot Master`, `/mode orca Master` and clear requests to change bots only prompt you to enter Hub. They leave the binding alone. Quotes, edits, recalls, multiline text and discussions of commands do not trigger a switch.
+- **Send `/mode orca-hub`, wait for Hub confirmation, then send `/bot Master`.** In direct mode Orca delivers the text to the bound agent, which may act on it. Namo itself only suggests Hub for bot changes. It ignores quotes, recalls, multiline text and discussions of commands. Feishu sometimes flags delivery updates as edits: Namo accepts an `updated` message only when the timestamps show a delay of 0–2 seconds.
 - Namo needs a fresh Orca activity timestamp and Feishu chat history access. It checks new messages in the last 20 items of the handoff chat within 30 seconds. Only the newest eligible message can change the mode. Pending pairing grants no owner privileges. Explicit user grants remain valid. Namo takes a history snapshot on startup and on changes of confirmed owner to exclude pre-existing messages. A failed read is retried. After a cold start, upgrade or CLI entry with no saved origin, Namo can recover a unique private chat from authorized inbound IDs only after verifying the chat type and message against the current app. This needs chat metadata and message read permissions. When the source cannot be verified, the timestamp stops advancing or history is unavailable, use `namo mode orca-hub` locally. Namo never infers commands from other chats or a bot’s last prompt.
 
 The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership.
 
 ## CLI Reference
+
+### Owner approval for agent sessions
+
+Chat text is not an owner command. Before an agent changes state, get the owner's approval in Home Chat, then pass a non-empty, non-secret reason, e.g. `namo service restart --owner-approved 'Owner approved restart after rebuild'`. The flag records the caller's assertion; it does not verify the chat. For `run`, put the flag before the engine and prompt.
+
+This applies when stdin **or** stderr is not a terminal and an Orca, Cursor, Claude Code or Codex [session marker](src/cli_guard.rs) is present. Interactive terminals and unmarked scripts need no flag. Inspections such as `mode` (no target), `doctor`, `service status`, `service logs` and lists are exempt. Changes include setup, daemon startup, mode/bot changes, service management, environment writes, engine calls, sending/uploading, scheduling, inbox release and session mutations.
+
+Each guarded call, including a human's, records the decision (`allowed` or `refused`, not command success), time, command, redacted arguments, reason, marker names, parent PID/process and working directory in `$NAMO_HOME/logs/<id>.err.log` and `cli_audit` in `$NAMO_HOME/instances/<id>/namo.db`. Global or unresolved calls use `logs/namo.err.log` and `namo.db` under the same home (default `~/.namo`). Never put credentials in the reason.
 
 ### Agent and daemon
 
