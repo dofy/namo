@@ -2,61 +2,83 @@
   <img src="assets/namo-logo.png" alt="Namo" width="96" />
 </p>
 
-# Namo v2.0
+<h1 align="center">Namo</h1>
 
-[English](README.md)
+<p align="center">
+  Rust 单二进制运行时，把飞书/Lark 机器人变成你的本地 AI 助手。<br/>
+  可以跑你自己的引擎，也可以把同一个机器人路由到任意 Orca 项目、会话或 Bot。
+</p>
 
-极简 **Rust 单二进制** 本地 AI 助手运行时、开放式多引擎编排底座与自适应飞书/Lark 守护进程。
+<p align="center">
+  <a href="https://github.com/dofy/namo/releases/latest"><img src="https://img.shields.io/github/v/release/dofy/namo?color=f5832a" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/dofy/namo?color=blue" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS | Linux" />
+  <img src="https://img.shields.io/badge/rust-1.85%2B-orange" alt="Rust 1.85+" />
+</p>
 
-> 原 TypeScript + Web UI 版本（`v0.10.0`）已完整归档在 Tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) 与 `legacy-v0.10` 分支。
+<p align="center">
+  <a href="README.md">English</a> · 中文
+</p>
 
----
+![Namo 飞书 CardKit 2.0 卡片状态](assets/feishu-cards-preview.zh-CN.png)
+
+## 目录
+
+- [核心特性](#核心特性)
+- [运行模式](#运行模式)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [配置](#配置)
+- [飞书聊天指令](#飞书聊天指令)
+- [CLI 参考](#cli-参考)
+- [架构](#架构)
+- [开发](#开发)
 
 ## 核心特性
 
-- **纯 CLI + 配置文件（零 Web UI）**：一个目录（`agent.toml` + `agent.md` + `memory/`）就是一个 Agent，改完保存自动热重载，不断线、不重启。
-- **开放式多引擎底座**：内置 `agy`、`claude`、`codex` 流式驱动，同时通过 `~/.namo/providers.toml` 支持任意 `pty` / `oneshot` CLI（`opencode`、`gemini` 或任何命令）以及 OpenAI 兼容 `http` 模型。直接复用你本机原生环境与 Skills。
-- **自适应 Light/Dark 飞书 CardKit 2.0**：默认 `theme = "auto"` 自动跟随飞书浅色/深色模式，支持按内容特征自适应卡片宽度（`width_mode = "auto"`）、Markdown 表格自动转原生自适应列宽 `table` 组件，以及完整的 `[feishu.card]` 头像布局与双态配色自定义。
-- **单进程全功能守护**：`namo up` 单个 ~7.4 MB 原生进程跑完纯 Rust 飞书长连接（`pbbp2` protobuf）、CardKit 流式渲染、附件自动下载、Unix IPC、配置热重载以及 SQLite 持久化 `wait` / `cron` 触发器。
-- **多 Agent 并行编排**：`namo run` 随时单次跨引擎调用；`namo spawn --worktree` 隔离分支 + 后台 PTY 并行开发。
+- **一个目录就是一个 Agent。** `agent.toml`、`agent.md` 和 `memory/` 定义全部行为。保存文件即热重载，飞书连接不断开。没有 Web UI。
+- **自带引擎。** 内置 `agy`、`claude`、`codex` 流式驱动。在 `~/.namo/providers.toml` 里可以接入任意 PTY 或单次 CLI（`opencode`、`gemini` 等）以及 OpenAI 兼容 HTTP 接口。
+- **一个机器人，三种运行模式。** 在飞书里（`/mode …` 或直接说）或 CLI 里（`namo mode …`）随时在 `native`、`orca-hub`、`orca` 之间切换，切换失败自动回退。
+- **自适应飞书卡片。** CardKit 2.0 流式卡片跟随飞书浅色/深色模式，按内容自动调整宽度，把 Markdown 表格转成原生表格，支持按状态切换 PNG/GIF 头像。
+- **单进程。** `namo up` 在一个约 7.4 MB 的二进制里跑完纯 Rust 飞书长连接（`pbbp2`）、卡片流式渲染、附件下载、Unix IPC、热重载和持久化 `wait` / `cron` 触发器。
+- **并行编码 Agent。** `namo run` 单次调用任意引擎；`namo spawn --worktree` 在隔离的 Git worktree 里启动后台编码会话。
 
----
+## 运行模式
 
-## 架构与消息通讯流程
+在 `agent.toml` 中设置 `[agent].mode`，或在运行时切换。三种模式共用同一套飞书机器人凭据。
 
-![飞书 ⇄ Namo ⇄ Agent 通讯链路与内部业务决策全景图](assets/architecture-flow.zh-CN.png)
+![Namo 运行模式：native、orca-hub、orca](assets/runtime-modes.zh-CN.png)
 
-## 飞书卡片预览
+| | `native`（默认） | `orca-hub` | `orca` |
+|---|---|---|---|
+| 飞书连接与卡片 | Namo | Namo | Orca |
+| Agent 对话执行方 | Namo 引擎（`agy`、`claude`、`codex`、自定义 provider） | 选中的 Orca 会话或 Bot | 单个 Orca Bot |
+| `agent.md` 与 `memory/` | 使用 | 不使用 | 不使用 |
+| 访问控制 | `[access]` 白名单与隔离区 | `[access]` 白名单与隔离区 | Orca 配对（`pair <code>`） |
+| `wait` / `cron` 触发器 | 支持 | 不支持 | 不支持 |
+| `namo ask`、`namo inbox` | 支持 | 支持 | 不支持 |
+| 聊天指令 | `/status` `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca 自带 |
 
-自适应浅色/深色 CardKit 2.0 卡片：支持按状态切换透明 PNG/GIF 头像（左右位置可调、支持方图与 16:9 横图等比缩放不裁剪）、按内容自适应卡片与原生表格列宽、实时思考摘要、可折叠执行步骤面板与优雅重启中断提示：
+**如何选择**
 
-![Namo 飞书卡片典型状态预览](assets/feishu-cards-preview.png)
+- **`native`**：让 Namo 自己当助手，使用本机引擎、人格设定和记忆。
+- **`orca-hub`**：你在用 [Orca](https://orca.dev)，想用一个飞书机器人远程操控所有 Orca 项目、会话和 Bot。卡片由 Namo 渲染，消息与 `Orca.app` 实时同步。
+- **`orca`**：你想让某个 Orca Bot 使用 Orca 原生的飞书体验（它自己的卡片、审批按钮和话题）。Namo 把机器人接给 Orca 后只负责监控。
 
-## 终端交互预览
+![Orca Hub：零 token 路由与一句切换并发问](assets/orca-hub-preview.zh-CN.png)
 
-无参数执行 `namo` 查看本机引擎与守护进程摘要；执行 `namo chat` 进入终端对话，实时展示思考过程、工具执行步骤、代码块语法高亮，并支持方向键光标编辑与历史记录翻查：
+## 安装
 
-![Namo CLI 欢迎屏与终端对话预览](assets/cli-chat-preview.png)
-
----
-
-## 安装与快速开始
-
-### Homebrew（推荐，macOS / Linux）
+**Homebrew（macOS / Linux，推荐）**
 
 ```bash
 brew install dofy/tap/namo
-# 后续升级
-brew upgrade namo
+brew upgrade namo        # 后续升级
 ```
 
-### 预编译二进制
+**预编译二进制**：从 [GitHub Releases](https://github.com/dofy/namo/releases) 下载对应平台的压缩包（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），用 `SHA256SUMS.txt` 校验后把 `namo` 放进 `PATH`。
 
-前往 [GitHub Releases](https://github.com/dofy/namo/releases) 下载对应平台压缩包（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），解压后将 `namo` 放入 `PATH`。
-
-### 从源码编译
-
-需 Rust 1.85+。
+**从源码编译**（Rust 1.85+）：
 
 ```bash
 git clone git@github.com:dofy/namo.git && cd namo
@@ -64,79 +86,124 @@ cargo build --release
 mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
 ```
 
-### 1. 飞书 / Lark 应用配置
-1. 飞书开放平台（或 Lark 开发者后台）开启 **机器人** 能力。
-2. **事件与回调**：订阅方式选 **使用长连接接收事件（WebSocket）**，订阅 `im.message.receive_v1`。
-3. **权限管理**：开通 `im:message`、`im:message:send_as_bot`、`im:message:readonly`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:chat:readonly`、`im:resource`、`cardkit:card:read`、`cardkit:card:write`、`application:application.bot:readonly`。
-4. 发布版本并将凭据保存到 `~/.namo/feishu-creds.json`（`chmod 600`）：
+## 快速开始
+
+### 1. 创建飞书 / Lark 应用
+
+1. 在飞书开放平台（或 Lark 开发者后台）开启 **机器人** 能力。
+2. 在 **事件与回调** 中选择 **使用长连接接收事件（WebSocket）**，订阅 `im.message.receive_v1`。
+3. 开通权限：`im:message`、`im:message:send_as_bot`、`im:message:readonly`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:chat:readonly`、`im:resource`、`cardkit:card:read`、`cardkit:card:write`、`application:application.bot:readonly`。
+4. 发布应用版本。把凭据保存到 `~/.namo/feishu-creds.json`，并执行 `chmod 600`：
+
    ```json
    { "app_id": "cli_xxxxxxxxxxxx", "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxx" }
    ```
 
-### 2. 初始化、体检与启动
+### 2. 创建并运行 Agent
 
 ```bash
-namo init                                                 # 交互引导（自动探测引擎与飞书凭据）
-# 也支持非交互一键初始化：
-# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
+namo init                                        # 引导式初始化：自动检测引擎与飞书机器人
+# 非交互方式：
+# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --mode native --allow-user ou_xxx --yes
+
 namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
-namo doctor --dir ~/namo-agents/mimi
-namo up --dir ~/namo-agents/mimi                          # 前台运行
-namo service install --dir ~/namo-agents/mimi             # 注册 macOS launchd / Linux systemd
+namo doctor --dir ~/namo-agents/mimi             # 检查引擎、飞书授权、数据库、Orca
+namo up --dir ~/namo-agents/mimi                 # 前台运行
+namo service install --dir ~/namo-agents/mimi    # 或安装为 launchd / systemd --user 服务
 ```
 
-> **`--dir` 自动发现规则**：省略 `--dir` 时依次查找 `$NAMO_AGENT_DIR` → 当前目录 `./agent.toml` → `~/namo-agents/` 下唯一的 Agent 目录。全局状态默认存放在 `~/.namo`（可用 `NAMO_HOME` 覆盖）。
+### 3. 切换模式（可选）
 
----
+```bash
+namo mode                       # 查看当前模式与本机 Orca 状态
+namo mode orca-hub              # 写入 [agent].mode，运行中的 `namo up` 会实时切换
+namo mode orca --bot PM         # 移交给某个 Orca Bot，并保存 [orca].bot_id
+namo mode native
+```
 
-## 配置文件说明
+在飞书里发送 `/mode orca-hub`，或直接说「切到 orca-hub」。
 
-### 1. Agent 目录结构
+![Namo CLI 欢迎屏、模式切换与终端对话](assets/cli-preview.png)
+
+> **Agent 目录查找规则。** 省略 `--dir` 时，Namo 依次使用 `$NAMO_AGENT_DIR`、当前目录的 `./agent.toml`、`~/namo-agents/` 下唯一的 Agent。全局状态存放在 `~/.namo`（可用 `NAMO_HOME` 修改）。
+
+## 配置
+
+### Agent 目录
+
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # 引擎、白名单、飞书与卡片样式（支持热重载）
-├── agent.md     # 人格、职责与操作红线（支持热重载）
-├── memory/      # 纯 Markdown 记忆文件（按体积预算自动注入）
-└── assets/      # 可选头像/动图资源
+├── agent.toml   # 模式、引擎、访问控制、飞书、卡片与 Orca 设置（热重载）
+├── agent.md     # 人格与规则（热重载，native 模式）
+├── memory/      # Markdown 记忆，按体积预算注入（native 模式）
+└── assets/      # 可选 PNG/GIF 头像
 ```
 
-### 2. `agent.toml` 与自适应卡片配置
-完整模板见 [examples/agent.toml](examples/agent.toml)。
+### `agent.toml`
+
+带完整注释的模板见 [examples/agent.toml](examples/agent.toml)。
 
 ```toml
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"               # native（默认：Namo 原生卡片/记忆/多引擎）| orca（接入点模式：复用飞书凭据并完全交由 Orca 接管）
+mode = "native"               # native（默认）| orca-hub | orca（别名：agent、hub）
 persona = "agent.md"
-engine = "agy"                # agy | claude | codex | opencode | gemini | 自定义 provider
-# model = "kaon/claude-opus-5-5"
-# workdir = "~/Works/Seven"
-# extra_args = []             # 透传给底层引擎的额外 CLI 参数
-concurrency = 4
+engine = "agy"                # agy | claude | codex | opencode | gemini | 任意 provider id
+# model = "claude-sonnet-4-5"
+# workdir = "~/Works"          # 引擎命令的工作目录（默认为 Agent 目录）
+warm_session = true           # stream-json 引擎（agy、claude）保持常驻进程
+extra_args = []               # 传给引擎的额外 CLI 参数
+concurrency = 4               # 跨会话最大并发轮数
 turn_timeout_secs = 600
 memory_dir = "memory"
 
-[access]
-allow_users = ["ou_xxxxxxxx"] # 该飞书应用下本人的 open_id
+[access]                      # native 与 orca-hub 模式生效
+allow_users = ["ou_xxxxxxxx"] # 应用维度的飞书 open_id
 allow_chats = []
 allow_all = false
 require_mention_in_group = true
-quarantine_unknown = true     # 非白名单消息存入隔离箱（namo inbox）
+quarantine_unknown = true     # 未知发送者的消息存入隔离区，用 `namo inbox` 查看
 
 [feishu]
 credentials = "~/.namo/feishu-creds.json"
-domain = "feishu"             # feishu（国内）| lark（国际版）
-coalesce_ms = 1200
+domain = "feishu"             # feishu（open.feishu.cn）| lark（open.larksuite.com）
+coalesce_ms = 1200            # 合并同一发送者的连续消息
 download_attachments = true
 
+[orca]                        # orca-hub 与 orca 模式使用
+launch = "serve"              # 没有运行中的 Orca 时：serve（默认）| desktop | none
+# bot_id = ""                 # orca 模式：固定绑定的 Orca Bot（`namo mode orca --bot` 也会写入）
+```
+
+### Orca 选项（`[orca]`）
+
+Namo 总是优先连接已运行的 Orca（`Orca.app` 或 `orca serve`），以下配置决定其他情况下的行为。
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `launch` | `"serve"` | 没有运行中的 Orca 时：`serve` 启动 `orca serve`，`desktop` 打开 `Orca.app`，`none` 直接报错。 |
+| `binary` | 自动查找 | `orca` CLI 路径。 |
+| `user_data_path` | Orca 默认 | Orca `userData` 目录。省略即与 `Orca.app` 共用配置。 |
+| `bot_id` | 无 | `orca` 模式：要绑定的 Orca Bot。未设置时按 `app_id` 匹配，再按 `display_name` 或 `id` 匹配，都没有则自动创建。 |
+| `bot_agent` | Orca 默认 | Namo 自动创建 Bot 时使用的 Agent，也是 `orca-hub` 中 `/new` 的默认 Agent。 |
+| `use_orcad` | `false` | 使用纯 Node 的 `orcad` 运行时（适合通过 SSH 访问的无界面 macOS）。 |
+| `serve_args` | `[]` | Namo 启动 `orca serve` 时追加的参数。 |
+| `disconnect_on_stop` | `true` | `orca` 模式：`namo up` 停止或切换模式时断开 Orca 的 Lark 连接。 |
+| `poll_interval_secs` | `15` | Orca 运行时与飞书连接的健康检查间隔（秒）。 |
+
+### 卡片选项（`[feishu.card]`）
+
+用于 `native` 与 `orca-hub` 模式。
+
+```toml
 [feishu.card]
-mode = "streaming"            # streaming（CardKit 2.0 流式）| patch | plain
-theme = "auto"                # auto（自动适配飞书浅色/深色）| light | dark
-accent = "orange"             # blue|indigo|purple|violet|turquoise|green|orange|yellow|red|carmine|grey|wathet
+mode = "streaming"            # streaming（CardKit 2.0）| patch | plain
+theme = "auto"                # auto（跟随飞书浅色/深色）| light | dark
+accent = "orange"             # blue | indigo | purple | violet | turquoise | green | orange | yellow | red | carmine | grey | wathet
 header_style = "compact"      # banner | compact | minimal | none
-width_mode = "auto"           # auto（按内容自适应）| default（≤600px，未配时默认）| compact（400px）| fill（撑满）
-header_template_working = "orange"
+width_mode = "auto"           # auto | default（<=600px）| compact（400px）| fill
+header_template_working = "orange"   # banner 标题栏各状态颜色
 header_template_done = "green"
 header_template_error = "red"
 show_thinking = true
@@ -146,18 +213,18 @@ max_steps_preview = 8
 show_stats = true
 show_engine_badge = true
 streaming_interval_ms = 350
-# avatar_working = "img_v3_..."  # 用 `namo card upload-image` 上传获取（支持透明 PNG/GIF）
+# avatar_working = "img_v3_..."   # 用 `namo card upload-image` 上传（支持透明 PNG/GIF）
 # avatar_done = "img_v3_..."
-# avatar_stopped = "img_v3_..."  # 未配置 avatar_error 时的回退头像
+# avatar_stopped = "img_v3_..."   # 未设置 avatar_error 时使用
 # avatar_error = "img_v3_..."
-# avatar_size = 56               # 基础宽度（px，默认 56，范围 24..=200）
-# avatar_width = 112             # 可选：宽图/16:9 显式宽度（compact 窄卡片自动上限收敛到 120px）
-# avatar_height = 56             # 可选：显式高度（设置后自动按固定 WxH 使用 crop_center 裁剪）
-# avatar_scale = "fit"           # fit（默认：fit_horizontal 等比缩放不裁剪）| crop（固定尺寸居中裁剪）
-# avatar_position = "left"       # left（默认）| right（窄卡片/移动端保持同行不折行）
+# avatar_size = 56                # 基础宽度 px（24..=200）
+# avatar_width = 112              # 宽图的显式宽度（compact 卡片上限 120px）
+# avatar_height = 56              # 显式高度（强制固定裁剪框）
+# avatar_scale = "fit"            # fit（不裁剪）| crop
+# avatar_position = "left"        # left | right
 # footer_note = "Namo v2"
 
-# 可选：自定义浅色 / 深色双态 RGBA 配色（需放在 `[feishu.card]` 所有字段之后）
+# 可选：浅色/深色配色覆盖。此表须放在所有 [feishu.card] 配置项之后。
 # [feishu.card.colors]
 # accent_light    = "rgba(234, 118, 12, 1)"
 # accent_dark     = "rgba(255, 168, 52, 1)"
@@ -169,51 +236,13 @@ streaming_interval_ms = 350
 # muted_dark      = "rgba(158, 168, 182, 1)"
 ```
 
-**卡片宽度自适应与原生表格**
+- **宽度。** `width_mode = "auto"` 对简短的已完成回复用 `compact`，对中等回复和流式开始阶段用 `default`，对表格、宽代码块和长报告用 `fill`。流式过程中出现宽内容时卡片会即时变宽。
+- **表格。** 回复完成后，Markdown 表格转为飞书原生 `table` 组件（每张卡片最多 5 个）。2–5 列的表格按内容比例分配列宽，6 列及以上可横向滚动。
+- **头像。** `avatar_scale = "fit"` 让方图和 16:9 宽图等比缩放、不裁剪。`avatar_position = "right"` 在窄卡片和移动端也保持标题栏单行。
 
-- `width_mode = "auto"` 会根据内容特征自动选择宽度：简短已完成回复用 `compact`（400px），中等回复与流式初始用 `default`（≤600px），检测到 Markdown 表格、宽/多行代码块或长回复时自动切为 `fill` 全宽（流式过程中出现宽内容也会即时扩宽）。
-- 回复完成后，Markdown 表格会自动转换为飞书原生 Card 2.0 `table` 组件（单卡最多 5 个）：2–5 列表格按各列实际视觉宽度动态分配百分比列宽（`row_height: "auto"` 自动换行、保留 `lark_md` 与对齐方式），6 列及以上自动切 `width: "auto"` 支持横滑。
-- `avatar_scale = "fit"`（默认）通过固定列宽 + `fit_horizontal` 实现等比缩放不裁剪，无论是 1:1 头像还是 16:9 宽幅动图都清晰完整；配合 `avatar_position = "right"` 在 400px 窄卡与移动端下也能保持单行整齐排布。
+### Provider（`~/.namo/providers.toml`）
 
-**Orca 接入模式（`mode = "orca-hub"` & `mode = "orca"`）**
-
-Namo 提供两种与 Orca（`orca.dev`）协同的独立运行模式，与原生 `native` 模式完全隔离，且随时可在飞书内通过 `/mode` 或 CLI `namo mode` 热切换：
-
-1. **`mode = "orca-hub"`（推荐：单飞书入口管全局 Orca 控制台）**
-   - Namo 保持持有飞书长连接与 CardKit 2.0 自适应流式卡片，直接通过 Orca 本地 Unix Socket RPC（`orca-runtime.json`）操控所有项目、工作区会话与多个 Orca Bot，免配对且指令零 token 消耗：
-   - `/projects`（`/p`）查看项目与工作区 · `/sessions [关键词]`（`/s`）查看可对话会话 · `/bots`（`/b`）查看所有 Bot
-   - `/use <编号|session_id>` 切换任意项目会话 · `/bot <名称|编号>` 直连任意 Orca Bot · `/new <项目> [agent]` 新建 chat 会话 · `/history [条数]` 查看上下文
-   - **同时支持自然语言零 token 切换与浏览**：例如直接说「有哪些项目」「看看会话」「有哪些 bot」「切到 PM」「切到第五个会话」「找 Engineer 聊」「切到 PM，帮我看下进度」（一句切换并立即发问），以及「切到 orca-hub」「切回原生模式」「退出 orca」。
-   - 绑定目标后直接发消息即以 Namo 流式卡片实时对话，并与桌面端 `Orca.app` 双向同步。
-2. **`mode = "orca"`（1:1 原生移交）**
-   - Namo 完全旁路自身飞书 WS、CardKit、记忆与引擎，直接通过 `bots.lark.connectManual` 把飞书凭据交给 Orca 原生飞书连接器接管（绑定单个 Orca Bot，完整支持 Orca 原生审批/提问按钮卡片与群聊话题）。
-
-```toml
-[agent]
-id = "mimi"
-display_name = "🍯 MiMi"
-mode = "orca-hub"                           # "native" | "orca-hub" | "orca"
-
-[feishu]
-credentials = "~/.namo/feishu-creds.json"   # 直接复用现有飞书凭据
-domain = "feishu"                           # feishu | lark
-
-[orca]
-# 始终优先 attach 到已在运行的 Orca（Orca.app 或 orca serve）；两者都没跑时的兜底策略：
-# "serve"（默认：拉起无头 orca serve）| "desktop"（拉起 Orca.app）| "none"（仅 attach）
-launch = "serve"
-disconnect_on_stop = true                   # 退出或热切换模式时自动释放 Orca 的飞书长连接（mode = "orca"）
-# bot_id = ""                               # mode = "orca" 可选：绑定指定 Orca Bot ID（或用 `/mode orca <Bot名>`）
-# bot_agent = "codex"                       # 可选：`/new` 新建会话或自动建 Bot 时的默认 Orca Agent
-# user_data_path = ""                       # 可选：留空则与 Orca.app 共用默认配置目录
-# use_orcad = false                         # macOS 无桌面 SSH 环境下可设为 true 走纯 Node orcad
-```
-
-- 在飞书中随时发送 `/mode` 查看当前模式与本机 Orca 检测状态，发送 `/mode native`、`/mode orca-hub`、`/mode orca [Bot名]` 实时互切；若切换失败会自动回退到原模式，不会断联。
-- 仅在 `mode = "orca"` 首次手动绑定新 `app_id` 时，需要在私聊发送一次 `pair <code>` 完成 Orca 归属确认；`mode = "orca-hub"` 直接沿用 Namo 的 `allow_users`/`allow_chats` 白名单，免配对。
-
-### 3. 开放式引擎注册表（`~/.namo/providers.toml`）
-无需改源码即可扩展或接入任意 CLI、PTY 或 OpenAI 兼容 HTTP 模型（示例见 [examples/providers.toml](examples/providers.toml)）：
+无需改代码即可接入 CLI、PTY Agent 或 OpenAI 兼容 HTTP 模型。示例见 [examples/providers.toml](examples/providers.toml)。
 
 ```toml
 [providers.claude-fast]
@@ -232,133 +261,181 @@ protocol = "http"
 url = "https://example.org/v1/chat/completions"
 model = "your-model"
 api_key_env = "GATEWAY_API_KEY"
-# stream_options = false       # 网关不支持用量参数时可取消注释，仍然保留流式输出
+# stream_options = false      # 省略用量参数，保留流式输出
 ```
 
-同名内置引擎只覆盖 `model` 时会沿用内置协议。另起名称时用 `extends` 继承，例如上面的 `claude-fast`。如果直接指定 `command` 或 `args`，且省略 `protocol` 和 `extends`，即使名称与内置引擎相同，也会按普通 `oneshot` 命令执行。
+- 只覆盖内置引擎 `model` 的 provider 沿用内置协议。另起名字时用 `extends` 继承，例如 `claude-fast`。
+- 设置了 `command` 或 `args`、但没有 `protocol` 和 `extends` 的 provider 按普通 `oneshot` 命令执行，即使名字与内置引擎相同。
+- **HTTP provider** 支持 SSE 流式输出和普通 JSON 响应。用法：`namo run gateway -- "你好"` 或 `namo chat --engine gateway`。`namo doctor` 只检查配置，不发起模型请求。`namo spawn` 需要终端命令，不支持 HTTP provider。
+- Namo 默认发送 `stream: true` 和 `stream_options.include_usage: true`。如果网关返回 HTTP 400 或 422，且错误信息指向 `stream_options` 或 `include_usage`，Namo 会去掉 `stream_options` 重试一次。设置 `stream_options = false` 可跳过这次失败的首次请求。别名通过 `extends` 继承此设置。
 
-**HTTP 网关兼容性**
+## 飞书聊天指令
 
-- 替换示例中的地址和模型名后，用 `namo run gateway -- "你好"` 或 `namo chat --engine gateway` 调用。HTTP 引擎支持 SSE 流式输出和普通 JSON 响应。`namo doctor` 只检查地址配置，不发起模型请求。`namo spawn` 需要可在终端中运行的命令。
-- 默认请求携带 `stream: true` 和 `stream_options.include_usage: true`。如果网关返回 HTTP 400 或 422，且错误信息指向 `stream_options` 或 `include_usage`，Namo 会去掉 `stream_options`，保留流式输出，重试一次。其他错误及已开始的响应不会触发重试。
-- 已知网关不支持该参数，或拒绝请求时未说明参数名，可在对应的 Provider 下设置 `stream_options = false`，从第一次请求起就省略该字段。`extends` 会继承此设置。网关未返回用量时，Namo 不显示 Token 统计。
+聊天指令不消耗 token。Namo 在消息到达引擎或 Orca 会话之前处理它们。
 
----
+### 模式切换（所有模式）
 
-## 命令行全量用法与参数说明
+| 指令 | 自然语言示例 |
+|---|---|
+| `/mode` | 「现在是什么模式」 |
+| `/mode native` | 「切回原生模式」 |
+| `/mode orca-hub` | 「切到 orca-hub」 |
+| `/mode orca [Bot名]` | 「切到 orca 模式」「切换到 orca Engineer」 |
 
-### 守护进程与对话
+切换到 Orca 模式前，Namo 会检查本机 Orca 是否可用。切换失败时自动回退到原模式，并在聊天中报告错误。`orca` 模式下 Namo 会读取 Orca Bot 会话里的 `/mode`，因此随时可以切回。
+
+### `native` 模式
+
+| 指令 | 作用 |
+|---|---|
+| `/status` | 查看模式、引擎、会话轮数、卡片配置和工作目录。 |
+| `/engine <name>` | 为当前会话切换引擎（`agy`、`claude`、`codex` 或自定义 provider）。 |
+| `/model <name\|default>` | 设置或恢复当前会话的模型。 |
+| `/reset`、`/new` | 清空当前会话上下文。 |
+
+### `orca-hub` 模式
+
+| 指令 | 自然语言示例 | 作用 |
+|---|---|---|
+| `/help`、`/?` | | 查看指令列表。 |
+| `/projects`、`/p` | 「有哪些项目」 | 查看 Orca 项目与活跃工作区。 |
+| `/sessions [关键词]`、`/s` | 「有哪些会话」 | 查看可对话会话，按最近活跃排序。 |
+| `/bots`、`/b` | 「有哪些 bot」 | 查看 Orca Bot。 |
+| `/use <编号\|session_id>` | 「切到第五个会话」「进入 Inkflit」 | 切换会话并预览上下文。 |
+| `/bot <名称\|编号>` | 「切到 PM」「找 Engineer 聊」 | 在 Bot 的 Home Chat 中与它对话。 |
+| `/new <项目> [agent]` | 「在 namo 新建会话」 | 在项目中新建 chat 会话并进入。 |
+| `/history [条数]`、`/h` | 「看看最近记录」 | 查看最近消息（默认 8 条，最多 30 条）。 |
+| `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态与当前目标。 |
+
+- **一句话切换并发问。** 「切到 PM，帮我看下进度」会先切到该 Bot，再把问题发过去。
+- 选定目标后，普通消息会发给该 Orca 会话或 Bot。回复以 Namo 卡片流式返回，并与 `Orca.app` 同步。
+- Orca 只能向 `chat` 会话发消息。遇到终端型会话时，用 `/new <项目>` 新开 chat 会话。
+- 自然语言路由只识别不含链接和代码的简短单行消息，正常对话不会被误拦截。
+
+### `orca` 模式
+
+对话由 Orca 处理，使用 Orca 自己的指令和卡片。Namo 首次绑定新的 `app_id` 时，需要在与机器人的私聊中发送 `pair <code>` 确认归属。在飞书中用 `/mode orca` 切换时，Namo 会把配对码发到当前会话。
+
+## CLI 参考
+
+### Agent 与守护进程
 
 ```bash
-# 查看无参数欢迎摘要（探测引擎、Agent 与守护进程状态）
-namo
-
-# 交互式初始化 Agent 配置目录（自动探测已装引擎与飞书凭据，加 --yes 跳过交互）
-namo init [<dir>] [--id <id>] [--name "<展示名>"] [--engine <引擎>] [--allow-user <ou_xxx>]... [--yes]
-
-# 启动单进程守护（飞书 WS + CardKit 流式卡片 + 触发器 + IPC + 热重载）
+namo                                    # 欢迎摘要：引擎、Agent、守护进程状态
+namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] \
+          [--mode native|orca-hub|orca] [--allow-user <ou_xxx>]... [--yes]
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
-
-# 本地终端对话（实时思考/步骤展示、代码高亮、方向键编辑与历史；支持 /help /status /reset /quit）
-namo chat [--dir <dir>] [--engine <引擎>] [--model <模型>] ["<单次提问>"]
-
-# 单次跨引擎调用（任意目录直接运行，不依赖 agent.toml）
-namo run <引擎> [--model <模型>] [--dir <工作目录>] [--instance <env实例>] -- "<任务>"
-
-# 通过 Unix IPC 向运行中的 `namo up` 注入异步任务
-namo ask "<任务>" [--chat <oc_xxx>] [--dir <dir>]
-
-# 0-token 直接推消息或图片到飞书（加 --card 用自适应 Card 2.0 发送）
-namo send ["<markdown内容>"] [--image <路径|img_key>] [--reply-to <om_xxx> | --chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
+namo mode [native|orca-hub|orca] [--bot <name|id>] [--dir <dir>]
+namo doctor [--dir <dir>] [--json]      # 引擎、CLI 工具、飞书授权、数据库、守护进程、Orca
+namo version
 ```
 
-### 飞书卡片、加密环境变量与隔离箱
+### 对话与消息
 
 ```bash
-# 打印自适应 Card 2.0 JSON，或加 --send 直接发送指定状态预览卡片到飞书
+# 终端对话：实时思考、工具步骤、代码高亮、历史记录（/help /status /reset /quit）
+namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<单次提问>"]
+
+# 单次调用任意引擎，无需 Agent 目录
+namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "<prompt>"
+
+# 通过 Unix IPC 向运行中的守护进程投递任务（native 与 orca-hub）
+namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
+
+# 直接向飞书发送零 token 通知、图片或卡片
+namo send ["<markdown>"] [--image <path|img_key>] [--reply-to <om_xxx> | --chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
+```
+
+### 卡片、密钥与隔离区
+
+```bash
 namo card preview [--phase working|done|error] [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
+namo card upload-image <path/to/image.gif> [--dir <dir>]       # 输出 img_v3_...
 
-# 使用当前 Bot 自身凭据上传头像/动图并输出 img_v3_...
-namo card upload-image <图片路径> [--dir <dir>]
-
-# 实例级环境变量（默认 ChaCha20-Poly1305 加密，--plain 明文存储）
-namo env set KEY=VALUE [--plain] [--instance <id>] [--dir <dir>]
+namo env set KEY=VALUE [--plain] [--instance <id>] [--dir <dir>]   # 默认 ChaCha20-Poly1305 加密，--plain 明文
 namo env list [--json] [--instance <id>] [--dir <dir>]
 namo env unset KEY [--instance <id>] [--dir <dir>]
 
-# 查看或放行非白名单发送者的隔离消息
-namo inbox [--all] [--release <id>] [--dir <dir>]
+namo inbox [--all] [--release <id>] [--dir <dir>]              # 未知发送者的消息
 ```
 
-### 持久化触发器（`wait` & `cron`）
+### 触发器（`wait` 与 `cron`，native 模式）
 
-写入 SQLite，由运行中的 `namo up` 自动轮询并在条件满足时唤醒 Agent。
+触发器存储在 SQLite 中，`native` 模式下由 `namo up` 轮询执行。
 
 ```bash
-# 一次性异步等待（timer | gh-ci | gh-run | http | file）
-namo wait timer  --in 15m --prompt "检查发布状态" [--chat <oc_xxx>]           # 也支持 --at <RFC3339>
-namo wait gh-ci  --repo owner/repo --pr 42 --prompt "汇总 CI 检查结果"
-namo wait gh-run --repo owner/repo --run-id 12345 --prompt "汇报构建结果"
+namo wait timer  --in 15m --prompt "检查部署状态" [--chat <oc_xxx>]          # 或 --at <RFC3339>
+namo wait gh-ci  --repo owner/repo --pr 42 --prompt "总结 CI 结果"
+namo wait gh-run --repo owner/repo --run-id 12345 --prompt "汇报 workflow 状态"
 namo wait http   --url https://api.example.com/health --expect-status 200 [--contains "ok"] --prompt "服务已恢复"
-namo wait file   --path /tmp/build.done --prompt "产物已生成"
+namo wait file   --path /tmp/build.done --prompt "构建产物已就绪"
 namo wait list [--all]
 namo wait cancel <wait-id>
 
-# 周期 5 字段定时任务（按本机时区触发，内置别名：@morning @weekdays @hourly @daily @weekly）
-namo cron add "@morning" --prompt "生成今日日程与任务摘要" [--chat <oc_xxx>]
-namo cron add "*/30 * * * *" --prompt "巡检服务状态"
+# 本地时区 5 段 cron；别名：@morning @weekdays @hourly @daily @weekly
+namo cron add "@morning" --prompt "发送每日站会摘要" [--chat <oc_xxx>]
+namo cron add "*/30 * * * *" --prompt "检查服务器健康"
 namo cron list
 namo cron pause <cron-id> | resume <cron-id> | rm <cron-id>
 ```
 
-### 记忆检索与体检
+### 记忆
 
 ```bash
-# 检索 Markdown 记忆文件与 SQLite 历史对话
 namo recall ["<关键词>"] [--sender <ou_xxx>] [--since <RFC3339>] [--limit 20] [--dir <dir>]
-
-# 体检记忆文件数量、体积预算与相对链接断链
-namo memory lint [--json] [--dir <dir>]
+namo memory lint [--json] [--dir <dir>]       # 文件数、体积预算、失效链接
 ```
 
-### 多 Agent 并行编排（Git Worktree + 后台 PTY）
+### Worktree 与 PTY 会话
 
 ```bash
-# 启动后台编程 Agent（加 --worktree 自动隔离分支，支持读取仓库 .worktreeinclude）
-namo spawn --engine <codex|claude|agy|...> [--worktree] [--branch <分支名>] [--repo <仓库目录>] --prompt "<任务>"
-
-# 查看、挂载、实时干预、评审与清理后台会话
-namo ls [--json]                                  # 列出所有会话（running 置顶）
-namo attach <id>                                  # 实时查看 PTY 输出（Ctrl+C 脱离，不杀进程）
-namo steer <id> "<补充指令>"                       # 向运行中会话的 PTY 实时注入指令
-namo diff <id> [--file <路径>]                    # 查看对应 worktree 的 git diff
-namo pr <id> [--title "<标题>"] [--draft]         # 推送分支并通过 gh 创建 PR
-namo rm <id> [--worktree]                         # 停止会话并可选清理 worktree
+namo spawn --engine <codex|claude|agy|...> [--worktree] [--branch <name>] [--repo <dir>] --prompt "<任务>"
+namo ls [--json]                              # 运行中的会话排在前面
+namo attach <id>                              # 实时查看输出（Ctrl+C 退出）
+namo steer <id> "<指令>"                       # 向会话 PTY 输入
+namo diff <id> [--file <path>]
+namo pr <id> [--title "<标题>"] [--draft]      # 推送分支并用 `gh` 创建 PR
+namo rm <id> [--worktree]
 ```
 
-### 诊断与系统服务管理
+`--worktree` 会遵循 `.worktreeinclude`。
+
+### 系统服务
 
 ```bash
-# 一键体检本机引擎、工具（git/gh/linear/lark-cli）、飞书凭据、DB 与守护状态
-namo doctor [--dir <dir>] [--json]
-
-# 管理 macOS launchd / Linux systemd --user 后台服务（自动生成稳定 PATH）
-namo service install   [--dir <dir>] [--allow-user <ou_xxx>]...
+namo service install   [--dir <dir>] [--allow-user <ou_xxx>]...   # macOS launchd / Linux systemd --user
 namo service status    [--dir <dir>]
 namo service restart   [--dir <dir>]
 namo service logs      [--dir <dir>] [-n 40]
 namo service uninstall [--dir <dir>]
 ```
 
-### 飞书会话内斜杠指令
-- `/status` — 查看当前模式、引擎、会话轮数、卡片主题与工作目录
-- `/mode [native|orca]` — 查看或随时切换运行模式（切往 `orca` 前自动检测本机 Orca 是否可用，未安装则给出提示；失败时自动回退 `native`）
-- `/engine <name>` — 切换当前会话引擎（`agy`、`claude`、`codex` 或自定义 provider）
-- `/model <name|default>` — 覆盖或恢复当前会话默认模型
-- `/reset` 或 `/new` — 重置当前会话上下文
+## 架构
 
----
+`native` 模式的消息流程：从飞书长连接，经过访问控制、路由和上下文组装，到流式卡片：
+
+![飞书 ⇄ Namo ⇄ Agent 消息流程](assets/architecture-flow.zh-CN.png)
+
+| 模块 | 职责 |
+|---|---|
+| `src/feishu/` | 飞书长连接（`pbbp2`）、IM 与 CardKit API、自适应卡片、native 运行时 |
+| `src/engine/` | 引擎驱动：stream-json（`agy`、`claude`）、`codex`、PTY / 单次命令、HTTP |
+| `src/orca_hub.rs` | `orca-hub` 路由：指令、自然语言意图、向 Orca 会话流式转发 |
+| `src/orca.rs` | Orca RPC 客户端、运行时发现与启动、`orca` 模式移交 |
+| `src/daemon.rs` | `namo up`：带回退的模式循环、热重载、IPC |
+| `src/triggers.rs` | `wait` 与 `cron` 轮询 |
+| `src/spawn.rs` | Worktree 与 PTY 会话 |
+
+## 开发
+
+```bash
+cargo test --all-targets
+cargo clippy --all-targets
+cargo build --release        # target/release/namo
+```
+
+TypeScript + Web UI 版本（`v0.10.0`）已归档在 tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) 与 `legacy-v0.10` 分支。
 
 ## License
 
-MIT
+[MIT](LICENSE)
