@@ -700,6 +700,36 @@ pub fn set_orca_bot_id_in_dir(agent_dir: &Path, bot_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Atomically install a mode transition only if its input snapshot still matches.
+pub(crate) fn replace_agent_config(dir: &Path, expected: &str, updated: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = dir.join("agent.toml");
+    let tmp = dir.join(format!(".agent.toml.{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let mut write = || -> Result<()> {
+        file.write_all(updated.as_bytes())?;
+        file.set_permissions(fs::metadata(&path)?.permissions())?;
+        file.sync_all()?;
+        anyhow::ensure!(
+            fs::read_to_string(&path)? == expected,
+            "concurrent configuration change"
+        );
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 /// Atomically updates `[agent].mode` in `<agent_dir>/agent.toml`.
 pub fn set_agent_mode_in_dir(agent_dir: &Path, mode: AgentMode) -> Result<()> {
     let config_path = agent_dir.join("agent.toml");

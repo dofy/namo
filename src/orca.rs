@@ -17,12 +17,15 @@ use uuid::Uuid;
 
 use crate::config::{
     AgentBundle, AgentMode, FeishuCredentials, OrcaLaunchPolicy, OrcaSection, expand_tilde,
-    set_agent_mode_in_dir,
 };
 use crate::daemon::{IpcRequest, IpcResponse};
-use crate::db::Store;
+use crate::feishu::ModeOrigin;
 use crate::feishu::api::FeishuApi;
-use std::collections::HashSet;
+
+#[cfg(test)]
+pub(crate) mod fixture;
+mod mode_poll;
+pub(crate) use mode_poll::{authorized as mode_authorized, send_notice as send_mode_notice};
 
 const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
 const MAX_LOCAL_RPC_BYTES: usize = 16 * 1024 * 1024;
@@ -35,7 +38,7 @@ pub enum BridgeExit {
     Shutdown,
     SwitchMode {
         target: AgentMode,
-        notify_chat_id: Option<String>,
+        origin: Option<ModeOrigin>,
     },
 }
 
@@ -104,6 +107,7 @@ pub enum FeishuModeCommand {
     Status,
     SwitchMode(AgentMode),
     AlreadyOrca,
+    HubOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,44 +119,63 @@ pub enum NlModeCommand {
     },
 }
 
-/// Parses a `/mode` command (or unambiguous natural-language mode switch phrase) from Feishu text
-/// or Orca `lastAsked` text. Strips leading Feishu `@_user_N` placeholders before matching.
+// An explicit slash request only gives guidance. An unfamiliar, ambiguous or
+// long name is still a request, but a discussion or a second command isn't.
+fn direct_selector(s: &str) -> bool {
+    !s.contains([
+        '?', '？', '。', '，', ',', ';', '；', '`', '/', '\\', ':', '：', '"', '“', '”',
+    ]) && ![
+        "为什么",
+        "怎么办",
+        "怎么用",
+        "是什么意思",
+        "这个命令",
+        "指令失效",
+        "命令失效",
+        "有什么用",
+    ]
+    .iter()
+    .any(|phrase| s.contains(phrase))
+}
+
+/// Accept a standalone Feishu command, never the last line of a prompt or quote.
 pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
-    let candidate = raw
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
+    let candidate = raw.trim();
+    if candidate.contains(['\n', '\r']) {
+        return None;
+    }
     let cleaned = strip_leading_feishu_mentions(candidate);
     let mut parts = cleaned.split_whitespace();
-    if let Some(cmd) = parts.next()
-        && cmd.eq_ignore_ascii_case("/mode")
-    {
-        return match parts.next().map(|s| s.to_ascii_lowercase()).as_deref() {
-            None | Some("status") => Some(FeishuModeCommand::Status),
-            Some("native") | Some("agent") => {
-                Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
-            }
-            Some("orca-hub") | Some("hub") => {
-                Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub))
-            }
-            Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
-            _ => Some(FeishuModeCommand::Status),
-        };
+    let verb = parts.next()?;
+    if verb.eq_ignore_ascii_case("/bot") {
+        let selector = parts.collect::<Vec<_>>().join(" ");
+        return direct_selector(&selector).then_some(FeishuModeCommand::HubOnly);
     }
-
-    // Only allow natural-language mode switching on short single-line utterances so multi-line
-    // prompts or discussions mentioning mode names are never hijacked.
-    if raw.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
-        return None;
+    if verb.eq_ignore_ascii_case("/mode") {
+        let target = parts.next().map(str::to_ascii_lowercase);
+        let selector = parts.collect::<Vec<_>>().join(" ");
+        if !selector.is_empty() {
+            return (target.as_deref() == Some("orca") && direct_selector(&selector))
+                .then_some(FeishuModeCommand::HubOnly);
+        }
+        return match target.as_deref() {
+            None | Some("status") => Some(FeishuModeCommand::Status),
+            Some("native" | "agent") => Some(FeishuModeCommand::SwitchMode(AgentMode::Native)),
+            Some("orca-hub" | "hub") => Some(FeishuModeCommand::SwitchMode(AgentMode::OrcaHub)),
+            Some("orca") => Some(FeishuModeCommand::AlreadyOrca),
+            _ => None,
+        };
     }
     match parse_nl_mode_command(cleaned)? {
         NlModeCommand::Status => Some(FeishuModeCommand::Status),
         NlModeCommand::Switch {
             target: AgentMode::Orca,
-            ..
-        } => Some(FeishuModeCommand::AlreadyOrca),
+            bot_selector,
+        } => Some(if bot_selector.is_some() {
+            FeishuModeCommand::HubOnly
+        } else {
+            FeishuModeCommand::AlreadyOrca
+        }),
         NlModeCommand::Switch { target, .. } => Some(FeishuModeCommand::SwitchMode(target)),
     }
 }
@@ -1291,6 +1314,8 @@ struct OrcaLarkAppStatus {
     #[serde(default)]
     owner_open_id: Option<String>,
     #[serde(default)]
+    bot_open_id: Option<String>,
+    #[serde(default)]
     group_msg_status: Option<String>,
     #[serde(default)]
     ws_state: String,
@@ -1298,6 +1323,17 @@ struct OrcaLarkAppStatus {
     pairing_code: Option<String>,
     #[serde(default)]
     last_inbound_message_at: Option<u64>,
+}
+
+impl OrcaLarkAppStatus {
+    fn paired_owner(&self) -> Option<&str> {
+        if self.pairing_code.is_some() {
+            return None;
+        }
+        self.owner_open_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 fn sanitize_orca_bot_name(display_name: &str, fallback_id: &str) -> String {
@@ -1728,6 +1764,22 @@ pub(crate) fn normalize_orca_session_addr(raw: &str) -> String {
     format!("orca_session_id:{bare}")
 }
 
+pub(crate) async fn paired_owner(
+    client: &OrcaRpcClient,
+    app_id: &str,
+    region: &str,
+) -> Option<String> {
+    let apps = fetch_orca_lark_apps(client).await.ok()?;
+    let mut matches = apps
+        .into_iter()
+        .filter(|a| a.app_id == app_id && a.region == region);
+    let app = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    app.paired_owner().map(str::to_owned)
+}
+
 async fn fetch_orca_lark_apps(client: &OrcaRpcClient) -> Result<Vec<OrcaLarkAppStatus>> {
     let val = client.call("bots.lark.state", None, RPC_TIMEOUT).await?;
     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1848,11 +1900,32 @@ pub async fn sync_feishu_handoff(
     creds: &FeishuCredentials,
     force_reconnect: bool,
 ) -> Result<HandoffBinding> {
+    sync_target(client, bundle, creds, force_reconnect, None).await
+}
+
+pub(crate) async fn sync_target(
+    client: &OrcaRpcClient,
+    bundle: &AgentBundle,
+    creds: &FeishuCredentials,
+    force_reconnect: bool,
+    change: Option<&crate::orca_hub::HandoffChange>,
+) -> Result<HandoffBinding> {
     let app_id = creds.app_id.trim();
     let app_secret = creds.app_secret.trim();
     let region = bundle.feishu_region();
 
-    let (bot_id, bot_name) = resolve_or_create_orca_bot(client, bundle, app_id).await?;
+    let (bot_id, bot_name) = if let Some(change) = change {
+        // A deleted or paused target must not fall through to fuzzy matching or creation.
+        let (enabled, bots) = fetch_orca_bots(client).await?;
+        let bot = bots
+            .iter()
+            .find(|bot| enabled && !bot.paused && bot.id == change.bot_id)
+            .context("Hub handoff target no longer available")?;
+        change.verify(&bundle.dir, app_id)?;
+        (bot.id.clone(), bot.name.clone())
+    } else {
+        resolve_or_create_orca_bot(client, bundle, app_id).await?
+    };
     let apps = fetch_orca_lark_apps(client).await?;
 
     if let Some(existing) = apps.iter().find(|a| a.app_id == app_id) {
@@ -2028,8 +2101,9 @@ pub async fn probe_orca_status(bundle: &AgentBundle) -> OrcaDoctorProbe {
 pub async fn run_orca_bridge(
     agent_dir: &Path,
     creds_override: Option<&Path>,
-    origin_chat_id: Option<String>,
+    origin: Option<&ModeOrigin>,
     extra_allow_users: &[String],
+    change: Option<&crate::orca_hub::HandoffChange>,
 ) -> Result<BridgeExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -2054,7 +2128,7 @@ pub async fn run_orca_bridge(
         "connected to Orca runtime"
     );
 
-    let mut binding = sync_feishu_handoff(&managed.client, &initial, &creds, false).await?;
+    let mut binding = sync_target(&managed.client, &initial, &creds, false, change).await?;
     // Give Orca's Lark WebSocket up to ~3s to finish the initial `connecting -> connected`
     // handshake so both IPC Ping and the Feishu switch confirmation report `connected`.
     if binding.ws_state == "connecting" && binding.pairing_code.is_none() {
@@ -2062,7 +2136,7 @@ pub async fn run_orca_bridge(
         while Instant::now() < ws_deadline {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if let Ok(apps) = fetch_orca_lark_apps(&managed.client).await
-                && let Some(app) = apps.iter().find(|a| a.app_id == binding.app_id)
+                && let Some(app) = mode_poll::bound_app(&apps, &binding)
                 && app.ws_state != "connecting"
             {
                 binding.ws_state = app.ws_state.clone();
@@ -2070,34 +2144,59 @@ pub async fn run_orca_bridge(
             }
         }
     }
+    // Some connectors finish asynchronously. Commit a staged explicit Hub
+    // selection once, after the verified app reports a successful connection.
+    let mut pending_sync = change;
+    let mut confirm_target = |bound: &HandoffBinding| {
+        if bound.ws_state == "connected"
+            && let Some(change) = pending_sync.take()
+            && (change.bot_id != bound.bot_id
+                || change.verify(agent_dir, &bound.app_id).is_err()
+                || change.sync_hub_active_target_to_bot().is_err())
+        {
+            warn!("could not confirm Hub target after handoff; keeping existing selection");
+        }
+    };
+    confirm_target(&binding);
     log_handoff_binding(&binding);
+    let mut mode_poll = mode_poll::ModePoll::open(&initial, &binding, origin);
+    let mut recovery = mode_poll::Recovery::default();
+    if let Some(poll) = mode_poll.as_mut() {
+        poll.prime(&feishu_api).await;
+    }
 
-    if let Some(cid) = origin_chat_id.as_deref() {
-        let notice = if let Some(code) = &binding.pairing_code {
+    if let Some(origin) = origin {
+        origin.commit();
+        let cid = &origin.chat_id;
+        let notice = if binding.pairing_code.is_some() && !origin.private {
+            "Orca 直连尚需确认归属。请在本机 Orca 查看配对码，在私聊中完成配对。".to_owned()
+        } else if let Some(code) = &binding.pairing_code {
             format!(
                 "✅ 已切换至 `orca` 模式（Bot：`{}`）。\n\
                  ⚠️ 首次绑定需要在私聊发送：`pair {code}` 完成 Orca 归属确认。\n\
-                 （随时发送 `/mode native` 可切回 Namo 原生模式）",
+                 （直连接管整个飞书应用，原聊天可尝试 `/mode native` 或 `/mode orca-hub`，消息也可能送达模型）",
                 binding.bot_name
+            )
+        } else if binding.ws_state != "connected" {
+            format!(
+                "Orca 直连尚未就绪（Bot：`{}`，WS：`{}`）。请在本机检查连接。",
+                binding.bot_name, binding.ws_state
             )
         } else {
             format!(
                 "✅ 已切换至 `orca` 模式（Bot：`{}`，WS：`{}`），当前由 Orca 接管飞书会话。\n\
-                 （随时发送 `/mode native` 可切回 Namo 原生模式）",
+                 （直连接管整个飞书应用，原聊天可尝试 `/mode native` 或 `/mode orca-hub`，消息也可能送达模型）",
                 binding.bot_name, binding.ws_state
             )
         };
-        if let Err(e) = feishu_api.send_markdown_post(cid, &notice).await {
-            warn!("failed to send Orca switch confirmation to Feishu: {e}");
-        } else if let Ok(store) = Store::open(&initial.db_path) {
-            let _ = store.record_message(
-                &format!("out_{}", Uuid::new_v4()),
-                cid,
-                &initial.config.agent.id,
-                "out",
-                &notice,
-            );
-        }
+        mode_poll::send_notice(
+            &feishu_api,
+            &initial,
+            cid,
+            &notice,
+            binding.pairing_code.is_some(),
+        )
+        .await;
     }
 
     let state = Arc::new(RwLock::new(binding.clone()));
@@ -2112,30 +2211,13 @@ pub async fn run_orca_bridge(
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<()>();
     let _watcher = start_orca_watcher(&watch_dir, &creds_path, reload_tx);
 
-    let bridge_started_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let watch_chat_id = origin_chat_id.or_else(|| {
-        Store::open(&initial.db_path)
-            .ok()
-            .and_then(|s| s.last_active_chat_id().ok().flatten())
-    });
-    let mut last_inbound_at: Option<u64> = fetch_orca_lark_apps(&managed.client)
-        .await
-        .ok()
-        .and_then(|apps| {
-            apps.into_iter()
-                .find(|a| a.app_id == binding.app_id)
-                .and_then(|a| a.last_inbound_message_at)
-        });
-    let mut seen_cmd_msg_ids: HashSet<String> = HashSet::new();
-
     let mut current_bundle = initial;
     let mut current_creds = creds;
     let mut current_api = feishu_api;
     let mut last_ws_state = binding.ws_state.clone();
     let mut health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
     let mut last_health_check = Instant::now();
-    // Fast 2s local Unix-socket poll detects `/mode native` in Feishu almost immediately
-    // with zero network calls unless `lastInboundMessageAt` advances.
+    // Orca alone owns the WebSocket. A local activity signal gates bounded REST checks.
     let mut fast_tick = tokio::time::interval(Duration::from_secs(2));
     fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     fast_tick.tick().await; // consume immediate tick
@@ -2160,7 +2242,7 @@ pub async fn run_orca_bridge(
                             info!(target = %target, "agent.toml switched mode; handing off from Orca");
                             break BridgeExit::SwitchMode {
                                 target,
-                                notify_chat_id: None,
+                                origin: None,
                             };
                         }
                         match reloaded.load_feishu_creds(creds_override) {
@@ -2177,6 +2259,13 @@ pub async fn run_orca_bridge(
                                         &binding.app_id,
                                     )
                                     .await;
+                                }
+                                if (new_creds.app_id != current_creds.app_id
+                                    || reloaded.feishu_region() != current_bundle.feishu_region()
+                                    || reloaded.db_path != current_bundle.db_path)
+                                    && let Some(poll) = mode_poll.take()
+                                {
+                                    poll.clear();
                                 }
                                 current_api = FeishuApi::new(reloaded.feishu_api_host(), new_creds.clone());
                                 current_bundle = reloaded;
@@ -2209,7 +2298,7 @@ pub async fn run_orca_bridge(
                 // 1. Lightweight local socket poll for inbound Feishu `/mode` commands & WS state.
                 let lark_apps_res = fetch_orca_lark_apps(&managed.client).await;
                 if let Ok(apps) = &lark_apps_res
-                    && let Some(app) = apps.iter().find(|a| a.app_id == binding.app_id)
+                    && let Some(app) = mode_poll::bound_app(apps, &binding)
                 {
                     if app.ws_state != last_ws_state {
                         info!(
@@ -2222,6 +2311,7 @@ pub async fn run_orca_bridge(
                         binding.ws_state = app.ws_state.clone();
                         *state.write().await = binding.clone();
                     }
+                    confirm_target(&binding);
                     if binding.pairing_code.is_some() && app.owner_open_id.is_some() {
                         let _ = managed
                             .client
@@ -2233,7 +2323,6 @@ pub async fn run_orca_bridge(
                             .await;
                         info!(
                             app_id = %binding.app_id,
-                            owner = app.owner_open_id.as_deref().unwrap_or("paired"),
                             "Orca Feishu owner pairing completed"
                         );
                         binding.pairing_code = None;
@@ -2241,50 +2330,20 @@ pub async fn run_orca_bridge(
                         *state.write().await = binding.clone();
                     }
 
-                    // Check for `/mode` command ONLY when Orca reports a new inbound Feishu message.
-                    if let Some(ts) = app.last_inbound_message_at
-                        && last_inbound_at.map(|prev| ts > prev).unwrap_or(ts >= bridge_started_ms)
-                    {
-                        last_inbound_at = Some(ts);
-                        if let Some(cmd_action) = check_inbound_mode_command(
+                    if mode_poll.is_none() {
+                        mode_poll = recovery.try_open(&current_api, &current_bundle, &binding, app, extra_allow_users).await;
+                    }
+                    if let Some(poll) = mode_poll.as_mut()
+                        && let Some(exit) = poll.check(
                             &managed.client,
                             &current_api,
                             &current_bundle,
                             &binding,
-                            watch_chat_id.as_deref(),
-                            app.owner_open_id.as_deref(),
+                            app,
                             extra_allow_users,
-                            bridge_started_ms,
-                            &mut seen_cmd_msg_ids,
-                        )
-                        .await
-                        {
-                            match cmd_action {
-                                InboundModeAction::SwitchMode { target, chat_id } => {
-                                    info!(target = %target, "received Feishu `/mode` while in Orca mode; switching runtime");
-                                    if let Err(e) = set_agent_mode_in_dir(&watch_dir, target) {
-                                        warn!("failed to persist mode={target} to agent.toml: {e}");
-                                    }
-                                    break BridgeExit::SwitchMode {
-                                        target,
-                                        notify_chat_id: chat_id,
-                                    };
-                                }
-                                InboundModeAction::Reply { chat_id, text } => {
-                                    if current_api.send_markdown_post(&chat_id, &text).await.is_ok()
-                                        && let Ok(store) = Store::open(&current_bundle.db_path)
-                                    {
-                                        let _ = store.record_message(
-                                            &format!("out_{}", Uuid::new_v4()),
-                                            &chat_id,
-                                            &current_bundle.config.agent.id,
-                                            "out",
-                                            &text,
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        ).await
+                    {
+                        break exit;
                     }
                 }
 
@@ -2349,207 +2408,17 @@ pub async fn run_orca_bridge(
     };
 
     ipc_task.abort();
-
-    // Always disconnect Orca's Lark WS when explicitly switching to another mode so the
-    // two runtimes never fight over the same Feishu app_id; on normal shutdown honor `disconnect_on_stop`.
-    let should_disconnect = current_bundle.config.orca.disconnect_on_stop
-        || matches!(exit_reason, BridgeExit::SwitchMode { .. });
-    if should_disconnect {
-        match disconnect_feishu_handoff(&managed.client, &binding.bot_id, &binding.app_id).await {
-            Ok(()) => info!(
-                bot_id = %binding.bot_id,
-                app_id = %binding.app_id,
-                "disconnected Feishu app from Orca cleanly"
-            ),
-            Err(e) => warn!("could not disconnect Feishu app from Orca on shutdown: {e}"),
-        }
-    }
-
+    let result = mode_poll::finish(
+        &managed.client,
+        &binding,
+        mode_poll,
+        exit_reason,
+        current_bundle.config.orca.disconnect_on_stop,
+    )
+    .await;
     managed.stop_managed_child().await;
     let _ = fs::remove_file(&ipc_socket);
-    Ok(exit_reason)
-}
-
-enum InboundModeAction {
-    SwitchMode {
-        target: AgentMode,
-        chat_id: Option<String>,
-    },
-    Reply {
-        chat_id: String,
-        text: String,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn check_inbound_mode_command(
-    client: &OrcaRpcClient,
-    api: &FeishuApi,
-    bundle: &AgentBundle,
-    binding: &HandoffBinding,
-    watch_chat_id: Option<&str>,
-    owner_open_id: Option<&str>,
-    extra_allow_users: &[String],
-    bridge_started_ms: u64,
-    seen_msg_ids: &mut HashSet<String>,
-) -> Option<InboundModeAction> {
-    // Path 1: Inspect newest messages in our known Feishu chat via Feishu REST API (exact text + sender check).
-    if let Some(chat_id) = watch_chat_id
-        && let Ok(items) = api.list_recent_messages(chat_id, 5).await
-    {
-        for item in items {
-            let sender_type = item
-                .pointer("/sender/sender_type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if sender_type != "user" {
-                continue;
-            }
-            let create_ms = item
-                .get("create_time")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
-                .unwrap_or(0);
-            if create_ms < bridge_started_ms {
-                continue;
-            }
-            let msg_id = item
-                .get("message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if msg_id.is_empty() || seen_msg_ids.contains(&msg_id) {
-                continue;
-            }
-            let sender_id = item
-                .pointer("/sender/id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !is_authorized_for_mode_switch(
-                bundle,
-                extra_allow_users,
-                owner_open_id,
-                sender_id,
-                chat_id,
-            ) {
-                continue;
-            }
-            let text = extract_im_item_text(&item);
-            if let Some(cmd) = parse_feishu_mode_command(&text) {
-                seen_msg_ids.insert(msg_id);
-                return Some(match cmd {
-                    FeishuModeCommand::SwitchMode(target) => InboundModeAction::SwitchMode {
-                        target,
-                        chat_id: Some(chat_id.to_string()),
-                    },
-                    FeishuModeCommand::Status => InboundModeAction::Reply {
-                        chat_id: chat_id.to_string(),
-                        text: format!(
-                            "**当前模式：`orca`**（Bot：`{}`，WS：`{}`）\n当前由 Orca 原生接管飞书会话。\n用法：`/mode orca-hub`（路由控制台）| `/mode native`（Namo 原生）",
-                            binding.bot_name, binding.ws_state
-                        ),
-                    },
-                    FeishuModeCommand::AlreadyOrca => InboundModeAction::Reply {
-                        chat_id: chat_id.to_string(),
-                        text: "当前已是 `orca` 模式。".to_string(),
-                    },
-                });
-            }
-        }
-    }
-
-    // Path 2: Fallback via local Orca `bots.chats` RPC (works even when Namo started directly in
-    // `mode = "orca"` with no recorded `watch_chat_id`).
-    if let Ok(val) = client
-        .call("bots.chats", Some(json!({ "botId": binding.bot_id })), PROBE_TIMEOUT)
-        .await
-        && let Some(chats) = val.get("chats").and_then(Value::as_array)
-    {
-        for chat in chats {
-            let activity = chat
-                .get("lastActivityAt")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if activity < bridge_started_ms {
-                continue;
-            }
-            let Some(last_asked) = chat.get("lastAsked").and_then(Value::as_str) else {
-                continue;
-            };
-            let key = format!(
-                "orca:{}:{activity}",
-                chat.get("id").and_then(Value::as_str).unwrap_or("")
-            );
-            if seen_msg_ids.contains(&key) {
-                continue;
-            }
-            if let Some(FeishuModeCommand::SwitchMode(target)) = parse_feishu_mode_command(last_asked)
-            {
-                seen_msg_ids.insert(key);
-                return Some(InboundModeAction::SwitchMode {
-                    target,
-                    chat_id: watch_chat_id.map(String::from),
-                });
-            }
-        }
-    }
-
-    None
-}
-
-fn is_authorized_for_mode_switch(
-    bundle: &AgentBundle,
-    extra_allow_users: &[String],
-    owner_open_id: Option<&str>,
-    sender_id: &str,
-    chat_id: &str,
-) -> bool {
-    let access = &bundle.config.access;
-    if access.allow_all {
-        return true;
-    }
-    if !sender_id.is_empty()
-        && (access.allow_users.iter().any(|u| u == sender_id)
-            || extra_allow_users.iter().any(|u| u == sender_id)
-            || owner_open_id == Some(sender_id))
-    {
-        return true;
-    }
-    if access.allow_chats.iter().any(|c| c == chat_id) {
-        return true;
-    }
-    // If no allowlist is configured in `mode = "orca"`, fall back to allowing only the paired owner.
-    access.allow_users.is_empty()
-        && extra_allow_users.is_empty()
-        && access.allow_chats.is_empty()
-        && owner_open_id.is_none()
-}
-
-fn extract_im_item_text(item: &Value) -> String {
-    let raw = item
-        .pointer("/body/content")
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_string();
-    };
-    if let Some(t) = parsed.get("text").and_then(Value::as_str) {
-        return t.to_string();
-    }
-    // Handle `post` messages if sent via rich text.
-    let mut out = String::new();
-    if let Some(rows) = parsed.get("content").and_then(Value::as_array) {
-        for row in rows {
-            if let Some(elems) = row.as_array() {
-                for el in elems {
-                    if let Some(t) = el.get("text").and_then(Value::as_str) {
-                        out.push_str(t);
-                    }
-                }
-                out.push('\n');
-            }
-        }
-    }
-    out
+    result
 }
 
 fn log_handoff_binding(b: &HandoffBinding) {
@@ -2682,7 +2551,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    async fn spawn_mock_orca_server(
+    pub(super) async fn spawn_mock_orca_server(
         dir: &Path,
         runtime_id: &str,
         token: &str,
@@ -2763,7 +2632,11 @@ mod tests {
         })
     }
 
-    fn make_test_bundle(dir: &Path, user_data: &Path, extra_orca_toml: &str) -> AgentBundle {
+    pub(super) fn make_test_bundle(
+        dir: &Path,
+        user_data: &Path,
+        extra_orca_toml: &str,
+    ) -> AgentBundle {
         let creds_path = dir.join("creds.json");
         fs::write(
             &creds_path,
@@ -2988,7 +2861,7 @@ user_data_path = "{}"
         );
         assert_eq!(
             parse_feishu_mode_command("header context\n/mode native"),
-            Some(FeishuModeCommand::SwitchMode(AgentMode::Native))
+            None
         );
         assert_eq!(
             parse_feishu_mode_command("/mode orca"),

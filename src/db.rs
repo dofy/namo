@@ -203,6 +203,32 @@ impl Store {
         Ok(())
     }
 
+    /// A delayed handoff confirmation cannot replace a newer Hub selection.
+    pub(crate) fn update_session_if_unchanged(
+        &self,
+        chat_id: &str,
+        engine: &str,
+        session_id: &str,
+        previous: Option<&SessionRecord>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let changed = match previous {
+            Some(row) => conn.execute(
+                "UPDATE sessions SET session_id = ?1, updated_at = ?2, turns = turns + 1
+                 WHERE chat_id = ?3 AND engine = ?4 AND session_id = ?5 AND updated_at = ?6 AND turns = ?7",
+                params![session_id, now, chat_id, engine, row.session_id, row.updated_at, row.turns],
+            )?,
+            None => conn.execute(
+                "INSERT OR IGNORE INTO sessions (chat_id, engine, session_id, turns, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                params![chat_id, engine, session_id, now],
+            )?,
+        };
+        anyhow::ensure!(changed == 1, "Hub session changed during handoff");
+        Ok(())
+    }
+
     pub fn clear_session(&self, chat_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM sessions WHERE chat_id = ?1", params![chat_id])?;
@@ -219,6 +245,99 @@ impl Store {
             )
             .optional()?;
         Ok(res)
+    }
+
+    // Only an explicit handoff may replace an origin. Recovery must use the
+    // insert-only path below, never an arbitrary last active conversation.
+    pub fn orca_mode_origin(
+        &self,
+        region: &str,
+        app_id: &str,
+        bot_id: &str,
+        origin: Option<(&str, bool)>,
+    ) -> Result<Option<(String, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some((chat, private)) = origin {
+            conn.execute(
+                "INSERT OR REPLACE INTO orca_mode_origin (singleton, region, app_id, bot_id, chat_id, private)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                params![region, app_id, bot_id, chat, private],
+            )?;
+        }
+        Ok(conn
+            .query_row(
+                "SELECT chat_id, private FROM orca_mode_origin
+                 WHERE singleton = 1 AND region = ?1 AND app_id = ?2 AND bot_id = ?3",
+                params![region, app_id, bot_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    // Check the currently pinned scope and claim the message in one statement.
+    // A network lookup started before another handoff cannot revive its old chat.
+    pub(crate) fn claim_direct_command(
+        &self,
+        scope: (&str, &str, &str),
+        origin: (&str, bool),
+        id: &str,
+        sender: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO messages (message_id, chat_id, sender_id, direction, content, created_at)
+             SELECT ?6, chat_id, ?7, 'in', ?8, ?9 FROM orca_mode_origin
+             WHERE singleton = 1 AND region = ?1 AND app_id = ?2 AND bot_id = ?3 AND chat_id = ?4 AND private = ?5",
+            params![scope.0, scope.1, scope.2, origin.0, origin.1, id, sender, text, Utc::now().to_rfc3339()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    // Historical IDs are lookup hints only. Do not read message text or
+    // quarantine, and take at most one message per chat for this sender.
+    pub(crate) fn inbound_anchors(&self, sender: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT chat_id, message_id FROM messages
+             WHERE rowid IN (
+                 SELECT MAX(rowid) FROM messages
+                 WHERE direction = 'in' AND sender_id = ?1
+                   AND chat_id GLOB 'oc_?*' AND message_id GLOB 'om_?*'
+                 GROUP BY chat_id
+             ) ORDER BY rowid DESC LIMIT 9",
+        )?;
+        let rows = stmt.query_map([sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn recover_private_origin(
+        &self,
+        region: &str,
+        app_id: &str,
+        bot_id: &str,
+        chat: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO orca_mode_origin (singleton, region, app_id, bot_id, chat_id, private)
+             VALUES (1, ?1, ?2, ?3, ?4, 1)",
+            params![region, app_id, bot_id, chat],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn clear_orca_mode_origin(
+        &self,
+        region: &str,
+        app_id: &str,
+        bot_id: &str,
+        chat: &str,
+    ) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM orca_mode_origin WHERE region=?1 AND app_id=?2 AND bot_id=?3 AND chat_id=?4",
+                params![region, app_id, bot_id, chat])?;
+        Ok(())
     }
 
     // ---- Quarantine ----
@@ -533,6 +652,15 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS orca_mode_origin (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    region TEXT NOT NULL,
+    app_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    private INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS sessions (
     chat_id TEXT PRIMARY KEY,

@@ -11,15 +11,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{
-    AgentBundle, AgentMode, set_agent_mode_in_dir, set_orca_bot_id_in_dir,
-};
+use crate::config::{AgentBundle, AgentMode};
 use crate::daemon::{IpcRequest, IpcResponse};
 use crate::db::Store;
 use crate::engine::ToolStepInfo;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::card::{self, CardPhase, CardRenderState};
-use crate::feishu::ws::run_ws_loop;
+use crate::feishu::ws::start_ws_loop;
 use crate::feishu::{
     CardDelivery, InFlightGuard, InboundMessage, format_shutdown_interrupted_body,
     parse_inbound_event, prepare_outbound_reply, send_plain_reply_to,
@@ -27,24 +25,28 @@ use crate::feishu::{
 use crate::orca::{
     BotTargetResolution, NlModeCommand, OrcaAgentRow, OrcaProject, OrcaReadEntry, OrcaRpcClient,
     OrcaWorktree, check_orca_readiness, ensure_orca_runtime, fetch_orca_bots,
-    format_bot_selection_help, launch_orca_chat_in_worktree, list_orca_agents,
-    list_orca_bot_chats, list_orca_projects, list_orca_worktrees, parse_nl_mode_command,
-    preview_orca_bot_target, read_orca_agent_session, send_orca_agent_message,
-    strip_leading_feishu_mentions, strip_nl_wrappers, strip_orca_session_prefix, strip_prefix_ci,
-    strip_suffix_ci, try_attach_running, wait_orca_agent_request,
+    format_bot_selection_help, launch_orca_chat_in_worktree, list_orca_agents, list_orca_bot_chats,
+    list_orca_projects, list_orca_worktrees, parse_nl_mode_command, preview_orca_bot_target,
+    read_orca_agent_session, send_orca_agent_message, strip_leading_feishu_mentions,
+    strip_nl_wrappers, strip_orca_session_prefix, strip_prefix_ci, strip_suffix_ci,
+    try_attach_running, wait_orca_agent_request,
 };
+
+use crate::feishu::ModeOrigin;
+mod handoff;
+pub(crate) use handoff::{HandoffChange, is_direct_bot_request};
 
 const HUB_SESSION_ENGINE: &str = "orca-hub";
 const HUB_READ_LIMIT: usize = 40;
 const HUB_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const DEFAULT_SESSIONS_LIMIT: usize = 15;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubExit {
     Shutdown,
     SwitchMode {
         target: AgentMode,
-        origin_chat_id: Option<String>,
+        origin: Option<ModeOrigin>,
+        handoff: Option<HandoffChange>,
     },
 }
 
@@ -102,6 +104,7 @@ enum HubSlashAction {
     SwitchMode {
         target: AgentMode,
         bot_id_to_save: Option<String>,
+        explicit: bool,
     },
 }
 
@@ -159,8 +162,8 @@ struct OrcaHubRuntime {
     concurrency_sem: Arc<Semaphore>,
     targets: Arc<Mutex<HashMap<String, HubTarget>>>,
     browse_cache: Arc<Mutex<HashMap<String, ChatBrowseCache>>>,
-    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
-    pending_mode_origin: Arc<Mutex<Option<String>>>,
+    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+    pending_mode_origin: Arc<Mutex<Option<handoff::Pending>>>,
     shutdown_tx: watch::Sender<bool>,
     in_flight: Arc<AtomicUsize>,
     in_flight_notify: Arc<Notify>,
@@ -176,7 +179,7 @@ pub async fn run_orca_hub(
     agent_dir: &Path,
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
-    switched_notify_chat: Option<String>,
+    switched_notify_chat: Option<&ModeOrigin>,
 ) -> Result<HubExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -209,8 +212,8 @@ pub async fn run_orca_hub(
     );
 
     let (mode_switch_tx, mut mode_switch_rx) =
-        mpsc::unbounded_channel::<(AgentMode, Option<String>)>();
-    let pending_mode_origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        mpsc::unbounded_channel::<(AgentMode, Option<ModeOrigin>)>();
+    let pending_mode_origin: Arc<Mutex<Option<handoff::Pending>>> = Arc::new(Mutex::new(None));
     let (shutdown_tx, _) = watch::channel(false);
 
     let bundle_lock = Arc::new(RwLock::new(initial));
@@ -236,6 +239,26 @@ pub async fn run_orca_hub(
     });
     runtime.init_bot_identity().await;
 
+    // Do not start other tasks or announce success before a staged handoff connects.
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let ws_task = match start_ws_loop(api_host, creds, ev_tx, switched_notify_chat.is_some()).await
+    {
+        Ok(task) => task,
+        Err(err) => {
+            managed.stop_managed_child().await;
+            return Err(err);
+        }
+    };
+
+    if let Some(origin) = switched_notify_chat
+        && let Err(err) = origin.verify(&*bundle_lock.read().await, creds_override)
+    {
+        ws_task.abort();
+        let _ = ws_task.await;
+        managed.stop_managed_child().await;
+        return Err(err);
+    }
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to native / orca)
     let _watcher = start_hub_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
 
@@ -249,11 +272,9 @@ pub async fn run_orca_hub(
         }
     });
 
-    // 3. Feishu WebSocket long-connection loop
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let ws_task = tokio::spawn(run_ws_loop(api_host, creds, ev_tx));
-
-    if let Some(cid) = switched_notify_chat.as_deref() {
+    if let Some(origin) = switched_notify_chat {
+        origin.commit();
+        let cid = &origin.chat_id;
         let active_hint = match runtime.resolve_active_target(cid).await {
             Some(t) => format!(
                 "\n- 当前绑定目标：**{}**（`{}` · `{}`）",
@@ -268,18 +289,8 @@ pub async fn run_orca_hub(
              - 常用指令：`/projects` · `/sessions` · `/bots` · `/use <编号>` · `/bot <名称>` · `/new <项目>` · `/history` · `/help`\n\
              - 切换模式：`/mode native` | `/mode orca [Bot名]`"
         );
-        if let Err(e) = api.send_markdown_post(cid, &notice).await {
-            warn!("failed to send orca-hub confirmation to Feishu: {e}");
-        } else {
-            let agent_id = bundle_lock.read().await.config.agent.id.clone();
-            let _ = store.record_message(
-                &format!("out_{}", uuid::Uuid::new_v4()),
-                cid,
-                &agent_id,
-                "out",
-                &notice,
-            );
-        }
+        let bundle = bundle_lock.read().await.clone();
+        crate::orca::send_mode_notice(&api, &bundle, cid, &notice, false).await;
     }
 
     let rt_ev = runtime.clone();
@@ -311,11 +322,14 @@ pub async fn run_orca_hub(
                 break HubExit::Shutdown;
             }
             Some((target, origin_chat_id)) = mode_switch_rx.recv() => {
-                let resolved_origin = origin_chat_id.or(pending_mode_origin.lock().await.take());
+                let pending = pending_mode_origin.lock().await.take()
+                    .filter(|p| p.change.is_some() == (target == AgentMode::Orca));
+                let resolved_origin = origin_chat_id.or_else(|| pending.as_ref().map(|p| p.origin.clone()));
                 info!(target = %target, "agent.toml switched mode away from `orca-hub`; closing Feishu WS");
                 break HubExit::SwitchMode {
                     target,
-                    origin_chat_id: resolved_origin,
+                    origin: resolved_origin,
+                    handoff: pending.and_then(|p| p.change),
                 };
             }
             _ = health_tick.tick() => {
@@ -349,6 +363,7 @@ pub async fn run_orca_hub(
     };
 
     ws_task.abort();
+    let _ = ws_task.await;
     ipc_task.abort();
 
     runtime.begin_shutdown();
@@ -439,6 +454,10 @@ impl OrcaHubRuntime {
             return;
         }
 
+        let handoff = crate::feishu::mode::switches_mode(&msg.text, AgentMode::OrcaHub);
+        if handoff && !crate::feishu::mode::is_control_event(&ev, &self.api, bot_oid.as_deref()) {
+            return;
+        }
         match self.store.record_message(
             &msg.message_id,
             &msg.chat_id,
@@ -448,7 +467,12 @@ impl OrcaHubRuntime {
         ) {
             Ok(false) => return,
             Ok(true) => {}
-            Err(e) => warn!("failed to persist inbound message (orca-hub): {e}"),
+            Err(e) => {
+                warn!("failed to persist inbound message (orca-hub): {e}");
+                if handoff {
+                    return;
+                }
+            }
         }
 
         let bundle = self.bundle.read().await.clone();
@@ -462,7 +486,8 @@ impl OrcaHubRuntime {
                 .extra_allow_users
                 .iter()
                 .any(|u| u == &msg.sender_open_id)
-            || access.allow_chats.iter().any(|c| c == &msg.chat_id);
+            || access.allow_chats.iter().any(|c| c == &msg.chat_id)
+            || (handoff && self.may_handoff(&msg).await);
 
         if !allowed {
             warn!(
@@ -604,6 +629,16 @@ impl OrcaHubRuntime {
             InFlightGuard::new(self.in_flight.clone(), self.in_flight_notify.clone());
 
         let trimmed = msg.text.trim();
+        if crate::feishu::mode::switches_mode(trimmed, AgentMode::OrcaHub)
+            && !self.may_handoff(&msg).await
+        {
+            self.send_and_record_plain_reply(
+                &msg,
+                "切换模式影响整个应用，仅允许已配对机主或明确授权的用户发起。",
+            )
+            .await?;
+            return Ok(());
+        }
         let action = if trimmed.starts_with('/') {
             self.maybe_handle_slash_command(&msg.chat_id, trimmed).await
         } else {
@@ -624,33 +659,57 @@ impl OrcaHubRuntime {
                     return self.route_chat_turn(&routed).await;
                 }
                 HubSlashAction::SwitchMode {
-                    target,
-                    bot_id_to_save,
+                    target: AgentMode::Orca,
+                    bot_id_to_save: Some(bot_id),
+                    explicit,
                 } => {
-                    let bundle_dir = self.bundle.read().await.dir.clone();
-                    *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
-                    if let Some(bid) = bot_id_to_save.as_deref()
-                        && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
-                    {
-                        *self.pending_mode_origin.lock().await = None;
-                        self.send_and_record_plain_reply(
-                            &msg,
-                            &format!("切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"),
-                        )
-                        .await?;
-                        return Ok(());
+                    if let Err(reason) = self.begin_handoff(&msg, bot_id, explicit).await {
+                        self.send_and_record_plain_reply(&msg, reason).await?;
                     }
-                    if let Err(e) = set_agent_mode_in_dir(&bundle_dir, target) {
-                        *self.pending_mode_origin.lock().await = None;
-                        self.send_and_record_plain_reply(
-                            &msg,
-                            &format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                    let _ = self.mode_switch_tx.send((target, Some(msg.chat_id.clone())));
                 }
+                HubSlashAction::SwitchMode {
+                    target: AgentMode::Native,
+                    ..
+                } => {
+                    let bundle = self.bundle.read().await.clone();
+                    let Some(before) = self.handoff_snapshot(&bundle, &msg).await else {
+                        self.send_and_record_plain_reply(&msg, "权限或配置已变更，未切换模式。")
+                            .await?;
+                        return Ok(());
+                    };
+                    let origin = crate::feishu::mode::prepare(
+                        &msg,
+                        &self.api,
+                        &bundle,
+                        before,
+                        AgentMode::Native,
+                        None,
+                    )?;
+                    let mut pending = self.pending_mode_origin.lock().await;
+                    if pending.is_some() || self.is_shutting_down() {
+                        return Ok(());
+                    }
+                    if self.mode_switch_tx.is_closed() || origin.apply().is_err() {
+                        drop(pending);
+                        self.send_and_record_plain_reply(&msg, "切换失败，无法保存模式。")
+                            .await?;
+                        return Ok(());
+                    }
+                    if self
+                        .mode_switch_tx
+                        .send((AgentMode::Native, Some(origin.clone())))
+                        .is_err()
+                    {
+                        drop(pending);
+                        origin.fail().await;
+                        return Ok(());
+                    }
+                    *pending = Some(handoff::Pending {
+                        origin,
+                        change: None,
+                    });
+                }
+                HubSlashAction::SwitchMode { .. } => return Ok(()),
             }
             return Ok(());
         }
@@ -769,59 +828,27 @@ impl OrcaHubRuntime {
     }
 
     async fn resolve_active_hub_bot_id(&self, chat_id: &str) -> Option<String> {
-        let active = self.resolve_active_target(chat_id).await?;
-        let bots = match self.fetch_bots_catalog().await {
-            Ok(b) => {
-                self.browse_cache
-                    .lock()
-                    .await
-                    .entry(chat_id.to_string())
-                    .or_default()
-                    .bots = b.clone();
-                b
-            }
-            Err(_) => self
-                .browse_cache
+        // An app-wide transition must never use a cached, closed or ambiguous
+        // chat, even if it is still suitable for rendering a Hub status label.
+        let persisted = self.store.get_session(&hub_session_key(chat_id)).ok()??;
+        let sid = strip_orca_session_prefix(&persisted.session_id);
+        if persisted.engine != HUB_SESSION_ENGINE
+            || sid.is_empty()
+            || self
+                .targets
                 .lock()
                 .await
                 .get(chat_id)
-                .map(|c| c.bots.clone())
-                .unwrap_or_default(),
-        };
-        bots.into_iter()
-            .find(|b| {
-                b.home_session_id.as_deref() == Some(active.orca_session_id.as_str())
-                    || b.all_chat_ids
-                        .iter()
-                        .any(|(sid, _)| sid == &active.orca_session_id)
-            })
-            .map(|b| b.id)
-    }
-
-    async fn sync_hub_active_target_to_bot(&self, chat_id: &str, bot_id: &str, bot_name: &str) {
-        let bots = match self.fetch_bots_catalog().await {
-            Ok(b) => b,
-            Err(_) => self
-                .browse_cache
-                .lock()
-                .await
-                .get(chat_id)
-                .map(|c| c.bots.clone())
-                .unwrap_or_default(),
-        };
-        if let Some(found) = bots.into_iter().find(|b| b.id == bot_id)
-            && let Some(home_sid) = found.home_session_id
+                .is_some_and(|t| strip_orca_session_prefix(&t.orca_session_id) != sid)
         {
-            self.set_active_target(
-                chat_id,
-                HubTarget {
-                    orca_session_id: home_sid,
-                    label: bot_name.to_string(),
-                    agent: found.agent.unwrap_or_else(|| "agent".to_string()),
-                },
-            )
-            .await;
+            return None;
         }
+        let bots = self.fetch_bots_catalog().await.ok()?;
+        let mut matches = bots
+            .iter()
+            .filter(|b| b.all_chat_ids.iter().any(|(id, _)| id == sid));
+        let bot = matches.next()?;
+        (matches.next().is_none() && !bot.paused).then(|| bot.id.clone())
     }
 
     async fn execute_mode_command(
@@ -851,6 +878,7 @@ impl OrcaHubRuntime {
             } => Some(HubSlashAction::SwitchMode {
                 target: AgentMode::Native,
                 bot_id_to_save: None,
+                explicit: false,
             }),
             NlModeCommand::Switch {
                 target: AgentMode::Orca,
@@ -867,49 +895,42 @@ impl OrcaHubRuntime {
                 } else {
                     None
                 };
-                let effective_selector = bot_selector.as_deref().or(inherited_bot_id.as_deref());
-                let app_id = bundle
-                    .load_feishu_creds(None)
-                    .ok()
-                    .map(|c| c.app_id.trim().to_string());
-                let mut bot_id_to_save: Option<String> = None;
-                match preview_orca_bot_target(&bundle, app_id.as_deref(), effective_selector).await
-                {
-                    Ok(BotTargetResolution::Matched { id, name }) => {
-                        if effective_selector.is_some() {
-                            bot_id_to_save = Some(id.clone());
+                let Some(selector) = bot_selector.as_deref().or(inherited_bot_id.as_deref()) else {
+                    return ok(handoff::NO_TARGET.into());
+                };
+                let bot_id_to_save =
+                    match preview_orca_bot_target(&bundle, Some(self.api.app_id()), Some(selector))
+                        .await
+                    {
+                        Ok(BotTargetResolution::Matched { id, .. }) => {
+                            if inherited_bot_id.as_ref().is_some_and(|saved| saved != &id) {
+                                return ok(handoff::NO_TARGET.into());
+                            }
+                            Some(id)
                         }
-                        if bot_selector.is_some() {
-                            self.sync_hub_active_target_to_bot(chat_id, &id, &name)
-                                .await;
+                        Ok(BotTargetResolution::Ambiguous { available }) => {
+                            return ok(format_bot_selection_help(
+                                &bundle.config.agent.display_name,
+                                &available,
+                                true,
+                            ));
                         }
-                    }
-                    Ok(BotTargetResolution::Ambiguous { available }) => {
-                        return ok(format_bot_selection_help(
-                            &bundle.config.agent.display_name,
-                            &available,
-                            true,
-                        ));
-                    }
-                    Ok(BotTargetResolution::NoBots) => {
-                        return ok(format_bot_selection_help(
-                            &bundle.config.agent.display_name,
-                            &[],
-                            true,
-                        ));
-                    }
-                    Ok(BotTargetResolution::RuntimeUnavailable) => {
-                        return ok(readiness.unavailable_message());
-                    }
-                    Err(e) => {
-                        return ok(format!(
-                            "⚠️ 校验 Orca 目标 Bot 失败，已取消切换（未修改 `agent.toml`）：`{e}`"
-                        ));
-                    }
-                }
+                        Ok(BotTargetResolution::NoBots) => {
+                            return ok(format_bot_selection_help(
+                                &bundle.config.agent.display_name,
+                                &[],
+                                true,
+                            ));
+                        }
+                        Ok(BotTargetResolution::RuntimeUnavailable) => {
+                            return ok(readiness.unavailable_message());
+                        }
+                        Err(_) => return ok("⚠️ 校验 Orca 目标 Bot 失败，已取消切换。".into()),
+                    };
                 Some(HubSlashAction::SwitchMode {
                     target: AgentMode::Orca,
                     bot_id_to_save,
+                    explicit: bot_selector.is_some(),
                 })
             }
         }
@@ -2963,8 +2984,8 @@ fn format_hub_help() -> String {
      - `/mode [native|orca [Bot名]|orca-hub]` 或说「切回原生模式 / 切到 orca 模式」：实时切换模式\n\n\
      **路由与模式说明：**\n\
      - Bot 与会话切换仅在 `orca-hub` 模式下按当前聊天独立生效；绑定后直接发普通消息即通过 CardKit 卡片实时对话（与 `Orca.app` 双向同步）。\n\
-     - 无参 `/mode orca`（或说「切到 orca 模式」）会自动继承当前聊天已绑定的 Hub Bot。\n\
-     - `orca` 直连模式下不支持换绑 Bot（需先发 `/mode orca-hub` 切回 Hub）；在直连模式下发 `/mode` 命令可能先收到模型回复、再收到 Namo 切换回执（已知机制限制）。"
+     - 无参 `/mode orca`（或说「切到 orca 模式」）会自动继承当前聊天已绑定的 Hub Bot，接管整个应用。显式 Bot 名优先。切换模式仅限已配对机主或明确授权用户。\n\
+     - `orca` 直连模式下不支持换绑 Bot（需先发 `/mode orca-hub` 切回 Hub）；在直连模式下发 `/mode` 命令可能先收到模型回复、再收到一次 Namo 回执。"
         .to_string()
 }
 
@@ -5151,7 +5172,7 @@ fn parse_zh_or_ascii_index(s: &str) -> Option<usize> {
 fn start_hub_watcher(
     dir: PathBuf,
     bundle_lock: Arc<RwLock<AgentBundle>>,
-    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
+    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -7118,7 +7139,7 @@ launch = "none"
             store: store.clone(),
             api,
             orca: Arc::new(RwLock::new(client)),
-            extra_allow_users: vec![],
+            extra_allow_users: vec!["ou_u1".into()],
             bot_open_id: Arc::new(RwLock::new(None)),
             chat_locks: Arc::new(Mutex::new(HashMap::new())),
             concurrency_sem: Arc::new(Semaphore::new(2)),
@@ -7213,7 +7234,7 @@ launch = "none"
         );
         let (target_mode, origin_chat) = mode_rx.try_recv().unwrap();
         assert_eq!(target_mode, AgentMode::Orca);
-        assert_eq!(origin_chat.as_deref(), Some(chat));
+        assert_eq!(origin_chat.as_ref().map(|o| o.chat_id.as_str()), Some(chat));
         let updated_toml = std::fs::read_to_string(tmp.path().join("agent.toml")).unwrap();
         assert!(
             updated_toml.contains("bot_id = \"bot_master_uuid\""),

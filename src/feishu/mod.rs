@@ -12,10 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{
-    AgentBundle, AgentMode, CardConfig, load_providers, set_agent_mode_in_dir,
-    set_orca_bot_id_in_dir,
-};
+use crate::config::{AgentBundle, AgentMode, CardConfig, load_providers};
 use crate::db::Store;
 use crate::engine::{
     self, MAX_OUTBOUND_IMAGE_BYTES, OutboundImage, StreamEvent, ToolStepInfo, TurnRequest,
@@ -42,11 +39,78 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
 }
 
+pub(crate) mod mode;
+pub(crate) use mode::ModeOrigin;
+
+/// Strict extraction for app-wide transitions. Do not flatten a rich quote or
+/// remove an arbitrary @mention as the ordinary conversation parser can do.
+pub(crate) fn standalone_control_text(
+    item: &Value,
+    bot: Option<&str>,
+    kind: &str,
+    raw: &str,
+) -> Option<String> {
+    if ["deleted", "updated"]
+        .iter()
+        .any(|key| item.get(*key).is_some_and(|v| v != false))
+        || ["parent_id", "root_id", "thread_id"]
+            .iter()
+            .any(|key| item.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+    {
+        return None;
+    }
+    let body: Value = serde_json::from_str(raw).ok()?;
+    let text = match kind {
+        "text" => body["text"].as_str()?,
+        "post" => {
+            let body = body
+                .get("zh_cn")
+                .or_else(|| body.get("en_us"))
+                .unwrap_or(&body);
+            // Only a single plain paragraph, never a flattened quote, link or code block.
+            let [line] = body["content"].as_array()?.as_slice() else {
+                return None;
+            };
+            let [span] = line.as_array()?.as_slice() else {
+                return None;
+            };
+            if body["title"].as_str().is_some_and(|t| !t.is_empty())
+                || span["tag"] != "text"
+                || span["style"].as_array().is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            span["text"].as_str()?
+        }
+        _ => return None,
+    }
+    .trim();
+    if text.is_empty() || text.contains(['\n', '\r', '`', '“', '”', '"', '「', '」', '?', '？'])
+    {
+        return None;
+    }
+    if text.starts_with("@_user_") || item["mentions"].as_array().is_some_and(|m| !m.is_empty()) {
+        let [mention] = item["mentions"].as_array()?.as_slice() else {
+            return None;
+        };
+        let key = mention["key"].as_str()?;
+        if !key.starts_with("@_user_")
+            || mention["id"]
+                .as_str()
+                .or_else(|| mention["id"]["open_id"].as_str())?
+                != bot?
+            || crate::orca::strip_leading_feishu_mentions(text) != text.strip_prefix(key)?.trim()
+        {
+            return None;
+        }
+    }
+    Some(text.to_owned())
+}
+
 enum SlashAction {
     ReplyOnly(String),
     SwitchMode {
         target: AgentMode,
-        reply: String,
         bot_id_to_save: Option<String>,
     },
 }
@@ -62,8 +126,8 @@ pub struct FeishuRuntime {
     pub concurrency_sem: Arc<Semaphore>,
     pub engine_overrides: Arc<Mutex<HashMap<String, String>>>,
     pub model_overrides: Arc<Mutex<HashMap<String, String>>>,
-    pub mode_switch_tx: Option<mpsc::UnboundedSender<(AgentMode, Option<String>)>>,
-    pub pending_mode_origin: Arc<Mutex<Option<String>>>,
+    pub mode_switch_tx: Option<mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>>,
+    pub pending_mode_origin: Arc<Mutex<Option<ModeOrigin>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub in_flight: Arc<AtomicUsize>,
     pub in_flight_notify: Arc<Notify>,
@@ -98,8 +162,8 @@ impl FeishuRuntime {
 
     pub fn with_mode_switch(
         mut self,
-        tx: mpsc::UnboundedSender<(AgentMode, Option<String>)>,
-        pending_origin: Arc<Mutex<Option<String>>>,
+        tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+        pending_origin: Arc<Mutex<Option<ModeOrigin>>>,
     ) -> Self {
         self.mode_switch_tx = Some(tx);
         self.pending_mode_origin = pending_origin;
@@ -156,6 +220,12 @@ impl FeishuRuntime {
             return;
         }
 
+        let switch = mode::switches_mode(&msg.text, AgentMode::Native);
+        if switch
+            && !mode::is_control_event(&ev, &self.api, self.bot_open_id.read().await.as_deref())
+        {
+            return;
+        }
         // Dedup by message_id immediately
         match self.store.record_message(
             &msg.message_id,
@@ -166,6 +236,7 @@ impl FeishuRuntime {
         ) {
             Ok(false) => return, // duplicate redelivery
             Ok(true) => {}
+            Err(_) if switch => return,
             Err(e) => warn!("failed to persist inbound message: {e}"),
         }
 
@@ -178,7 +249,17 @@ impl FeishuRuntime {
         let allowed = access.allow_all
             || access.allow_users.iter().any(|u| u == &msg.sender_open_id)
             || self.extra_allow_users.iter().any(|u| u == &msg.sender_open_id)
-            || access.allow_chats.iter().any(|c| c == &msg.chat_id);
+            || access.allow_chats.iter().any(|c| c == &msg.chat_id)
+            || (switch
+                && mode::authorized_snapshot(
+                    &msg,
+                    &bundle,
+                    &self.api,
+                    &self.extra_allow_users,
+                    None,
+                )
+                .await
+                .is_some());
 
         if !allowed {
             warn!(
@@ -254,6 +335,16 @@ impl FeishuRuntime {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         let trimmed = msg.text.trim();
+        if mode::switches_mode(trimmed, AgentMode::Native)
+            && self.authorized_mode_snapshot(&msg).await.is_none()
+        {
+            self.send_plain_reply(
+                &msg,
+                "切换模式影响整个应用，仅允许已配对机主或明确授权的用户发起。",
+            )
+            .await?;
+            return Ok(());
+        }
         if let Some(action) = self.maybe_handle_slash_command(&msg.chat_id, trimmed).await {
             match action {
                 SlashAction::ReplyOnly(reply) => {
@@ -261,39 +352,40 @@ impl FeishuRuntime {
                 }
                 SlashAction::SwitchMode {
                     target,
-                    reply,
                     bot_id_to_save,
                 } => {
-                    let bundle_dir = self.bundle.read().await.dir.clone();
-                    // 1. Send immediate Feishu ack BEFORE writing agent.toml so notify cannot
-                    //    race ahead and shut down our runtime before the reply completes.
-                    self.send_plain_reply(&msg, &reply).await?;
-                    // 2. Record origin_chat_id in shared slot BEFORE persisting agent.toml so
-                    //    even if the file watcher fires first, `origin_chat_id` is preserved.
-                    *self.pending_mode_origin.lock().await = Some(msg.chat_id.clone());
-                    if let Some(bid) = bot_id_to_save.as_deref()
-                        && let Err(e) = set_orca_bot_id_in_dir(&bundle_dir, bid)
-                    {
-                        *self.pending_mode_origin.lock().await = None;
-                        self.send_plain_reply(
-                            &msg,
-                            &format!("切换模式失败（写入 `[orca].bot_id` 出错）：`{e}`"),
-                        )
-                        .await?;
+                    let Some((bundle, before)) = self.authorized_mode_snapshot(&msg).await else {
+                        self.send_plain_reply(&msg, "权限或配置已变更，未切换模式。")
+                            .await?;
+                        return Ok(());
+                    };
+                    let origin = mode::prepare(
+                        &msg,
+                        &self.api,
+                        &bundle,
+                        before,
+                        target,
+                        bot_id_to_save.as_deref(),
+                    )?;
+                    let mut pending = self.pending_mode_origin.lock().await;
+                    let Some(tx) = self.mode_switch_tx.as_ref() else {
+                        return Ok(());
+                    };
+                    if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if let Err(e) = set_agent_mode_in_dir(&bundle_dir, target) {
-                        *self.pending_mode_origin.lock().await = None;
-                        self.send_plain_reply(
-                            &msg,
-                            &format!("切换模式失败（写入 `agent.toml` 出错）：`{e}`"),
-                        )
-                        .await?;
+                    if tx.is_closed() || origin.apply().is_err() {
+                        drop(pending);
+                        self.send_plain_reply(&msg, "切换失败，无法保存模式。")
+                            .await?;
                         return Ok(());
                     }
-                    if let Some(tx) = &self.mode_switch_tx {
-                        let _ = tx.send((target, Some(msg.chat_id.clone())));
+                    if tx.send((target, Some(origin.clone()))).is_err() {
+                        drop(pending);
+                        origin.fail().await;
+                        return Ok(());
                     }
+                    *pending = Some(origin);
                 }
             }
             return Ok(());
@@ -687,6 +779,16 @@ impl FeishuRuntime {
         }
     }
 
+    async fn authorized_mode_snapshot(
+        &self,
+        msg: &InboundMessage,
+    ) -> Option<(AgentBundle, String)> {
+        let bundle = self.bundle.read().await.clone();
+        let raw = mode::authorized_snapshot(msg, &bundle, &self.api, &self.extra_allow_users, None)
+            .await?;
+        Some((bundle, raw))
+    }
+
     async fn execute_native_mode_command(&self, cmd: NlModeCommand) -> Option<SlashAction> {
         let bundle = self.bundle.read().await.clone();
         let ok = |reply: String| Some(SlashAction::ReplyOnly(reply));
@@ -714,8 +816,6 @@ impl FeishuRuntime {
                 }
                 Some(SlashAction::SwitchMode {
                     target: AgentMode::OrcaHub,
-                    reply: "🔄 正在切换到 `orca-hub` 模式（Orca 路由控制台：`/projects` `/sessions` `/bots` `/use` `/bot`，也支持自然语言切换）…"
-                        .into(),
                     bot_id_to_save: None,
                 })
             }
@@ -727,17 +827,10 @@ impl FeishuRuntime {
                 if !readiness.can_start() {
                     return ok(readiness.unavailable_message());
                 }
-                let app_id = bundle
-                    .load_feishu_creds(None)
-                    .ok()
-                    .map(|c| c.app_id.trim().to_string());
+                let app_id = self.api.app_id();
                 let mut bot_id_to_save: Option<String> = None;
-                if let Ok(resolution) = preview_orca_bot_target(
-                    &bundle,
-                    app_id.as_deref(),
-                    bot_selector.as_deref(),
-                )
-                .await
+                if let Ok(resolution) =
+                    preview_orca_bot_target(&bundle, Some(app_id), bot_selector.as_deref()).await
                 {
                     match resolution {
                         BotTargetResolution::Matched { id, .. } => {
@@ -768,9 +861,6 @@ impl FeishuRuntime {
                 }
                 Some(SlashAction::SwitchMode {
                     target: AgentMode::Orca,
-                    reply: "🔄 正在切换到 `orca` 模式，稍后将由 Orca 原生接管飞书会话…\n\
-                            （随时发送 `/mode orca-hub`、`/mode native` 或直接说「切回原生模式」即可切回）"
-                        .into(),
                     bot_id_to_save,
                 })
             }

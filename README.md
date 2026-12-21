@@ -38,7 +38,7 @@
 
 - **One folder is one agent.** `agent.toml`, `agent.md`, and `memory/` define everything. Save a file and Namo hot-reloads it without dropping the Feishu connection. There is no web UI.
 - **Bring your own engines.** First-class streaming for `agy`, `claude`, and `codex`. Add any PTY or one-shot CLI (`opencode`, `gemini`, …) or OpenAI-compatible HTTP endpoint in `~/.namo/providers.toml`.
-- **Three runtime modes, one bot.** Switch between `native`, `orca-hub`, and `orca` live from Feishu (`/mode …` or plain language) or from the CLI (`namo mode …`). A failed switch rolls back automatically.
+- **Three runtime modes, one bot.** Switch modes from Feishu (`/mode …`) or the CLI (`namo mode …`). Switching back from direct Orca control via Feishu requires chat history access.
 - **Adaptive Feishu cards.** CardKit 2.0 streaming cards follow Feishu Light/Dark mode, size themselves to the content, turn Markdown tables into native tables, and support per-state PNG/GIF avatars.
 - **One process.** `namo up` runs the pure-Rust Feishu WebSocket (`pbbp2`), card streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
 - **Parallel coding agents.** `namo run` calls any engine once. `namo spawn --worktree` starts background coding sessions in isolated Git worktrees.
@@ -271,9 +271,9 @@ api_key_env = "GATEWAY_API_KEY"
 
 ## Feishu Chat Commands
 
-Chat commands cost no tokens. Namo handles them before any engine or Orca session sees the message.
+In `native` and `orca-hub`, Namo processes supported commands before sending anything to an engine or Orca session. In direct `orca` mode, commands can reach the model and consume tokens.
 
-### Mode switching (all modes)
+### Mode switching
 
 | Command | Natural language examples |
 |---|---|
@@ -282,7 +282,9 @@ Chat commands cost no tokens. Namo handles them before any engine or Orca sessio
 | `/mode orca-hub` | "switch to orca-hub", "切到 orca-hub" |
 | `/mode orca [bot]` | "switch to orca Engineer", "切到 orca 模式" |
 
-Before it switches to an Orca mode, Namo checks that Orca is available. If the switch fails, Namo rolls back to the previous mode and reports the error in the chat. In `orca` mode, Namo reads `/mode` from the Orca bot chat, so you can always switch back.
+**To change bots for this chat only, stay in Hub and use `/bot Master`.** Mode changes affect the entire instance. Mode changes require the paired owner of the current Feishu app and region or a user explicitly listed in `allow_users` or `--allow-user`. Neither `allow_all` nor group access grants this control. In Hub, an authorized user can send `/mode orca` on its own or say “切到 orca 模式” to hand the whole Feishu app to this chat’s active bot. An explicit name or ID takes precedence. Missing, paused, closed or ambiguous targets leave Hub in place. Ordinary startup does not inherit a chat target.
+
+Namo writes the mode and bot ID together. On a handoff error, it tries to restore the original configuration. If the file has changed in the meantime, rollback stops to protect those edits.
 
 ### `native` mode
 
@@ -314,7 +316,13 @@ Before it switches to an Orca mode, Namo checks that Orca is available. If the s
 
 ### `orca` mode
 
-Orca handles the chat with its own commands and cards. The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership. When you switch with `/mode orca` in Feishu, Namo posts the code in that chat.
+Orca owns the Feishu connection. **An Orca model reply may arrive first, followed by one Namo acknowledgement.** Namo cannot intercept delivery or tell whether Orca replied. It claims each Feishu message ID once and does not retry an uncertain send. Ordinary messages, `/status` and `/help` stay with Orca.
+
+- In the original handoff chat, the paired owner or an explicitly allowed user can send `/mode` for status, `/mode native` or `/mode orca-hub`. Groups that require a mention must tag the bot. Check the destination mode’s confirmation.
+- `/bot Master`, `/mode orca Master` and clear requests to change bots only prompt you to enter Hub. They leave the binding alone. Quotes, edits, recalls, multiline text and discussions of commands do not trigger a switch.
+- Namo needs a fresh Orca activity timestamp and Feishu chat history access. It checks new messages in the last 20 items of the handoff chat within 30 seconds. Only the newest eligible message can change the mode. Pending pairing grants no owner privileges. Explicit user grants remain valid. Namo takes a history snapshot on startup and on changes of confirmed owner to exclude pre-existing messages. A failed read is retried. After a cold start, upgrade or CLI entry with no saved origin, Namo can recover a unique private chat from authorized inbound IDs only after verifying the chat type and message against the current app. This needs chat metadata and message read permissions. When the source cannot be verified, the timestamp stops advancing or history is unavailable, use `namo mode orca-hub` locally. Namo never infers commands from other chats or a bot’s last prompt.
+
+The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership.
 
 ## CLI Reference
 
