@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Static site for https://namo.phpz.org. No Worker script: Workers Static
+  // Assets serves the VitePress build directly.
+  "name": "namo-site",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./docs/.vitepress/dist",
+    // Serve /foo from foo.html and /foo/ from foo/index.html (VitePress cleanUrls).
+    "html_handling": "auto-trailing-slash",
+    // Unknown paths get the VitePress 404 page with a 404 status.
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "namo.phpz.org", "custom_domain": true }],
+  // Only serve on the custom domain.
+  "workers_dev": false,
+  "preview_urls": false
+}
