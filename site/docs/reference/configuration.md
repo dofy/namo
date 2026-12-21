@@ -131,7 +131,7 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."   # used when avatar_error is unset
 # avatar_error = "img_v3_..."
-# avatar_size = 56                # base width in px (24..=200)
+# avatar_size = 56                # base width (24 to 200 px)
 # avatar_width = 112              # explicit width for wide images (max 120px on compact cards)
 # avatar_height = 56              # explicit height (forces a fixed crop box)
 # avatar_scale = "fit"            # fit (no cropping) | crop

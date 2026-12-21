@@ -131,7 +131,7 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."   # 未设置 avatar_error 时使用
 # avatar_error = "img_v3_..."
-# avatar_size = 56                # 基础宽度 px（24..=200）
+# avatar_size = 56                # 基础宽度（24 到 200 像素）
 # avatar_width = 112              # 宽图的显式宽度（compact 卡片上限 120px）
 # avatar_height = 56              # 显式高度（强制固定裁剪框）
 # avatar_scale = "fit"            # fit（不裁剪）| crop

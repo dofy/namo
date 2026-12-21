@@ -217,7 +217,7 @@ streaming_interval_ms = 350
 # avatar_done = "img_v3_..."
 # avatar_stopped = "img_v3_..."   # used when avatar_error is unset
 # avatar_error = "img_v3_..."
-# avatar_size = 56                # base width in px (24..=200)
+# avatar_size = 56                # base width (24 to 200 px)
 # avatar_width = 112              # explicit width for wide images (max 120px on compact cards)
 # avatar_height = 56              # explicit height (forces a fixed crop box)
 # avatar_scale = "fit"            # fit (no cropping) | crop
@@ -309,10 +309,12 @@ After Orca accepts a direct handoff, Namo waits up to 180 seconds for a live `co
 | `/bots`, `/b` | "list bots", "有哪些 bot" | List Orca bots. |
 | `/use <n\|session_id>` | "switch to session 3", "切到第五个会话" | Select a session and preview its context. |
 | `/bot <name\|n>` | "switch to PM", "找 Engineer 聊" | Talk to an Orca bot in its Home Chat. |
-| `/new <project> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
+| `/new <project\|n> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
 | `/history [n]`, `/h` | "show history", "看看最近记录" | Show recent messages (default 8, max 30). |
 | `/status` | "当前在哪个会话" | Show mode, Orca status, and the selected target. |
 
+- **Numbers start at 1.** `/bot 2`, `/use 2` and `/new 2` use the numbers from `/bots`, `/sessions` and `/projects`, respectively. “Switch to 2” uses the last bot or session list shown in this chat, including any filter. For zero, an out-of-range number or an empty list, Hub replies once without switching or forwarding the message.
+- **Choose a bot by name.** If “switch to Engineer” matches several bots, Hub gives a command for each match, such as `/bot Engineer Freefall` or `/bot Engineer AGY`. It uses bot IDs for duplicate names and never renumbers the matches.
 - **Switch and ask in one message.** "switch to PM, how is the release going?" selects the bot and sends the question.
 - After you select a target, ordinary messages go to that Orca session or bot. Replies stream back as Namo cards and stay in sync with `Orca.app`.
 - Orca can send messages only to `chat` sessions. For a terminal session, use `/new <project>` to open a chat session.

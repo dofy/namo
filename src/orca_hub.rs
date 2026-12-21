@@ -33,12 +33,17 @@ use crate::orca::{
 
 use crate::feishu::ModeOrigin;
 mod handoff;
+#[cfg(test)]
+mod numbering_tests;
+#[cfg(test)]
+mod test_support;
 pub(crate) use handoff::{HandoffChange, is_direct_bot_request};
 
 const HUB_SESSION_ENGINE: &str = "orca-hub";
 const HUB_READ_LIMIT: usize = 40;
 const HUB_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const DEFAULT_SESSIONS_LIMIT: usize = 15;
+const PROJECTS_LIMIT: usize = 20;
 
 pub enum HubExit {
     Shutdown,
@@ -86,11 +91,12 @@ struct CachedBotItem {
     all_chat_ids: Vec<(String, bool)>, // (orca_session_id, is_home)
 }
 
-#[derive(Default, Clone)]
+// Only displayed lists define numbering. An empty result is still a snapshot.
+#[derive(Default)]
 struct ChatBrowseCache {
-    worktrees: Vec<CachedWorktreeItem>,
-    sessions: Vec<CachedSessionItem>,
-    bots: Vec<CachedBotItem>,
+    worktrees: Option<Vec<CachedWorktreeItem>>,
+    sessions: Option<Vec<CachedSessionItem>>,
+    bots: Option<Vec<CachedBotItem>>,
     last_listed: Option<SwitchTargetHint>,
 }
 
@@ -119,7 +125,7 @@ enum SwitchTargetHint {
     PreferBot,
     PreferSession,
     /// Explicit Hub topic (e.g. "绑定目标换成 X") without bot/session preference:
-    /// checks bot then session (or session then bot if numeric) and surfaces an error on miss.
+    /// checks bot then session by name, or only the last listed kind by number.
     ExplicitAny,
     /// Bare switch verb (e.g. "切到 X", "换成 X", "use X"):
     /// uses strict partial matching and passes through to the active agent on miss.
@@ -987,8 +993,6 @@ impl OrcaHubRuntime {
     ) -> Option<HubSlashAction> {
         let is_index_selector = parse_explicit_index(selector).is_some();
         let strict_auto = matches!(hint, SwitchTargetHint::Auto | SwitchTargetHint::AutoBotOnly);
-        let cache_snapshot = self.browse_cache.lock().await.get(chat_id).cloned();
-        let last_listed = cache_snapshot.as_ref().and_then(|c| c.last_listed);
 
         let resolve_bot = |bots: &[CachedBotItem]| -> ResolveOutcome<HubTarget> {
             match resolve_bot_choice_detailed(bots, selector, strict_auto) {
@@ -1034,95 +1038,49 @@ impl OrcaHubRuntime {
             }
         };
 
-        let index_prefers_bot = match hint {
-            SwitchTargetHint::PreferBot | SwitchTargetHint::AutoBotOnly => true,
-            SwitchTargetHint::PreferSession => false,
-            SwitchTargetHint::ExplicitAny | SwitchTargetHint::Auto => {
-                last_listed == Some(SwitchTargetHint::PreferBot)
+        let outcome = if is_index_selector {
+            let use_bots = match hint {
+                SwitchTargetHint::PreferBot | SwitchTargetHint::AutoBotOnly => true,
+                SwitchTargetHint::PreferSession => false,
+                SwitchTargetHint::ExplicitAny | SwitchTargetHint::Auto => {
+                    let cache = self.browse_cache.lock().await;
+                    cache.get(chat_id).and_then(|c| c.last_listed)
+                        == Some(SwitchTargetHint::PreferBot)
+                }
+            };
+            if use_bots {
+                match self.bot_choices(chat_id, selector).await {
+                    Ok(bots) => resolve_bot(&bots),
+                    Err(msg) => return Some(HubSlashAction::ReplyOnly(msg)),
+                }
+            } else {
+                match self.session_choices(chat_id, selector).await {
+                    Ok(sessions) => resolve_session(&sessions),
+                    Err(msg) => return Some(HubSlashAction::ReplyOnly(msg)),
+                }
+            }
+        } else {
+            let bots = self.fetch_bots_catalog().await.unwrap_or_default();
+            let (sessions, _) = self.fetch_sessions_catalog(None).await.unwrap_or_default();
+            match hint {
+                SwitchTargetHint::AutoBotOnly => resolve_bot(&bots),
+                SwitchTargetHint::PreferSession => {
+                    pick_pair(resolve_session(&sessions), resolve_bot(&bots))
+                }
+                _ => pick_pair(resolve_bot(&bots), resolve_session(&sessions)),
             }
         };
 
-        let mut outcome: Option<ResolveOutcome<HubTarget>> = None;
-
-        // 1. Index selector ("3", "#2", "最后一个"): honor cached list matching hint / last_listed first.
-        if is_index_selector && let Some(ref c) = cache_snapshot {
-            let cached_outcome = if index_prefers_bot {
-                if !c.bots.is_empty() {
-                    Some(resolve_bot(&c.bots))
-                } else if !c.sessions.is_empty() {
-                    Some(resolve_session(&c.sessions))
-                } else {
-                    None
-                }
-            } else if !c.sessions.is_empty() {
-                Some(resolve_session(&c.sessions))
-            } else if !c.bots.is_empty() {
-                Some(resolve_bot(&c.bots))
-            } else {
-                None
-            };
-            if let Some(o) = cached_outcome {
-                outcome = Some(o);
-            }
-        }
-
-        // 2. Live lookup across Bots and Sessions (updates cache too).
-        if outcome.is_none() {
-            let bots = match self.fetch_bots_catalog().await {
-                Ok(b) => {
-                    self.browse_cache
-                        .lock()
-                        .await
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .bots = b.clone();
-                    b
-                }
-                Err(_) => Vec::new(),
-            };
-            let sessions = match self.fetch_sessions_catalog(None).await {
-                Ok((s, _)) => {
-                    self.browse_cache
-                        .lock()
-                        .await
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .sessions = s.clone();
-                    s
-                }
-                Err(_) => Vec::new(),
-            };
-
-            let res = if is_index_selector {
-                if index_prefers_bot {
-                    resolve_bot(&bots)
-                } else {
-                    resolve_session(&sessions)
-                }
-            } else {
-                match hint {
-                    SwitchTargetHint::PreferBot => {
-                        pick_pair(resolve_bot(&bots), resolve_session(&sessions))
-                    }
-                    SwitchTargetHint::AutoBotOnly => resolve_bot(&bots),
-                    SwitchTargetHint::PreferSession => {
-                        pick_pair(resolve_session(&sessions), resolve_bot(&bots))
-                    }
-                    SwitchTargetHint::ExplicitAny | SwitchTargetHint::Auto => {
-                        pick_pair(resolve_bot(&bots), resolve_session(&sessions))
-                    }
-                }
-            };
-            outcome = Some(res);
-        }
-
-        let target = match outcome.unwrap() {
+        let target = match outcome {
             ResolveOutcome::Matched(t) => t,
             ResolveOutcome::Ambiguous(msg) => {
                 // NEVER silently swallow ambiguity (e.g. "切到 Engineer" matching multiple bots).
                 return Some(HubSlashAction::ReplyOnly(msg));
             }
-            ResolveOutcome::NotFound(reason) => {
+            ResolveOutcome::NotFound(reason) if is_index_selector => {
+                return Some(HubSlashAction::ReplyOnly(reason));
+            }
+            ResolveOutcome::NotFound(_) => {
                 // Bare risky verbs / AutoBotOnly silently pass through when the chat already has
                 // an active target.
                 let has_active = self.resolve_active_target(chat_id).await.is_some();
@@ -1131,29 +1089,14 @@ impl OrcaHubRuntime {
                 {
                     return None;
                 }
-                let err_reply = if is_index_selector {
-                    if index_prefers_bot {
-                        let bots = self.cmd_bots(chat_id).await;
-                        format!("{reason}\n\n{bots}")
-                    } else {
-                        let sessions = self.cmd_sessions(chat_id, None).await;
-                        format!("{reason}\n\n{sessions}")
-                    }
-                } else {
-                    match hint {
-                        SwitchTargetHint::PreferBot | SwitchTargetHint::AutoBotOnly => {
-                            let bots = self.cmd_bots(chat_id).await;
-                            format!("未找到匹配 `{selector}` 的 Orca Bot。\n\n{bots}")
-                        }
-                        SwitchTargetHint::PreferSession
-                        | SwitchTargetHint::ExplicitAny
-                        | SwitchTargetHint::Auto => {
-                            let bots = self.cmd_bots(chat_id).await;
-                            format!("未找到匹配 `{selector}` 的 Orca 会话或 Bot。\n\n{bots}")
-                        }
-                    }
+                let kind = match hint {
+                    SwitchTargetHint::PreferBot | SwitchTargetHint::AutoBotOnly => "Bot",
+                    _ => "会话或 Bot",
                 };
-                return Some(HubSlashAction::ReplyOnly(err_reply));
+                let bots = self.cmd_bots(chat_id).await;
+                return Some(HubSlashAction::ReplyOnly(format!(
+                    "未找到匹配 `{selector}` 的 Orca {kind}。\n\n{bots}"
+                )));
             }
         };
 
@@ -1276,9 +1219,10 @@ impl OrcaHubRuntime {
             Err(e) => return format!("❌ 读取 Orca 项目失败：`{e}`"),
         };
 
+        let shown = &worktrees[..worktrees.len().min(PROJECTS_LIMIT)];
         {
             let mut cache = self.browse_cache.lock().await;
-            cache.entry(chat_id.to_string()).or_default().worktrees = worktrees.clone();
+            cache.entry(chat_id.to_string()).or_default().worktrees = Some(shown.to_vec());
         }
 
         if worktrees.is_empty() && projects.is_empty() {
@@ -1292,7 +1236,7 @@ impl OrcaHubRuntime {
             worktrees.len()
         ));
 
-        for (idx, w) in worktrees.iter().take(20).enumerate() {
+        for (idx, w) in shown.iter().enumerate() {
             let branch = w.branch.trim();
             let title = if !branch.is_empty() && branch != w.project_name {
                 format!("**{}** (`{branch}`)", w.project_name)
@@ -1309,8 +1253,11 @@ impl OrcaHubRuntime {
             lines.push(format!("{}. {}{}", idx + 1, title, sessions_tag));
         }
 
-        if worktrees.len() > 20 {
-            lines.push(format!("*… 另有 {} 个工作区未展开*", worktrees.len() - 20));
+        if worktrees.len() > shown.len() {
+            lines.push(format!(
+                "*… 另有 {} 个工作区未展开*",
+                worktrees.len() - shown.len()
+            ));
         }
 
         let wt_projects: HashSet<String> = worktrees
@@ -1385,7 +1332,7 @@ impl OrcaHubRuntime {
         {
             let mut cache = self.browse_cache.lock().await;
             let entry = cache.entry(chat_id.to_string()).or_default();
-            entry.bots = bots.clone();
+            entry.bots = Some(bots.clone());
             entry.last_listed = Some(SwitchTargetHint::PreferBot);
         }
 
@@ -1582,7 +1529,7 @@ impl OrcaHubRuntime {
         {
             let mut cache = self.browse_cache.lock().await;
             let entry = cache.entry(chat_id.to_string()).or_default();
-            entry.sessions = shown.clone();
+            entry.sessions = Some(shown.clone());
             entry.last_listed = Some(SwitchTargetHint::PreferSession);
         }
 
@@ -1692,32 +1639,27 @@ impl OrcaHubRuntime {
         }
     }
 
+    async fn bot_choices(
+        &self,
+        chat_id: &str,
+        selector: &str,
+    ) -> Result<Vec<CachedBotItem>, String> {
+        if parse_explicit_index(selector).is_some() {
+            let cache = self.browse_cache.lock().await;
+            if let Some(bots) = cache.get(chat_id).and_then(|c| c.bots.as_ref()) {
+                return Ok(bots.clone());
+            }
+        }
+        self.fetch_bots_catalog()
+            .await
+            .map_err(|e| format!("❌ 读取 Orca Bots 失败：`{e}`"))
+    }
+
     async fn cmd_select_bot(&self, chat_id: &str, selector: &str) -> String {
         let trimmed = selector.trim();
-        let cached_bots = {
-            self.browse_cache
-                .lock()
-                .await
-                .get(chat_id)
-                .map(|c| c.bots.clone())
-                .unwrap_or_default()
-        };
-
-        let bots = if !cached_bots.is_empty() && parse_explicit_index(trimmed).is_some() {
-            cached_bots
-        } else {
-            match self.fetch_bots_catalog().await {
-                Ok(b) => {
-                    self.browse_cache
-                        .lock()
-                        .await
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .bots = b.clone();
-                    b
-                }
-                Err(e) => return format!("❌ 读取 Orca Bots 失败：`{e}`"),
-            }
+        let bots = match self.bot_choices(chat_id, trimmed).await {
+            Ok(bots) => bots,
+            Err(msg) => return msg,
         };
 
         let matched = match resolve_bot_choice(&bots, trimmed) {
@@ -1748,32 +1690,33 @@ impl OrcaHubRuntime {
         )
     }
 
+    async fn session_choices(
+        &self,
+        chat_id: &str,
+        selector: &str,
+    ) -> Result<Vec<CachedSessionItem>, String> {
+        let numbered = parse_explicit_index(selector).is_some();
+        if numbered {
+            let cache = self.browse_cache.lock().await;
+            if let Some(sessions) = cache.get(chat_id).and_then(|c| c.sessions.as_ref()) {
+                return Ok(sessions.clone());
+            }
+        }
+        let (mut sessions, _) = self
+            .fetch_sessions_catalog(None)
+            .await
+            .map_err(|e| format!("❌ 读取 Orca Sessions 失败：`{e}`"))?;
+        if numbered {
+            sessions.truncate(DEFAULT_SESSIONS_LIMIT);
+        }
+        Ok(sessions)
+    }
+
     async fn cmd_use_session(&self, chat_id: &str, selector: &str) -> String {
         let trimmed = selector.trim();
-        let cached_sessions = {
-            self.browse_cache
-                .lock()
-                .await
-                .get(chat_id)
-                .map(|c| c.sessions.clone())
-                .unwrap_or_default()
-        };
-
-        let sessions = if !cached_sessions.is_empty() && parse_explicit_index(trimmed).is_some() {
-            cached_sessions
-        } else {
-            match self.fetch_sessions_catalog(None).await {
-                Ok((s, _)) => {
-                    self.browse_cache
-                        .lock()
-                        .await
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .sessions = s.clone();
-                    s
-                }
-                Err(e) => return format!("❌ 读取 Orca Sessions 失败：`{e}`"),
-            }
+        let sessions = match self.session_choices(chat_id, trimmed).await {
+            Ok(sessions) => sessions,
+            Err(msg) => return msg,
         };
 
         let matched = match resolve_session_choice(&sessions, trimmed) {
@@ -1781,7 +1724,7 @@ impl OrcaHubRuntime {
             Err(msg) => {
                 // Allow direct binding by full orca_session_id even if not in current listing
                 let bare = strip_orca_session_prefix(trimmed);
-                if looks_like_uuid(bare) {
+                if parse_explicit_index(trimmed).is_none() && looks_like_uuid(bare) {
                     let client = self.orca_client().await;
                     if let Ok(read) = read_orca_agent_session(&client, bare, 4).await {
                         if read.kind == "terminal" {
@@ -1872,25 +1815,24 @@ impl OrcaHubRuntime {
         agent_override: Option<&str>,
     ) -> String {
         let trimmed = selector.trim();
-        let cached_wt = {
+        let numbered = parse_list_number(trimmed).is_some();
+        let cached_wt = if numbered {
             self.browse_cache
                 .lock()
                 .await
                 .get(chat_id)
-                .map(|c| c.worktrees.clone())
-                .unwrap_or_default()
+                .and_then(|c| c.worktrees.clone())
+        } else {
+            None
         };
-        let worktrees = if !cached_wt.is_empty() && trimmed.parse::<usize>().is_ok() {
+        let worktrees = if let Some(cached_wt) = cached_wt {
             cached_wt
         } else {
             match self.fetch_projects_and_worktrees().await {
-                Ok((_, wts)) => {
-                    self.browse_cache
-                        .lock()
-                        .await
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .worktrees = wts.clone();
+                Ok((_, mut wts)) => {
+                    if numbered {
+                        wts.truncate(PROJECTS_LIMIT);
+                    }
                     wts
                 }
                 Err(e) => return format!("❌ 读取 Orca 项目失败：`{e}`"),
@@ -2461,22 +2403,38 @@ fn strip_spaces_lower(s: &str) -> String {
         .to_lowercase()
 }
 
-/// Parses an explicit list index selector ("2", "#2", "0", "99", "最后一个").
-/// Returns `Some(Ok(usize::MAX))` for the last-item sentinel, `Some(Ok(n))` for numeric indices
-/// (<= 5 digits so long numeric-looking UUIDs are not misclassified), or `Some(Err(...))` on overflow.
-fn parse_explicit_index(selector: &str) -> Option<Result<usize, &'static str>> {
-    let t = selector.trim();
-    if matches!(t, "最后一个" | "最末一个" | "last") {
-        return Some(Ok(usize::MAX));
-    }
-    let digits = t.strip_prefix('#').unwrap_or(t).trim();
-    if !digits.is_empty() && digits.len() <= 5 && digits.chars().all(|c| c.is_ascii_digit()) {
-        return match digits.parse::<usize>() {
-            Ok(n) => Some(Ok(n)),
-            Err(_) => Some(Err("out_of_range")),
+enum ListIndex {
+    Number(usize),
+    Last,
+}
+
+impl ListIndex {
+    fn select<T: Clone>(self, items: &[T], kind: &str, selector: &str) -> Result<T, String> {
+        let item = match self {
+            Self::Last => items.last(),
+            Self::Number(n) => n.checked_sub(1).and_then(|i| items.get(i)),
         };
+        item.cloned().ok_or_else(|| match items.len() {
+            0 => format!("当前没有可用的{kind}。"),
+            1 => format!("编号 `{selector}` 超出范围（当前只有 1 个{kind}，请使用编号 1）。"),
+            n => format!("编号 `{selector}` 超出范围（当前共 {n} 个{kind}，有效范围 1 到 {n}）。"),
+        })
     }
-    None
+}
+
+fn parse_list_number(selector: &str) -> Option<ListIndex> {
+    let t = selector.trim();
+    let digits = t.strip_prefix('#').unwrap_or(t).trim();
+    // Even an overflowing number must never fall through to name or ID matching.
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| ListIndex::Number(digits.parse().unwrap_or(usize::MAX)))
+}
+
+fn parse_explicit_index(selector: &str) -> Option<ListIndex> {
+    match selector.trim() {
+        "最后一个" | "最末一个" | "last" => Some(ListIndex::Last),
+        _ => parse_list_number(selector),
+    }
 }
 
 fn map_zh_role_alias(selector: &str, strict_auto: bool) -> Option<&'static str> {
@@ -2550,41 +2508,37 @@ fn resolve_bot_choice_detailed(
     selector: &str,
     strict_auto: bool,
 ) -> ResolveOutcome<CachedBotItem> {
-    if bots.is_empty() {
-        return ResolveOutcome::NotFound("当前 Orca 中没有任何 Bot。".to_string());
+    if let Some(index) = parse_explicit_index(selector) {
+        return index
+            .select(bots, " Bot", selector)
+            .map_or_else(ResolveOutcome::NotFound, ResolveOutcome::Matched);
     }
-    if let Some(parsed_idx) = parse_explicit_index(selector) {
-        return match parsed_idx {
-            Ok(usize::MAX) => ResolveOutcome::Matched(bots.last().unwrap().clone()),
-            Ok(idx) if idx >= 1 && idx <= bots.len() => {
-                ResolveOutcome::Matched(bots[idx - 1].clone())
-            }
-            _ => ResolveOutcome::NotFound(format!(
-                "编号 `{selector}` 超出范围（当前共 {} 个 Bot，有效范围 1..={}）。",
-                bots.len(),
-                bots.len()
-            )),
+    if bots.is_empty() {
+        return ResolveOutcome::NotFound("当前没有可用的 Bot。".to_string());
+    }
+    if let Some(id) = selector.strip_prefix("bot_id:") {
+        return match bots.iter().find(|b| b.id == id) {
+            Some(bot) => ResolveOutcome::Matched(bot.clone()),
+            None => ResolveOutcome::NotFound("未找到对应的 Bot，请发送 `/bots` 刷新。".into()),
         };
     }
-    let lower = normalize_whitespace_lower(selector);
-    let compact_lower = strip_spaces_lower(selector);
-    if let Some(exact) = bots.iter().find(|b| {
-        b.id == selector
-            || normalize_whitespace_lower(&b.name) == lower
-            || strip_spaces_lower(&b.name) == compact_lower
-    }) {
-        return ResolveOutcome::Matched(exact.clone());
+    if let Some(bot) = bots.iter().find(|b| b.id == selector) {
+        return ResolveOutcome::Matched(bot.clone());
     }
-    let allow_id_prefix = !strict_auto || (selector.len() >= 6 && looks_like_uuid(selector));
-    let partial: Vec<&CachedBotItem> = bots
+    let compact_lower = strip_spaces_lower(selector);
+    let mut candidates: Vec<_> = bots
         .iter()
-        .filter(|b| {
+        .filter(|b| strip_spaces_lower(&b.name) == compact_lower)
+        .collect();
+    if candidates.is_empty() {
+        let allow_id_prefix = !strict_auto || (selector.len() >= 6 && looks_like_uuid(selector));
+        candidates.extend(bots.iter().filter(|b| {
             matches_partial_name(&b.name, selector, strict_auto)
                 || (allow_id_prefix && b.id.starts_with(selector))
-        })
-        .collect();
-    match partial.len() {
-        1 => ResolveOutcome::Matched(partial[0].clone()),
+        }));
+    }
+    match candidates.len() {
+        1 => ResolveOutcome::Matched(candidates[0].clone()),
         0 => {
             if let Some(alias) = map_zh_role_alias(selector, strict_auto) {
                 return resolve_bot_choice_detailed(bots, alias, false);
@@ -2595,14 +2549,36 @@ fn resolve_bot_choice_detailed(
                 names.join("、")
             ))
         }
-        _ => {
-            let names: Vec<&str> = partial.iter().map(|b| b.name.as_str()).collect();
-            ResolveOutcome::Ambiguous(format!(
-                "匹配到多个 Bot（{}），请输入更精确的名称或先 `/bots` 再用编号。",
-                names.join("、")
-            ))
+        _ => bot_ambiguity(bots, &candidates),
+    }
+}
+
+fn bot_ambiguity(
+    bots: &[CachedBotItem],
+    candidates: &[&CachedBotItem],
+) -> ResolveOutcome<CachedBotItem> {
+    let mut name_counts = HashMap::new();
+    let mut ids = HashSet::new();
+    for bot in bots {
+        *name_counts.entry(strip_spaces_lower(&bot.name)).or_insert(0) += 1;
+        ids.insert(bot.id.as_str());
+    }
+    let mut reply = String::from("匹配到多个 Bot，请发送以下任一指令：");
+    for bot in candidates {
+        let name = bot.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty()
+            || name.contains('`')
+            || name.starts_with("bot_id:")
+            || parse_explicit_index(&name).is_some()
+            || name_counts.get(&strip_spaces_lower(&name)) != Some(&1)
+            || (name != bot.id && ids.contains(name.as_str()))
+        {
+            reply.push_str(&format!("\n- {name}：`/bot bot_id:{}`", bot.id));
+        } else {
+            reply.push_str(&format!("\n- `/bot {name}`"));
         }
     }
+    ResolveOutcome::Ambiguous(reply)
 }
 
 fn resolve_session_choice(
@@ -2628,56 +2604,49 @@ fn resolve_session_choice_detailed(
     selector: &str,
     strict_auto: bool,
 ) -> ResolveOutcome<CachedSessionItem> {
+    if let Some(index) = parse_explicit_index(selector) {
+        return index
+            .select(sessions, "会话", selector)
+            .map_or_else(ResolveOutcome::NotFound, ResolveOutcome::Matched);
+    }
     if sessions.is_empty() {
         return ResolveOutcome::NotFound(
             "当前没有可切换的 chat 会话，请先 `/sessions` 刷新或 `/new <项目>` 新建。".to_string(),
         );
     }
-    if let Some(parsed_idx) = parse_explicit_index(selector) {
-        return match parsed_idx {
-            Ok(usize::MAX) => ResolveOutcome::Matched(sessions.last().unwrap().clone()),
-            Ok(idx) if idx >= 1 && idx <= sessions.len() => {
-                ResolveOutcome::Matched(sessions[idx - 1].clone())
-            }
-            _ => ResolveOutcome::NotFound(format!(
-                "编号 `{selector}` 超出范围（当前共 {} 个可对话会话，有效范围 1..={}）。",
-                sessions.len(),
-                sessions.len()
-            )),
-        };
-    }
     let bare = strip_orca_session_prefix(selector);
-    let lower = normalize_whitespace_lower(bare);
-    let compact_lower = strip_spaces_lower(bare);
-    if let Some(exact) = sessions.iter().find(|s| {
-        s.orca_session_id.eq_ignore_ascii_case(bare)
-            || normalize_whitespace_lower(&s.label) == lower
-            || strip_spaces_lower(&s.label) == compact_lower
-    }) {
+    if let Some(exact) = sessions
+        .iter()
+        .find(|s| s.orca_session_id.eq_ignore_ascii_case(bare))
+    {
         return ResolveOutcome::Matched(exact.clone());
     }
-    let allow_id_prefix = !strict_auto || (bare.len() >= 6 && looks_like_uuid(bare));
-    let partial: Vec<&CachedSessionItem> = sessions
+    let compact_lower = strip_spaces_lower(bare);
+    let mut candidates: Vec<_> = sessions
         .iter()
-        .filter(|s| {
+        .filter(|s| strip_spaces_lower(&s.label) == compact_lower)
+        .collect();
+    if candidates.is_empty() {
+        let lower = normalize_whitespace_lower(bare);
+        let allow_id_prefix = !strict_auto || (bare.len() >= 6 && looks_like_uuid(bare));
+        candidates.extend(sessions.iter().filter(|s| {
             (allow_id_prefix && s.orca_session_id.to_lowercase().starts_with(&lower))
                 || matches_partial_name(&s.label, bare, strict_auto)
-        })
-        .collect();
-    match partial.len() {
-        1 => ResolveOutcome::Matched(partial[0].clone()),
+        }));
+    }
+    match candidates.len() {
+        1 => ResolveOutcome::Matched(candidates[0].clone()),
         0 => ResolveOutcome::NotFound(format!(
             "未找到匹配 `{selector}` 的可对话会话；请先发送 `/sessions` 查看编号。"
         )),
         _ => {
-            let labels: Vec<String> = partial
+            let commands: Vec<String> = candidates
                 .iter()
-                .take(5)
-                .map(|s| format!("{} (`{}`)", s.label, short_id(&s.orca_session_id)))
+                .map(|s| format!("- {}：`/use orca_session_id:{}`", s.label, s.orca_session_id))
                 .collect();
             ResolveOutcome::Ambiguous(format!(
-                "匹配到多个会话：{}。请发送 `/sessions` 后用编号，或输入更长的 session ID 前缀。",
-                labels.join("、")
+                "匹配到多个会话，请发送以下任一指令：\n{}",
+                commands.join("\n")
             ))
         }
     }
@@ -2687,14 +2656,11 @@ fn resolve_worktree_choice(
     worktrees: &[CachedWorktreeItem],
     selector: &str,
 ) -> Result<CachedWorktreeItem, String> {
+    if let Some(index) = parse_list_number(selector) {
+        return index.select(worktrees, "工作区", selector);
+    }
     if worktrees.is_empty() {
         return Err("当前 Orca 中没有活跃工作区，请先在 Orca 中打开一个项目。".to_string());
-    }
-    if let Ok(idx) = selector.parse::<usize>()
-        && idx >= 1
-        && idx <= worktrees.len()
-    {
-        return Ok(worktrees[idx - 1].clone());
     }
     let lower = selector.to_lowercase();
     if let Some(exact) = worktrees.iter().find(|w| {

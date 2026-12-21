@@ -239,7 +239,7 @@ pub struct CardConfig {
     pub avatar_stopped: Option<String>,
     #[serde(default)]
     pub avatar_error: Option<String>,
-    /// Base avatar display size in px (default 56; clamped to 24..=200)
+    /// Base avatar display size in px (default 56; clamped to 24–200)
     #[serde(default = "default_avatar_size")]
     pub avatar_size: u32,
     /// Optional explicit avatar width in px (overrides `avatar_size` width for wide images)
