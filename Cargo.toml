@@ -1,6 +1,6 @@
 [package]
 name = "namo"
-version = "2.0.6"
+version = "2.0.7"
 edition = "2024"
 rust-version = "1.85"
 description = "Ultra-lean Rust single-binary local AI assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon"
