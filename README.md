@@ -2,61 +2,83 @@
   <img src="assets/namo-logo.png" alt="Namo" width="96" />
 </p>
 
-# Namo v2.0
+<h1 align="center">Namo</h1>
 
-[中文文档](README.zh-CN.md)
+<p align="center">
+  A single-binary Rust runtime that turns a Feishu/Lark bot into your local AI assistant.<br/>
+  Run your own engines, or route the same bot to any Orca project, session, or bot.
+</p>
 
-Ultra-lean **single-binary Rust** local AI assistant runtime, open multi-engine harness, and adaptive Feishu/Lark daemon.
+<p align="center">
+  <a href="https://github.com/dofy/namo/releases/latest"><img src="https://img.shields.io/github/v/release/dofy/namo?color=f5832a" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/dofy/namo?color=blue" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS | Linux" />
+  <img src="https://img.shields.io/badge/rust-1.85%2B-orange" alt="Rust 1.85+" />
+</p>
 
-> Legacy TypeScript + Web UI (`v0.10.0`) is archived at tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) and branch `legacy-v0.10`.
+<p align="center">
+  English · <a href="README.zh-CN.md">中文</a>
+</p>
 
----
+![Namo Feishu CardKit 2.0 card states](assets/feishu-cards-preview.en.png)
 
-## Why v2.0
+## Contents
 
-- **Pure CLI + Config Files (Zero Web UI)**: One folder (`agent.toml` + `agent.md` + `memory/`) defines an agent. Save to hot-reload live without restarting WebSockets.
-- **Open Multi-Engine Harness**: First-class streaming for `agy`, `claude`, and `codex`, plus generic `pty` / `oneshot` CLIs (`opencode`, `gemini`, any binary) and OpenAI-compatible `http` endpoints via `~/.namo/providers.toml`. Reuses your native local environment and skills.
-- **Adaptive Light/Dark Feishu CardKit 2.0**: Default `theme = "auto"` follows Feishu Light/Dark modes seamlessly, with content-adaptive card width (`width_mode = "auto"`), automatic Markdown-to-native Feishu `table` column-width adaptation, and flexible `[feishu.card]` avatar & color customization.
-- **Single-Process Daemon**: `namo up` runs pure-Rust Feishu WebSocket (`pbbp2` protobuf), CardKit streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
-- **Multi-Agent Orchestration**: `namo run` for instant cross-engine calls; `namo spawn --worktree` for parallel isolated Git worktree + detached PTY coding sessions.
+- [Highlights](#highlights)
+- [Runtime Modes](#runtime-modes)
+- [Install](#install)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [Feishu Chat Commands](#feishu-chat-commands)
+- [CLI Reference](#cli-reference)
+- [Architecture](#architecture)
+- [Development](#development)
 
----
+## Highlights
 
-## Architecture & Message Flow
+- **One folder is one agent.** `agent.toml`, `agent.md`, and `memory/` define everything. Save a file and Namo hot-reloads it without dropping the Feishu connection. There is no web UI.
+- **Bring your own engines.** First-class streaming for `agy`, `claude`, and `codex`. Add any PTY or one-shot CLI (`opencode`, `gemini`, …) or OpenAI-compatible HTTP endpoint in `~/.namo/providers.toml`.
+- **Three runtime modes, one bot.** Switch between `native`, `orca-hub`, and `orca` live from Feishu (`/mode …` or plain language) or from the CLI (`namo mode …`). A failed switch rolls back automatically.
+- **Adaptive Feishu cards.** CardKit 2.0 streaming cards follow Feishu Light/Dark mode, size themselves to the content, turn Markdown tables into native tables, and support per-state PNG/GIF avatars.
+- **One process.** `namo up` runs the pure-Rust Feishu WebSocket (`pbbp2`), card streaming, attachment download, Unix IPC, hot-reload, and durable `wait` / `cron` triggers in one ~7.4 MB binary.
+- **Parallel coding agents.** `namo run` calls any engine once. `namo spawn --worktree` starts background coding sessions in isolated Git worktrees.
 
-![Feishu / Lark ⇄ Namo ⇄ Agent Communication & Decision Flow](assets/architecture-flow.png)
+## Runtime Modes
 
-## Feishu Card Preview
+Set `[agent].mode` in `agent.toml`, or switch at runtime. All three modes use the same Feishu bot credentials.
 
-Adaptive Light/Dark CardKit 2.0 cards with per-state transparent PNG/GIF avatars (`left` or `right`, square or 16:9 proportional scaling), content-adaptive card & native table widths, live thinking & collapsible tool steps, and graceful shutdown notices:
+![Namo runtime modes: native, orca-hub, orca](assets/runtime-modes.en.png)
 
-![Namo Feishu CardKit 2.0 Typical States Preview](assets/feishu-cards-preview.en.png)
+| | `native` (default) | `orca-hub` | `orca` |
+|---|---|---|---|
+| Feishu connection and cards | Namo | Namo | Orca |
+| Agent turn runs in | Namo engines (`agy`, `claude`, `codex`, providers) | Selected Orca session or bot | One Orca bot |
+| `agent.md` and `memory/` | Used | Not used | Not used |
+| Access control | `[access]` allowlist and quarantine | `[access]` allowlist and quarantine | Orca pairing (`pair <code>`) |
+| `wait` / `cron` triggers | Yes | No | No |
+| `namo ask`, `namo inbox` | Yes | Yes | No |
+| Chat commands | `/status` `/engine` `/model` `/reset` | `/projects` `/sessions` `/bots` `/use` `/bot` `/new` `/history` | Orca's own |
 
-## Terminal UI Preview
+**Which mode to use**
 
-Run `namo` for a live status overview, or `namo chat` for interactive terminal chat with thinking previews, tool execution steps, syntax-highlighted code blocks, and full arrow-key / history editing:
+- **`native`**: you want Namo to be the assistant, using your local engines, persona, and memory.
+- **`orca-hub`**: you use [Orca](https://orca.dev) and want one Feishu bot as a remote control for all Orca projects, sessions, and bots. Namo renders the cards. Messages stay in sync with `Orca.app`.
+- **`orca`**: you want Orca's own Feishu experience (its cards, approval buttons, and threads) for one Orca bot. Namo connects the bot to Orca and then only monitors it.
 
-![Namo CLI Welcome & Interactive Chat Preview](assets/cli-chat-preview.en.png)
+![Orca Hub: zero-token routing and switch-and-ask](assets/orca-hub-preview.en.png)
 
----
+## Install
 
-## Install & Quick Start
-
-### Homebrew (Recommended, macOS & Linux)
+**Homebrew (macOS and Linux, recommended)**
 
 ```bash
 brew install dofy/tap/namo
-# Upgrade later
-brew upgrade namo
+brew upgrade namo        # later
 ```
 
-### Pre-built Binaries
+**Pre-built binaries**: download the archive for your platform from [GitHub Releases](https://github.com/dofy/namo/releases) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), check it against `SHA256SUMS.txt`, and put `namo` on your `PATH`.
 
-Download the tarball for your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) from [GitHub Releases](https://github.com/dofy/namo/releases) and place `namo` on your `PATH`.
-
-### Build from Source
-
-Requires Rust 1.85+.
+**From source** (Rust 1.85+):
 
 ```bash
 git clone git@github.com:dofy/namo.git && cd namo
@@ -64,79 +86,124 @@ cargo build --release
 mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/namo" ~/.local/bin/namo
 ```
 
-### 1. Feishu / Lark App Setup
-1. Enable **Bot** capability in Feishu Open Platform / Lark Developer Console.
+## Quick Start
+
+### 1. Create the Feishu / Lark app
+
+1. In the Feishu Open Platform (or Lark Developer Console), enable the **Bot** capability.
 2. Under **Events & Callbacks**, select **Long Connection (WebSocket)** and subscribe to `im.message.receive_v1`.
-3. Enable permissions: `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:chat:readonly`, `im:resource`, `cardkit:card:read`, `cardkit:card:write`, `application:application.bot:readonly`.
-4. Publish an app version and save `~/.namo/feishu-creds.json` (`chmod 600`):
+3. Grant these permissions: `im:message`, `im:message:send_as_bot`, `im:message:readonly`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:chat:readonly`, `im:resource`, `cardkit:card:read`, `cardkit:card:write`, `application:application.bot:readonly`.
+4. Publish an app version. Save the credentials to `~/.namo/feishu-creds.json` and run `chmod 600` on the file:
+
    ```json
    { "app_id": "cli_xxxxxxxxxxxx", "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxx" }
    ```
 
-### 2. Initialize, Check & Run
+### 2. Create an agent and run it
 
 ```bash
-namo init                                                 # guided setup (auto-detects engines & Feishu bot)
-# Or non-interactive one-liner:
-# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
+namo init                                        # guided setup: detects engines and the Feishu bot
+# Non-interactive:
+# namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --mode native --allow-user ou_xxx --yes
+
 namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
-namo doctor --dir ~/namo-agents/mimi
-namo up --dir ~/namo-agents/mimi                          # foreground
-namo service install --dir ~/namo-agents/mimi             # macOS launchd / Linux systemd
+namo doctor --dir ~/namo-agents/mimi             # check engines, Feishu auth, DB, Orca
+namo up --dir ~/namo-agents/mimi                 # run in the foreground
+namo service install --dir ~/namo-agents/mimi    # or install as a launchd / systemd --user service
 ```
 
-> **Auto-discovery for `--dir`**: When omitted, Namo checks `$NAMO_AGENT_DIR`, then `./agent.toml`, then a sole agent inside `~/namo-agents/`. Global state defaults to `~/.namo` (override with `NAMO_HOME`).
+### 3. Switch modes (optional)
 
----
+```bash
+namo mode                       # show the current mode and Orca availability
+namo mode orca-hub              # write [agent].mode; a running `namo up` switches live
+namo mode orca --bot PM         # hand the bot to one Orca bot and save [orca].bot_id
+namo mode native
+```
+
+In Feishu, send `/mode orca-hub` or just say "switch to orca-hub".
+
+![Namo CLI welcome, mode switch, and terminal chat](assets/cli-preview.png)
+
+> **Finding the agent directory.** When you omit `--dir`, Namo uses `$NAMO_AGENT_DIR`, then `./agent.toml`, then the only agent in `~/namo-agents/`. Global state lives in `~/.namo` (set `NAMO_HOME` to change it).
 
 ## Configuration
 
-### 1. Agent Directory Layout
+### Agent directory
+
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # Engine, access allowlist, Feishu & card settings (hot-reloaded)
-├── agent.md     # Persona, rules, and instructions (hot-reloaded)
-├── memory/      # Pure Markdown memory files (injected within budget)
-└── assets/      # Optional GIF/PNG avatars
+├── agent.toml   # mode, engine, access, Feishu, card, and Orca settings (hot-reloaded)
+├── agent.md     # persona and rules (hot-reloaded, native mode)
+├── memory/      # Markdown memory injected within a size budget (native mode)
+└── assets/      # optional PNG/GIF avatars
 ```
 
-### 2. `agent.toml` & Adaptive Card Options
-Full example: [examples/agent.toml](examples/agent.toml).
+### `agent.toml`
+
+The full annotated template is [examples/agent.toml](examples/agent.toml).
 
 ```toml
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"               # native (default: Namo cards/memory/engines) | orca (handoff Feishu bot to Orca)
+mode = "native"               # native (default) | orca-hub | orca   (aliases: agent, hub)
 persona = "agent.md"
-engine = "agy"                # agy | claude | codex | opencode | gemini | custom provider
-# model = "kaon/claude-opus-5-5"
-# workdir = "~/Works/Seven"
-# extra_args = []             # Extra CLI flags forwarded to the engine
-concurrency = 4
+engine = "agy"                # agy | claude | codex | opencode | gemini | any provider id
+# model = "claude-sonnet-4-5"
+# workdir = "~/Works"          # working directory for engine commands (default: agent dir)
+warm_session = true           # keep a warm process for stream-json engines (agy, claude)
+extra_args = []               # extra CLI flags passed to the engine
+concurrency = 4               # max concurrent turns across chats
 turn_timeout_secs = 600
 memory_dir = "memory"
 
-[access]
-allow_users = ["ou_xxxxxxxx"] # App-specific Feishu open_ids
+[access]                      # applies in native and orca-hub modes
+allow_users = ["ou_xxxxxxxx"] # app-specific Feishu open_ids
 allow_chats = []
 allow_all = false
 require_mention_in_group = true
-quarantine_unknown = true     # Unlisted senders go to `namo inbox`
+quarantine_unknown = true     # store messages from unknown senders for `namo inbox`
 
 [feishu]
 credentials = "~/.namo/feishu-creds.json"
 domain = "feishu"             # feishu (open.feishu.cn) | lark (open.larksuite.com)
-coalesce_ms = 1200
+coalesce_ms = 1200            # merge rapid messages from the same sender
 download_attachments = true
 
+[orca]                        # used by orca-hub and orca modes
+launch = "serve"              # when no Orca is running: serve (default) | desktop | none
+# bot_id = ""                 # orca mode: pin an Orca bot (also set by `namo mode orca --bot`)
+```
+
+### Orca options (`[orca]`)
+
+Namo always attaches to a running Orca first (`Orca.app` or `orca serve`). These keys control what happens otherwise.
+
+| Key | Default | Description |
+|---|---|---|
+| `launch` | `"serve"` | Fallback when no Orca is running: `serve` starts `orca serve`, `desktop` opens `Orca.app`, `none` fails. |
+| `binary` | auto | Path to the `orca` CLI. |
+| `user_data_path` | Orca default | Orca `userData` directory. Omit it to share `Orca.app`'s profile. |
+| `bot_id` | none | `orca` mode: the Orca bot to bind. If unset, Namo matches by `app_id`, then by `display_name` or `id`, or creates a bot. |
+| `bot_agent` | Orca default | Agent for bots that Namo creates, and the default for `/new` in `orca-hub`. |
+| `use_orcad` | `false` | Run the pure-Node `orcad` runtime (useful on headless macOS over SSH). |
+| `serve_args` | `[]` | Extra arguments when Namo starts `orca serve`. |
+| `disconnect_on_stop` | `true` | `orca` mode: disconnect Orca's Lark connection when `namo up` stops or switches mode. |
+| `poll_interval_secs` | `15` | Health check interval for the Orca runtime and Feishu connection. |
+
+### Card options (`[feishu.card]`)
+
+Used in `native` and `orca-hub` modes.
+
+```toml
 [feishu.card]
 mode = "streaming"            # streaming (CardKit 2.0) | patch | plain
-theme = "auto"                # auto (adapts to Feishu Light/Dark!) | light | dark
-accent = "orange"             # blue|indigo|purple|violet|turquoise|green|orange|yellow|red|carmine|grey|wathet
+theme = "auto"                # auto (follows Feishu Light/Dark) | light | dark
+accent = "orange"             # blue | indigo | purple | violet | turquoise | green | orange | yellow | red | carmine | grey | wathet
 header_style = "compact"      # banner | compact | minimal | none
-width_mode = "auto"           # auto (adapts to content) | default (<=600px, code default) | compact (400px) | fill
-header_template_working = "orange"
+width_mode = "auto"           # auto | default (<=600px) | compact (400px) | fill
+header_template_working = "orange"   # banner header colors per state
 header_template_done = "green"
 header_template_error = "red"
 show_thinking = true
@@ -146,18 +213,18 @@ max_steps_preview = 8
 show_stats = true
 show_engine_badge = true
 streaming_interval_ms = 350
-# avatar_working = "img_v3_..."  # Upload via `namo card upload-image` (supports transparent PNG/GIF)
+# avatar_working = "img_v3_..."   # upload with `namo card upload-image` (PNG/GIF, transparency supported)
 # avatar_done = "img_v3_..."
-# avatar_stopped = "img_v3_..."  # Fallback avatar when avatar_error is unset
+# avatar_stopped = "img_v3_..."   # used when avatar_error is unset
 # avatar_error = "img_v3_..."
-# avatar_size = 56               # Base width in px (default 56; clamped to 24..=200)
-# avatar_width = 112             # Optional explicit width for wide/16:9 images (capped at 120px on compact cards)
-# avatar_height = 56             # Optional explicit height (forces fixed WxH crop_center box)
-# avatar_scale = "fit"           # fit (default: proportional fit_horizontal, no cropping) | crop (fixed crop_center)
-# avatar_position = "left"       # left (default) | right (stays single-row on narrow/mobile cards)
+# avatar_size = 56                # base width in px (24..=200)
+# avatar_width = 112              # explicit width for wide images (max 120px on compact cards)
+# avatar_height = 56              # explicit height (forces a fixed crop box)
+# avatar_scale = "fit"            # fit (no cropping) | crop
+# avatar_position = "left"        # left | right
 # footer_note = "Namo v2"
 
-# Optional custom Light/Dark RGBA overrides (must stay after all `[feishu.card]` keys)
+# Optional Light/Dark color overrides. Keep this table after all [feishu.card] keys.
 # [feishu.card.colors]
 # accent_light    = "rgba(234, 118, 12, 1)"
 # accent_dark     = "rgba(255, 168, 52, 1)"
@@ -169,50 +236,13 @@ streaming_interval_ms = 350
 # muted_dark      = "rgba(158, 168, 182, 1)"
 ```
 
-**Adaptive Card Width & Native Tables**
+- **Width.** `width_mode = "auto"` uses `compact` for short finished replies, `default` for medium replies and the start of a stream, and `fill` for tables, wide code blocks, and long reports. The card widens mid-stream when wide content appears.
+- **Tables.** On finished cards, Markdown tables become native Feishu `table` components (up to 5 per card). Tables with 2–5 columns get widths in proportion to their content. Tables with 6 or more columns scroll horizontally.
+- **Avatars.** `avatar_scale = "fit"` scales square and 16:9 images without cropping. `avatar_position = "right"` keeps the header on one row on narrow and mobile cards.
 
-- `width_mode = "auto"` picks `compact` (400px) for short finished replies, `default` (≤600px) for medium replies and streaming start, and `fill` (full width) for Markdown tables, wide/multi-line code blocks, or long reports (widening mid-stream as soon as wide content appears).
-- On finished cards, Markdown tables are automatically converted into native Feishu Card 2.0 `table` components (up to 5 per card): 2–5 column tables receive content-proportional percentage widths (`row_height: "auto"`, `lark_md` formatting, alignment preserved), and 6+ column tables use `width: "auto"` for smooth horizontal scrolling.
-- `avatar_scale = "fit"` (default) uses `fit_horizontal` inside a fixed-width column so square and wide (e.g. 16:9) animated GIFs/PNGs scale proportionally without cropping; `avatar_position = "right"` keeps a single-row header (`flex_mode: "none"`) even on 400px/mobile cards.
+### Providers (`~/.namo/providers.toml`)
 
-**Orca Modes (`mode = "orca-hub"` & `mode = "orca"`)**
-
-Namo provides two isolated Orca (`orca.dev`) modes alongside `mode = "native"`, all live-switchable via Feishu `/mode` or `namo mode`:
-
-1. **`mode = "orca-hub"` (Recommended: single Feishu control plane for all Orca projects, sessions & bots)**
-   - Namo owns the Feishu WebSocket + adaptive CardKit 2.0 streaming cards and talks directly to Orca over its local Unix socket RPC (`orca-runtime.json`) with zero-token slash commands and no pairing step:
-   - `/projects` (`/p`), `/sessions [filter]` (`/s`), `/bots` (`/b`), `/use <index|session_id>`, `/bot <name|index>`, `/new <project> [agent]`, `/history [n]`
-   - **Zero-token natural-language routing** (Chinese & English): e.g. `"switch to orca-hub"`, `"切回原生模式"`, `"有哪些项目"`, `"list sessions"`, `"切到 PM"`, `"切到第五个会话"`, or one-shot switch-and-ask (`"切到 PM，帮我看下进度"`).
-   - Regular messages stream directly into the selected Orca `chat` session or Bot Home Chat while staying live-synced with `Orca.app`.
-2. **`mode = "orca"` (1:1 native Feishu handoff)**
-   - Namo bypasses its own Feishu WebSocket, CardKit renderer, memory, and engines completely, handing the Feishu bot credentials directly to Orca (`bots.lark.connectManual`) for Orca's native single-bot cards, approval buttons, and threads.
-
-```toml
-[agent]
-id = "mimi"
-display_name = "🍯 MiMi"
-mode = "orca-hub"                           # "native" | "orca-hub" | "orca"
-
-[feishu]
-credentials = "~/.namo/feishu-creds.json"   # Reuses your existing Feishu bot credentials
-domain = "feishu"                           # feishu | lark
-
-[orca]
-# Always attaches to any already-running Orca (Orca.app or `orca serve`) first.
-# Fallback when neither is running: "serve" (default) | "desktop" | "none"
-launch = "serve"
-disconnect_on_stop = true                   # Cleanly disconnects Orca's Lark WS on stop or mode switch (mode = "orca")
-# bot_id = ""                               # mode = "orca" optional: pin an Orca Bot ID (or `/mode orca <bot>`)
-# bot_agent = "codex"                       # Optional: default Orca agent for `/new` or bot creation
-# user_data_path = ""                       # Leave omitted to share Orca.app's default profile & settings
-# use_orcad = false                         # Set true on headless SSH macOS to run pure-Node `orcad`
-```
-
-- Use `/mode native`, `/mode orca-hub`, or `/mode orca [bot]` in Feishu to switch live at any time; failed live switches automatically roll back to the previous mode.
-- Only `mode = "orca"` requires one-time `pair <code>` confirmation on first manual link; `mode = "orca-hub"` uses Namo's `allow_users`/`allow_chats` directly.
-
-### 3. Open Provider Registry (`~/.namo/providers.toml`)
-Add any CLI, PTY agent, or OpenAI-compatible HTTP model without modifying code ([examples/providers.toml](examples/providers.toml)):
+Add CLIs, PTY agents, or OpenAI-compatible HTTP models without changing code. See [examples/providers.toml](examples/providers.toml).
 
 ```toml
 [providers.claude-fast]
@@ -231,71 +261,110 @@ protocol = "http"
 url = "https://example.org/v1/chat/completions"
 model = "your-model"
 api_key_env = "GATEWAY_API_KEY"
-# stream_options = false       # Omit usage options while keeping streaming enabled
+# stream_options = false      # omit usage options but keep streaming
 ```
 
-Overriding only the `model` of a built-in engine preserves its protocol. Use `extends` for an alias such as `claude-fast` above. A provider with an explicit `command` or `args` and no `protocol` or `extends` still runs as a generic `oneshot` command, even if its name matches a built-in engine.
+- A provider that only overrides `model` on a built-in engine keeps that engine's protocol. Use `extends` to create an alias such as `claude-fast`.
+- A provider with `command` or `args` but no `protocol` or `extends` runs as a generic `oneshot` command, even if its name matches a built-in engine.
+- **HTTP providers** support SSE streaming and plain JSON. Use them with `namo run gateway -- "hello"` or `namo chat --engine gateway`. `namo doctor` checks the configuration without sending a model request. `namo spawn` needs a terminal command, so it does not accept HTTP providers.
+- By default Namo sends `stream: true` and `stream_options.include_usage: true`. If the gateway returns HTTP 400 or 422 and the error names `stream_options` or `include_usage`, Namo retries once without `stream_options`. Set `stream_options = false` to skip the failed first attempt. Aliases inherit this setting through `extends`.
 
-**HTTP gateway compatibility**
+## Feishu Chat Commands
 
-- Replace the example URL and model, then use `namo run gateway -- "hello"` or `namo chat --engine gateway`. HTTP providers support streaming SSE and regular JSON responses. `namo doctor` checks the endpoint configuration without sending a model request. `namo spawn` requires a terminal command.
-- By default, Namo sends `stream: true` and `stream_options.include_usage: true`. If the gateway returns HTTP 400 or 422 and its error identifies `stream_options` or `include_usage`, Namo retries once without `stream_options`, keeping streaming enabled. Other errors and failures after streaming begins do not trigger a retry.
-- Set `stream_options = false` on a provider to omit the field from the first request. This avoids the failed attempt on known incompatible gateways and works with gateways that omit the parameter name from errors. Aliases inherit this setting via `extends`. Token counts are unavailable if the gateway omits usage data.
+Chat commands cost no tokens. Namo handles them before any engine or Orca session sees the message.
 
----
+### Mode switching (all modes)
 
-## CLI Usage & Flags
+| Command | Natural language examples |
+|---|---|
+| `/mode` | "what mode is this", "现在是什么模式" |
+| `/mode native` | "switch to native", "切回原生模式" |
+| `/mode orca-hub` | "switch to orca-hub", "切到 orca-hub" |
+| `/mode orca [bot]` | "switch to orca Engineer", "切到 orca 模式" |
 
-### Core Daemon & Chat
+Before it switches to an Orca mode, Namo checks that Orca is available. If the switch fails, Namo rolls back to the previous mode and reports the error in the chat. In `orca` mode, Namo reads `/mode` from the Orca bot chat, so you can always switch back.
+
+### `native` mode
+
+| Command | Action |
+|---|---|
+| `/status` | Show mode, engine, turn count, card settings, and working directory. |
+| `/engine <name>` | Use another engine for this chat (`agy`, `claude`, `codex`, or a provider). |
+| `/model <name\|default>` | Set or reset the model for this chat. |
+| `/reset`, `/new` | Clear the session for this chat. |
+
+### `orca-hub` mode
+
+| Command | Natural language examples | Action |
+|---|---|---|
+| `/help`, `/?` | | Show the command list. |
+| `/projects`, `/p` | "list projects", "有哪些项目" | List Orca projects and active workspaces. |
+| `/sessions [filter]`, `/s` | "list sessions", "有哪些会话" | List chat sessions, most recent first. |
+| `/bots`, `/b` | "list bots", "有哪些 bot" | List Orca bots. |
+| `/use <n\|session_id>` | "switch to session 3", "切到第五个会话" | Select a session and preview its context. |
+| `/bot <name\|n>` | "switch to PM", "找 Engineer 聊" | Talk to an Orca bot in its Home Chat. |
+| `/new <project> [agent]` | "在 namo 新建会话" | Create a chat session in a project and select it. |
+| `/history [n]`, `/h` | "show history", "看看最近记录" | Show recent messages (default 8, max 30). |
+| `/status` | "当前在哪个会话" | Show mode, Orca status, and the selected target. |
+
+- **Switch and ask in one message.** "switch to PM, how is the release going?" selects the bot and sends the question.
+- After you select a target, ordinary messages go to that Orca session or bot. Replies stream back as Namo cards and stay in sync with `Orca.app`.
+- Orca can send messages only to `chat` sessions. For a terminal session, use `/new <project>` to open a chat session.
+- Natural-language routing accepts only short single-line messages without URLs or code, so normal conversation is not intercepted.
+
+### `orca` mode
+
+Orca handles the chat with its own commands and cards. The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot to confirm ownership. When you switch with `/mode orca` in Feishu, Namo posts the code in that chat.
+
+## CLI Reference
+
+### Agent and daemon
 
 ```bash
-# Show welcome summary (detected engines, agent & daemon status)
-namo
-
-# Guided setup for a new agent bundle (auto-detects installed engines & Feishu creds)
-namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] [--allow-user <ou_xxx>]... [--yes]
-
-# Start single-process daemon (Feishu WS + CardKit + triggers + IPC + hot-reload)
+namo                                    # welcome summary: engines, agent, daemon status
+namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] \
+          [--mode native|orca-hub|orca] [--allow-user <ou_xxx>]... [--yes]
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
+namo mode [native|orca-hub|orca] [--bot <name|id>] [--dir <dir>]
+namo doctor [--dir <dir>] [--json]      # engines, CLI tools, Feishu auth, DB, daemon, Orca
+namo version
+```
 
-# Local terminal chat (live thinking/tool steps, code highlighting, arrow keys & history; /help /status /reset /quit)
+### Chat and messaging
+
+```bash
+# Terminal chat with live thinking, tool steps, code highlighting, and history (/help /status /reset /quit)
 namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<single-shot prompt>"]
 
-# Single-shot cross-engine call (works anywhere, no agent bundle needed)
+# One-shot call to any engine; no agent directory needed
 namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "<prompt>"
 
-# Inject an async task into the running `namo up` daemon via Unix IPC
+# Send a prompt to the running daemon over Unix IPC (native and orca-hub)
 namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
 
-# Push a 0-token notification or image (or adaptive Card 2.0 with --card) directly to Feishu
+# Send a zero-token notification, image, or card to Feishu
 namo send ["<markdown>"] [--image <path|img_key>] [--reply-to <om_xxx> | --chat <oc_xxx> | --open-id <ou_xxx>] [--card] [--dir <dir>]
 ```
 
-### Feishu Cards, Secrets & Quarantine
+### Cards, secrets, and quarantine
 
 ```bash
-# Print adaptive Card 2.0 JSON, or send a live preview card (working | done | error)
 namo card preview [--phase working|done|error] [--dir <dir>] [--send --chat <oc_xxx> | --send --open-id <ou_xxx>]
+namo card upload-image <path/to/image.gif> [--dir <dir>]       # prints img_v3_...
 
-# Upload an avatar/scene image with this bot's own credentials -> prints img_v3_...
-namo card upload-image <path/to/image.gif> [--dir <dir>]
-
-# Encrypted (ChaCha20-Poly1305) or plain per-instance env vars
-namo env set KEY=VALUE [--plain] [--instance <id>] [--dir <dir>]
+namo env set KEY=VALUE [--plain] [--instance <id>] [--dir <dir>]   # ChaCha20-Poly1305 encrypted unless --plain
 namo env list [--json] [--instance <id>] [--dir <dir>]
 namo env unset KEY [--instance <id>] [--dir <dir>]
 
-# View or release quarantined messages from non-allowlisted senders
-namo inbox [--all] [--release <id>] [--dir <dir>]
+namo inbox [--all] [--release <id>] [--dir <dir>]              # messages from unknown senders
 ```
 
-### Durable Triggers (`wait` & `cron`)
+### Triggers (`wait` and `cron`, native mode)
 
-Stored in SQLite and polled automatically by `namo up`.
+Triggers are stored in SQLite. `namo up` polls them in `native` mode.
 
 ```bash
-# One-shot waits (timer | gh-ci | gh-run | http | file)
-namo wait timer  --in 15m --prompt "Check deployment" [--chat <oc_xxx>]       # or --at <RFC3339>
+namo wait timer  --in 15m --prompt "Check deployment" [--chat <oc_xxx>]      # or --at <RFC3339>
 namo wait gh-ci  --repo owner/repo --pr 42 --prompt "Summarize CI result"
 namo wait gh-run --repo owner/repo --run-id 12345 --prompt "Report workflow status"
 namo wait http   --url https://api.example.com/health --expect-status 200 [--contains "ok"] --prompt "Service is up"
@@ -303,61 +372,70 @@ namo wait file   --path /tmp/build.done --prompt "Build artifact ready"
 namo wait list [--all]
 namo wait cancel <wait-id>
 
-# Recurring 5-field cron jobs in local timezone (aliases: @morning @weekdays @hourly @daily @weekly)
+# 5-field cron in local time; aliases: @morning @weekdays @hourly @daily @weekly
 namo cron add "@morning" --prompt "Send daily standup summary" [--chat <oc_xxx>]
 namo cron add "*/30 * * * *" --prompt "Check server health"
 namo cron list
 namo cron pause <cron-id> | resume <cron-id> | rm <cron-id>
 ```
 
-### Memory & Recall
+### Memory
 
 ```bash
-# Search Markdown memory files and SQLite conversation history
 namo recall ["<keyword>"] [--sender <ou_xxx>] [--since <RFC3339>] [--limit 20] [--dir <dir>]
-
-# Validate memory file count, byte/line budget, and broken relative links
-namo memory lint [--json] [--dir <dir>]
+namo memory lint [--json] [--dir <dir>]       # file count, size budget, broken links
 ```
 
-### Multi-Agent Worktree & PTY Orchestration
+### Worktree and PTY sessions
 
 ```bash
-# Launch a background coding agent (optionally in an isolated Git worktree; honors .worktreeinclude)
 namo spawn --engine <codex|claude|agy|...> [--worktree] [--branch <name>] [--repo <dir>] --prompt "<task>"
-
-# Monitor, interact with, review, and clean up spawned sessions
-namo ls [--json]                                  # List all sessions (running pinned on top)
-namo attach <id>                                  # Stream live PTY output (Ctrl+C detaches)
-namo steer <id> "<instruction>"                   # Send live input into a running session's PTY
-namo diff <id> [--file <path>]                    # View git diff in the session's worktree
-namo pr <id> [--title "<title>"] [--draft]        # Push branch & open GitHub PR via `gh`
-namo rm <id> [--worktree]                         # Stop session and optionally remove worktree
+namo ls [--json]                              # running sessions first
+namo attach <id>                              # stream live output (Ctrl+C detaches)
+namo steer <id> "<instruction>"               # type into the session's PTY
+namo diff <id> [--file <path>]
+namo pr <id> [--title "<title>"] [--draft]    # push the branch and open a PR with `gh`
+namo rm <id> [--worktree]
 ```
 
-### Diagnostics & OS Service Management
+`--worktree` honors `.worktreeinclude`.
+
+### OS service
 
 ```bash
-# Check engines, CLI tools (git/gh/linear/lark-cli), Feishu auth, DB, and daemon status
-namo doctor [--dir <dir>] [--json]
-
-# Install/manage macOS launchd or Linux systemd --user daemon (auto-detects stable PATH)
-namo service install   [--dir <dir>] [--allow-user <ou_xxx>]...
+namo service install   [--dir <dir>] [--allow-user <ou_xxx>]...   # macOS launchd / Linux systemd --user
 namo service status    [--dir <dir>]
 namo service restart   [--dir <dir>]
 namo service logs      [--dir <dir>] [-n 40]
 namo service uninstall [--dir <dir>]
 ```
 
-### In-Chat Feishu Slash Commands
-- `/status` — Active mode, engine, session turn count, card config, and working directory
-- `/mode [native|orca]` — Inspect or live-switch runtime mode (verifies local Orca availability before switching to `orca`, warns if missing, and auto-rolls back to `native` on handoff failure)
-- `/engine <name>` — Switch engine for the current chat (`agy`, `claude`, `codex`, or custom provider)
-- `/model <name|default>` — Override or reset the model for the current chat
-- `/reset` or `/new` — Clear current session context
+## Architecture
 
----
+Message flow in `native` mode, from the Feishu WebSocket through access control, routing, and context assembly to the streaming card:
+
+![Feishu / Lark ⇄ Namo ⇄ Agent message flow](assets/architecture-flow.en.png)
+
+| Module | Role |
+|---|---|
+| `src/feishu/` | Feishu WebSocket (`pbbp2`), IM and CardKit API, adaptive cards, native runtime |
+| `src/engine/` | Engine drivers: stream-json (`agy`, `claude`), `codex`, PTY / one-shot, HTTP |
+| `src/orca_hub.rs` | `orca-hub` router: commands, natural-language intents, streaming to Orca sessions |
+| `src/orca.rs` | Orca RPC client, runtime discovery and launch, `orca` mode handoff |
+| `src/daemon.rs` | `namo up`: mode loop with rollback, hot-reload, IPC |
+| `src/triggers.rs` | `wait` and `cron` poller |
+| `src/spawn.rs` | Worktree and PTY sessions |
+
+## Development
+
+```bash
+cargo test --all-targets
+cargo clippy --all-targets
+cargo build --release        # target/release/namo
+```
+
+The TypeScript + web UI version (`v0.10.0`) is archived at tag [`v0.10.0`](https://github.com/dofy/namo/releases/tag/v0.10.0) and branch `legacy-v0.10`.
 
 ## License
 
-MIT
+[MIT](LICENSE)
