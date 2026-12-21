@@ -33,6 +33,7 @@ impl Case {
             bot_id: "old".into(),
             bot_name: "Engineer Codex".into(),
             app_id: f.api.app_id().into(),
+            feishu_app_name: None,
             region: "feishu".into(),
             ws_state: "connected".into(),
             pairing_code: None,
@@ -104,7 +105,11 @@ async fn reload_mismatch_is_visible_in_verified_chat_and_local_status_until_resy
 
         let (cli, ()) = tokio::join!(crate::doctor::daemon_status(&c.f.bundle), async {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_orca_ipc_conn(stream, Arc::new(RwLock::new(c.binding.clone()))).await.unwrap();
+            let ipc_state =
+                crate::orca::OrcaIpcState::new(c.binding.clone(), Some(c.f.client.clone()));
+            handle_orca_ipc_conn(stream, Arc::new(RwLock::new(ipc_state)))
+                .await
+                .unwrap();
         });
         assert!(cli.contains("linked=Engineer Codex (old)"));
         assert_eq!(cli.contains("binding mismatch"), mismatch);
@@ -616,6 +621,23 @@ async fn post_must_be_plain_and_the_only_standalone_text() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn direct_status_command_uses_catalog_bot_name_and_lists_feishu_app_name() {
+    let mut c = Case::new().await;
+    c.app.bot_name = Some("Feishu App Display".into());
+    c.run(item("status-1", c.at, "/status")).await;
+    let history = c.f.history.lock().unwrap();
+    let text = history.sent.last().unwrap()["content"].as_str().unwrap();
+    assert!(text.contains("直连 Engineer Codex"));
+    assert!(text.contains("配置 Bot：auto → Engineer Codex (old)"));
+    assert!(text.contains("实际绑定：Engineer Codex (old)"));
+    assert!(text.contains("飞书应用：Feishu App Display"));
+    assert!(!text.contains("直连 Feishu App Display"));
+    assert!(!text.contains("实际绑定：Feishu App Display"));
+    assert_eq!(c.f.calls.lock().unwrap().len(), 1);
+    assert_eq!(c.f.calls.lock().unwrap()[0].0, "bots.list");
 }
 
 mod review;

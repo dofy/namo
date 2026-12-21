@@ -309,7 +309,7 @@ impl ModePoll {
                     warn!("Orca mode switch was not persisted; keeping the current connection");
                     "切换失败，无法保存模式，仍由 Orca 直连。".to_owned()
                 }
-                FeishuModeCommand::Status => binding.chat_status(app),
+                FeishuModeCommand::Status => binding.resolve_chat_status(client, app).await,
                 FeishuModeCommand::AlreadyOrca => "当前已是 Orca 直连模式。".to_owned(),
                 FeishuModeCommand::HubOnly => HUB_HINT.to_owned(),
             };

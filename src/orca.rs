@@ -1111,6 +1111,7 @@ pub struct HandoffBinding {
     pub bot_id: String,
     pub bot_name: String,
     pub app_id: String,
+    pub feishu_app_name: Option<String>,
     pub region: String,
     pub ws_state: String,
     pub pairing_code: Option<String>,
@@ -1348,6 +1349,12 @@ impl OrcaLarkAppStatus {
         self.owner_open_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
+    }
+
+    fn feishu_app_name(&self) -> Option<&str> {
+        self.bot_name
+            .as_deref()
+            .and_then(crate::engine::status_name)
     }
 }
 
@@ -1977,6 +1984,7 @@ async fn sync_resolved_bot(
                 bot_id,
                 bot_name,
                 app_id: app_id.to_string(),
+                feishu_app_name: existing.feishu_app_name().map(str::to_owned),
                 region: region.to_string(),
                 ws_state: existing.ws_state.clone(),
                 pairing_code: None,
@@ -2042,12 +2050,24 @@ async fn sync_resolved_bot(
         .and_then(Value::as_str)
         .or_else(|| value.pointer("/app/pairingCode").and_then(Value::as_str))
         .map(String::from);
+    let feishu_app_name = value
+        .pointer("/app/botName")
+        .and_then(Value::as_str)
+        .and_then(crate::engine::status_name)
+        .map(str::to_owned)
+        .or_else(|| {
+            apps.iter()
+                .find(|a| a.app_id == app_id && a.region == region)
+                .and_then(OrcaLarkAppStatus::feishu_app_name)
+                .map(str::to_owned)
+        });
 
     Ok(HandoffBinding {
         configured,
         bot_id,
         bot_name,
         app_id: app_id.to_string(),
+        feishu_app_name,
         region: region.to_string(),
         ws_state,
         pairing_code,
@@ -2180,7 +2200,10 @@ pub async fn run_orca_bridge(
     } else {
         receipt::Receipt::default()
     };
-    let state = Arc::new(RwLock::new(binding.clone()));
+    let state = Arc::new(RwLock::new(OrcaIpcState::new(
+        binding.clone(),
+        Some(managed.client.clone()),
+    )));
     let ipc_sock_c = ipc_socket.clone();
     let ipc_state = state.clone();
     let ipc_task = tokio::spawn(async move {
@@ -2252,7 +2275,7 @@ pub async fn run_orca_bridge(
                                 let synced = binding.reload(
                                     &managed.client, &reloaded, &new_creds, creds_changed,
                                 ).await;
-                                *state.write().await = binding.clone();
+                                state.write().await.binding = binding.clone();
                                 if !synced {
                                     // Keep the old connector, credentials and poll origin. Still
                                     // honor access revocations and the new on-disk bot selector.
@@ -2314,11 +2337,13 @@ pub async fn run_orca_bridge(
                         );
                         last_ws_state = app.ws_state.clone();
                         binding.ws_state = app.ws_state.clone();
-                        *state.write().await = binding.clone();
+                        state.write().await.binding = binding.clone();
                     }
-                    if let Some(name) = &app.bot_name && name != &binding.bot_name {
-                        binding.bot_name.clone_from(name);
-                        *state.write().await = binding.clone();
+                    // `bots.lark.state` reports the Feishu app display name in `botName`, not the Orca bot name.
+                    let app_name = app.feishu_app_name().map(str::to_owned);
+                    if app_name != binding.feishu_app_name {
+                        binding.feishu_app_name = app_name;
+                        state.write().await.binding = binding.clone();
                     }
                     if app.ws_state == "connected" && app.pairing_code.is_none()
                         && let Some(change) = pending_sync.take()
@@ -2344,7 +2369,7 @@ pub async fn run_orca_bridge(
                         );
                         binding.pairing_code = None;
                         binding.status = "connected".to_string();
-                        *state.write().await = binding.clone();
+                        state.write().await.binding = binding.clone();
                     }
 
                     if mode_poll.is_none() {
@@ -2382,6 +2407,7 @@ pub async fn run_orca_bridge(
                     match ensure_orca_runtime(&current_bundle.config.orca).await {
                         Ok(next) => {
                             managed = next;
+                            state.write().await.client = Some(managed.client.clone());
                             if !binding.mismatched() && let Ok(updated) = sync_feishu_handoff(
                                 &managed.client,
                                 &current_bundle,
@@ -2392,7 +2418,7 @@ pub async fn run_orca_bridge(
                             {
                                 last_ws_state = updated.ws_state.clone();
                                 binding = updated.clone();
-                                *state.write().await = updated;
+                                state.write().await.binding = updated;
                                 log_handoff_binding(&binding);
                             }
                         }
@@ -2419,6 +2445,7 @@ pub async fn run_orca_bridge(
                     receipt.replace();
                     pending_sync = None;
                     managed.client = reattached;
+                    state.write().await.client = Some(managed.client.clone());
                     if !binding.mismatched() && let Ok(updated) = sync_feishu_handoff(
                         &managed.client,
                         &current_bundle,
@@ -2429,7 +2456,7 @@ pub async fn run_orca_bridge(
                     {
                         last_ws_state = updated.ws_state.clone();
                         binding = updated.clone();
-                        *state.write().await = updated;
+                        state.write().await.binding = updated;
                     }
                 }
             }
@@ -2524,7 +2551,18 @@ fn start_orca_watcher(
     Some(watcher)
 }
 
-async fn serve_orca_ipc(socket_path: &Path, state: Arc<RwLock<HandoffBinding>>) -> Result<()> {
+pub(crate) struct OrcaIpcState {
+    pub(crate) binding: HandoffBinding,
+    pub(crate) client: Option<OrcaRpcClient>,
+}
+
+impl OrcaIpcState {
+    pub(crate) fn new(binding: HandoffBinding, client: Option<OrcaRpcClient>) -> Self {
+        Self { binding, client }
+    }
+}
+
+async fn serve_orca_ipc(socket_path: &Path, state: Arc<RwLock<OrcaIpcState>>) -> Result<()> {
     let _ = fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind IPC socket {}", socket_path.display()))?;
@@ -2539,7 +2577,7 @@ async fn serve_orca_ipc(socket_path: &Path, state: Arc<RwLock<HandoffBinding>>) 
 
 async fn handle_orca_ipc_conn(
     stream: UnixStream,
-    state: Arc<RwLock<HandoffBinding>>,
+    state: Arc<RwLock<OrcaIpcState>>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -2549,10 +2587,13 @@ async fn handle_orca_ipc_conn(
 
     let resp = match req {
         IpcRequest::Ping => {
-            let b = state.read().await;
+            let (b, client) = {
+                let guard = state.read().await;
+                (guard.binding.clone(), guard.client.clone())
+            };
             IpcResponse {
                 ok: true,
-                message: b.cli_status(),
+                message: b.resolve_cli_status(client.as_ref()).await,
             }
         }
         IpcRequest::Ask { .. } | IpcRequest::ReleaseQuarantine { .. } => IpcResponse {
