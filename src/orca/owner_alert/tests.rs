@@ -1,6 +1,5 @@
 use super::*;
-use crate::{config::AgentMode, orca::fixture::Fixture};
-use rusqlite::Connection;
+use crate::{config::AgentMode, db::CliAudit, orca::fixture::Fixture};
 use serde_json::Value;
 
 async fn setup() -> Fixture {
@@ -28,20 +27,21 @@ fn text(f: &Fixture, index: usize) -> String {
     content["text"].as_str().unwrap().to_string()
 }
 
-fn audit(f: &Fixture, result: &str, target: &str, bot: Option<&str>, parent: &str) {
-    let db = Connection::open(&f.bundle.db_path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS cli_audit (
-            id INTEGER PRIMARY KEY, created_at TEXT, command TEXT, arguments TEXT,
-            result TEXT, reason TEXT, markers TEXT, parent_pid INTEGER, parent_process TEXT, cwd TEXT
-        );",
-    ).unwrap();
-    let args = json!({"target":target,"bot":bot,"dir":"private-argument"}).to_string();
-    db.execute(
-        "INSERT INTO cli_audit(created_at,command,arguments,result,reason,markers,parent_pid,parent_process,cwd)
-         VALUES (?1,'mode',?2,?3,'private-reason','[]',123,?4,'private-cwd')",
-        rusqlite::params![chrono::Utc::now().to_rfc3339(), args, result, parent],
-    ).unwrap();
+fn audit(f: &Fixture, result: &'static str, target: &str, bot: Option<&str>, parent: &str) {
+    Store::open(&f.bundle.db_path)
+        .unwrap()
+        .record_cli_audit(&CliAudit {
+            created_at: chrono::Utc::now().to_rfc3339(),
+            command: "mode".into(),
+            arguments: json!({"target":target,"bot":bot,"dir":"private-argument"}),
+            result,
+            reason: "private-reason".into(),
+            markers: vec![],
+            parent_pid: 123,
+            parent_process: parent.into(),
+            cwd: "private-cwd".into(),
+        })
+        .unwrap();
 }
 
 #[tokio::test]
