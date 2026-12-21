@@ -178,7 +178,7 @@ fn process_codex_event(
             }
             let _ = tx.send(StreamEvent::Init {
                 session_id: state.session_id.clone(),
-                model: state.model.clone(),
+                model: v["model"].as_str().map(String::from),
             });
         }
         "item.started" | "item.completed" => {
@@ -331,6 +331,26 @@ fn collect_new_generated_images(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn init_reports_only_a_model_supplied_by_the_engine() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = CodexParseState {
+            model: Some("requested".into()),
+            ..Default::default()
+        };
+        for model in [None, Some("actual")] {
+            process_codex_event(
+                &json!({"type":"thread.started", "thread_id":"session", "model":model}),
+                &mut state,
+                &tx,
+            );
+            let StreamEvent::Init { model: reported, .. } = rx.try_recv().unwrap() else {
+                panic!("expected Init");
+            };
+            assert_eq!(reported.as_deref(), model);
+        }
+    }
 
     #[test]
     fn separates_codex_commentary_from_final_answer() {

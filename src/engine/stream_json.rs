@@ -110,9 +110,13 @@ pub async fn run_agy(
                 if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
                     session_id = Some(cid.to_string());
                 }
+                let reported = v["model"].as_str().map(String::from);
+                if reported.is_some() {
+                    model.clone_from(&reported);
+                }
                 let _ = tx.send(StreamEvent::Init {
                     session_id: session_id.clone(),
-                    model: model.clone(),
+                    model: reported,
                 });
             }
             "step_update" => {
@@ -387,7 +391,7 @@ fn process_claude_event(
                 }
                 let _ = tx.send(StreamEvent::Init {
                     session_id: session_id.clone(),
-                    model: model.clone(),
+                    model: v["model"].as_str().map(String::from),
                 });
             }
         }

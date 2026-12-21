@@ -295,7 +295,7 @@ impl ModePoll {
                             updated,
                             Some(binding.bot_id.clone()),
                         );
-                        origin.apply()?;
+                        origin.apply(sender)?;
                         Ok(origin)
                     });
                     if let Ok(origin) = persisted {
@@ -309,11 +309,7 @@ impl ModePoll {
                     warn!("Orca mode switch was not persisted; keeping the current connection");
                     "切换失败，无法保存模式，仍由 Orca 直连。".to_owned()
                 }
-                FeishuModeCommand::Status => format!(
-                    "当前模式：orca（整个应用直连 {}，WS：{}）",
-                    app.bot_name.as_deref().unwrap_or(&binding.bot_name),
-                    app.ws_state
-                ),
+                FeishuModeCommand::Status => binding.chat_status(app),
                 FeishuModeCommand::AlreadyOrca => "当前已是 Orca 直连模式。".to_owned(),
                 FeishuModeCommand::HubOnly => HUB_HINT.to_owned(),
             };

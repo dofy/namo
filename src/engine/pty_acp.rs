@@ -56,7 +56,7 @@ pub async fn run_oneshot(
 
     let _ = tx.send(StreamEvent::Init {
         session_id: req.session_id.clone(),
-        model: req.model_override.clone().or_else(|| engine.model.clone()),
+        model: None,
     });
 
     let mut child = cmd
@@ -124,7 +124,7 @@ pub async fn run_pty(
 
     let _ = tx.send(StreamEvent::Init {
         session_id: req.session_id.clone(),
-        model: req.model_override.clone().or_else(|| engine.model.clone()),
+        model: None,
     });
 
     let tx_clone = tx.clone();

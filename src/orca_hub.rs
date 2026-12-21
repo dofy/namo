@@ -25,7 +25,7 @@ use crate::orca::{
     BotTargetResolution, NlModeCommand, OrcaAgentRow, OrcaProject, OrcaReadEntry, OrcaRpcClient,
     OrcaWorktree, check_orca_readiness, ensure_orca_runtime, fetch_orca_bots,
     format_bot_selection_help, launch_orca_chat_in_worktree, list_orca_agents, list_orca_bot_chats,
-    list_orca_projects, list_orca_worktrees, parse_nl_mode_command, preview_orca_bot_target,
+    list_orca_projects, list_orca_worktrees, owner_alert, parse_nl_mode_command, preview_orca_bot_target,
     read_orca_agent_session, send_orca_agent_message, strip_leading_feishu_mentions,
     strip_nl_wrappers, strip_orca_session_prefix, strip_prefix_ci, strip_suffix_ci,
     try_attach_running, wait_orca_agent_request,
@@ -57,6 +57,7 @@ pub enum HubExit {
 #[derive(Debug, Clone)]
 struct HubTarget {
     orca_session_id: String,
+    bot_id: Option<String>,
     label: String,
     agent: String,
 }
@@ -77,7 +78,7 @@ struct CachedSessionItem {
     label: String,
     agent: String,
     state: String,
-    is_bot: bool,
+    bot_id: Option<String>,
     snippet: Option<String>,
 }
 
@@ -185,6 +186,7 @@ pub async fn run_orca_hub(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
     switched_notify_chat: Option<&ModeOrigin>,
+    owner: Option<owner_alert::DepartingOwner>,
 ) -> Result<HubExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -272,8 +274,11 @@ pub async fn run_orca_hub(
         return Err(err);
     }
 
+    let switch = switched_notify_chat.and_then(ModeOrigin::commit);
+    owner_alert::observe(&*bundle_lock.read().await, &api, Some(&managed.client), owner, switch);
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to native / orca)
-    let _watcher = start_hub_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
+    let _watcher = start_hub_watcher(watch_dir, runtime.clone());
 
     // 2. Unix domain socket IPC server (`namo status`, `namo doctor`, `namo ask`, `namo inbox --release`)
     let rt_ipc = runtime.clone();
@@ -286,7 +291,6 @@ pub async fn run_orca_hub(
     });
 
     if let Some(origin) = switched_notify_chat {
-        origin.commit();
         let cid = &origin.chat_id;
         let active_hint = match runtime.resolve_active_target(cid).await {
             Some(t) => format!(
@@ -702,7 +706,7 @@ impl OrcaHubRuntime {
                     if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if self.mode_switch_tx.is_closed() || origin.apply().is_err() {
+                    if self.mode_switch_tx.is_closed() || origin.apply(&msg.sender_open_id).is_err() {
                         drop(pending);
                         self.send_and_record_plain_reply(&msg, "切换失败，无法保存模式。")
                             .await?;
@@ -999,6 +1003,7 @@ impl OrcaHubRuntime {
                 ResolveOutcome::Matched(matched) => match matched.home_session_id {
                     Some(sid) => ResolveOutcome::Matched(HubTarget {
                         orca_session_id: sid,
+                        bot_id: Some(matched.id),
                         label: matched.name,
                         agent: matched.agent.unwrap_or_else(|| "agent".to_string()),
                     }),
@@ -1016,6 +1021,7 @@ impl OrcaHubRuntime {
             match resolve_session_choice_detailed(sessions, selector, strict_auto) {
                 ResolveOutcome::Matched(matched) => ResolveOutcome::Matched(HubTarget {
                     orca_session_id: matched.orca_session_id,
+                    bot_id: matched.bot_id,
                     label: matched.label,
                     agent: matched.agent,
                 }),
@@ -1429,17 +1435,17 @@ impl OrcaHubRuntime {
                 continue;
             }
 
-            let (label, is_bot) = if let Some((b, is_home)) = bot_entry {
+            let label = if let Some((b, is_home)) = bot_entry {
                 if *is_home {
-                    (b.name.clone(), true)
+                    b.name.clone()
                 } else {
-                    (format!("{} (子会话)", b.name), true)
+                    format!("{} (子会话)", b.name)
                 }
             } else {
                 let ws = row.workspace.trim();
                 let repo = row.repo.as_deref().unwrap_or("").trim();
                 let title = row.title.as_deref().unwrap_or("").trim();
-                let base = if !repo.is_empty() && !ws.is_empty() && repo != ws {
+                if !repo.is_empty() && !ws.is_empty() && repo != ws {
                     format!("{repo} / {ws}")
                 } else if !ws.is_empty() {
                     ws.to_string()
@@ -1447,8 +1453,7 @@ impl OrcaHubRuntime {
                     truncate_inline(title, 36)
                 } else {
                     short_id(&sid).to_string()
-                };
-                (base, false)
+                }
             };
 
             let raw_snippet = row
@@ -1479,7 +1484,7 @@ impl OrcaHubRuntime {
                 } else {
                     row.state
                 },
-                is_bot,
+                bot_id: bot_entry.map(|(bot, _)| bot.id.clone()),
                 snippet,
             });
         }
@@ -1505,7 +1510,7 @@ impl OrcaHubRuntime {
                 label: b.name,
                 agent: b.agent.unwrap_or_else(|| "agent".to_string()),
                 state: if b.paused { "paused" } else { "idle" }.to_string(),
-                is_bot: true,
+                bot_id: Some(b.id),
                 snippet: None,
             });
         }
@@ -1559,7 +1564,7 @@ impl OrcaHubRuntime {
             } else {
                 ""
             };
-            let badge = if s.is_bot { "[Bot]" } else { "[项目]" };
+            let badge = if s.bot_id.is_some() { "[Bot]" } else { "[项目]" };
             let snippet = s
                 .snippet
                 .as_deref()
@@ -1676,6 +1681,7 @@ impl OrcaHubRuntime {
 
         let target = HubTarget {
             orca_session_id: home_sid.clone(),
+            bot_id: Some(matched.id),
             label: matched.name.clone(),
             agent: matched.agent.unwrap_or_else(|| "agent".to_string()),
         };
@@ -1732,6 +1738,7 @@ impl OrcaHubRuntime {
                         }
                         let target = HubTarget {
                             orca_session_id: bare.to_string(),
+                            bot_id: None,
                             label: format!("Session · {}", short_id(bare)),
                             agent: read.agent.unwrap_or_else(|| "agent".to_string()),
                         };
@@ -1756,6 +1763,7 @@ impl OrcaHubRuntime {
 
         let target = HubTarget {
             orca_session_id: matched.orca_session_id.clone(),
+            bot_id: matched.bot_id,
             label: matched.label.clone(),
             agent: matched.agent.clone(),
         };
@@ -1885,6 +1893,7 @@ impl OrcaHubRuntime {
                 };
                 let target = HubTarget {
                     orca_session_id: new_sid.clone(),
+                    bot_id: None,
                     label: label.clone(),
                     agent: agent.clone(),
                 };
@@ -1911,16 +1920,36 @@ impl OrcaHubRuntime {
 
         let target_line = match self.resolve_active_target(chat_id).await {
             Some(t) => {
-                let live_state = read_orca_agent_session(&client, &t.orca_session_id, 1)
-                    .await
-                    .ok()
-                    .and_then(|r| r.state)
-                    .unwrap_or_else(|| "unknown".to_string());
+                let sid = &t.orca_session_id;
+                let (read, list, bot) = tokio::join!(
+                    read_orca_agent_session(&client, sid, 1),
+                    list_orca_agents(&client),
+                    async {
+                        let id = t.bot_id.as_ref()?;
+                        fetch_orca_bots(&client).await.ok()?.1.into_iter().find(|b| &b.id == id)
+                    }
+                );
+                let read = read.ok().filter(|r| strip_orca_session_prefix(&r.orca_session_id) == sid);
+                let row = list.unwrap_or_default().into_iter().find(|r| {
+                    r.orca_session_id.as_deref().map(strip_orca_session_prefix) == Some(sid)
+                });
+                let live_state = read.as_ref().and_then(|r| r.state.as_deref())
+                    .or_else(|| row.as_ref().map(|r| r.state.as_str()).filter(|s| !s.is_empty()))
+                    .unwrap_or("unknown");
+                let agent = read.as_ref().and_then(|r| r.agent.as_deref())
+                    .or_else(|| row.as_ref().and_then(|r| r.agent.as_deref()))
+                    .or_else(|| bot.as_ref().and_then(|b| b.agent.as_deref()))
+                    .and_then(crate::engine::status_name)
+                    .unwrap_or("unknown");
+                let model = read.as_ref().and_then(|r| r.model.as_deref())
+                    .or_else(|| row.as_ref().and_then(|r| r.model.as_deref()))
+                    .map(|m| format!("`{m}`"))
+                    .or_else(|| bot.as_ref()?.model.as_deref().map(|m| format!("`{m}`（Bot 默认）")))
+                    .unwrap_or_else(|| "`unknown`".into());
                 format!(
-                    "**{}**（`{}` · {live_state} · `{}`）",
+                    "**{}**（{live_state} · `{}`）\n- Agent：`{agent}`\n- 模型：{model}",
                     t.label,
-                    t.agent,
-                    short_id(&t.orca_session_id)
+                    short_id(sid)
                 )
             }
             None => "未绑定（发 `/bots` 或 `/sessions` 选择）".to_string(),
@@ -1977,12 +2006,14 @@ impl OrcaHubRuntime {
         {
             HubTarget {
                 orca_session_id: found.orca_session_id,
+                bot_id: found.bot_id,
                 label: found.label,
                 agent: found.agent,
             }
         } else {
             HubTarget {
                 orca_session_id: sid.clone(),
+                bot_id: None,
                 label: format!("Session · {}", short_id(&sid)),
                 agent: "agent".to_string(),
             }
@@ -5146,8 +5177,7 @@ fn parse_zh_or_ascii_index(s: &str) -> Option<usize> {
 
 fn start_hub_watcher(
     dir: PathBuf,
-    bundle_lock: Arc<RwLock<AgentBundle>>,
-    mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+    runtime: Arc<OrcaHubRuntime>,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -5174,10 +5204,11 @@ fn start_hub_watcher(
             match AgentBundle::load(&dir) {
                 Ok(reloaded) => {
                     if reloaded.config.agent.mode != AgentMode::OrcaHub {
-                        let _ = mode_switch_tx.send((reloaded.config.agent.mode, None));
+                        let _ = runtime.mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
-                    *bundle_lock.write().await = reloaded;
+                    owner_alert::observe(&reloaded, &runtime.api, Some(&runtime.orca_client().await), None, None);
+                    *runtime.bundle.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml in orca-hub mode");
                 }
                 Err(e) => warn!("hot-reload skipped in orca-hub (invalid config): {e}"),
@@ -5278,6 +5309,52 @@ async fn sigterm_wait() {
 mod tests {
     use super::*;
     use crate::orca::OrcaReadTool;
+
+    #[tokio::test]
+    async fn status_uses_only_selected_session_or_bot_fields_and_refreshes_them() {
+        let (f, rt, _rx) = test_support::setup().await;
+        test_support::bind(&rt, "origin", "home-master");
+        f.catalog.lock().unwrap()["bots"] = json!([
+            {"id":"old","name":"Other","model":"unrelated"},
+            {"id":"master","name":"Master","agent":"cursor","model":"bot-model"}
+        ]);
+        let status = rt.cmd_status("origin").await;
+        assert!(status.contains("Agent：`cursor`"));
+        assert!(status.contains("模型：`bot-model`（Bot 默认）"));
+        assert!(!status.contains("unrelated"));
+
+        f.catalog.lock().unwrap()["agents"] = json!([
+            {"orcaSessionId":"other","kind":"chat","agent":"other","model":"unrelated"},
+            {"orcaSessionId":"orca_session_id:home-master","kind":"chat","agent":"codex",
+             "model":"session-model","state":"working","lastAssistantMessage":"private"}
+        ]);
+        let status = rt.cmd_status("origin").await;
+        assert!(status.contains("Agent：`codex`"));
+        assert!(status.contains("模型：`session-model`"));
+        assert!(!status.contains("private"));
+        assert!(!status.contains("bot-model"));
+        f.catalog.lock().unwrap()["bots"][1] = json!({"id":"master","name":"Master"});
+        f.catalog.lock().unwrap()["agents"][1] = json!({
+            "orcaSessionId":"home-master", "kind":"chat","agent":"cursor"
+        });
+        let status = rt.cmd_status("origin").await;
+        assert!(status.contains("Agent：`cursor`"));
+        assert!(status.contains("模型：`unknown`"));
+        f.catalog.lock().unwrap()["agents"][1]["agent"] = Value::Null;
+        f.catalog.lock().unwrap()["agents"][1]["model"] = json!("https://host/?token=hidden");
+        assert!(!rt.cmd_status("origin").await.contains("hidden"));
+        assert!(rt.cmd_status("origin").await.contains("Agent：`unknown`"));
+        test_support::bind(&rt, "project", "other");
+        f.catalog.lock().unwrap()["read"] = json!({
+            "orcaSessionId":"orca_session_id:other", "kind":"chat",
+            "agent":"claude", "model":"live-model", "state":"done"
+        });
+        let status = rt.cmd_status("project").await;
+        assert!(status.contains("Agent：`claude`"));
+        assert!(status.contains("模型：`live-model`"));
+        assert!(!rt.cmd_status("origin").await.contains("live-model"));
+        assert!(!f.calls.lock().unwrap().iter().any(|(m, _)| m == "agent.send"));
+    }
 
     fn msg(role: &str, text: &str) -> OrcaReadEntry {
         OrcaReadEntry {
@@ -5399,7 +5476,7 @@ mod tests {
             label: "namo / main".into(),
             agent: "codex".into(),
             state: "idle".into(),
-            is_bot: false,
+            bot_id: None,
             snippet: None,
         }];
         assert_eq!(
@@ -6077,7 +6154,7 @@ mod tests {
                 label: "namo / fix-ui-layout".into(),
                 agent: "codex".into(),
                 state: "idle".into(),
-                is_bot: false,
+                bot_id: None,
                 snippet: None,
             },
             CachedSessionItem {
@@ -6085,7 +6162,7 @@ mod tests {
                 label: "backend / db-migration".into(),
                 agent: "codex".into(),
                 state: "idle".into(),
-                is_bot: false,
+                bot_id: None,
                 snippet: None,
             },
         ];
@@ -6949,7 +7026,7 @@ mode = "orca-hub"
             label: "namo / main".into(),
             agent: "codex".into(),
             state: "idle".into(),
-            is_bot: false,
+            bot_id: None,
             snippet: None,
         }];
         match resolve_session_choice_detailed(&sessions, "0", false) {

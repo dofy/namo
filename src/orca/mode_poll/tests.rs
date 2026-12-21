@@ -29,6 +29,7 @@ impl Case {
         let f = Fixture::new().await;
         let at = now_ms() - 5000;
         let binding = HandoffBinding {
+            configured: crate::orca::BindingConfig::Auto,
             bot_id: "old".into(),
             bot_name: "Engineer Codex".into(),
             app_id: f.api.app_id().into(),
@@ -77,6 +78,56 @@ impl Case {
 }
 
 #[tokio::test]
+async fn reload_mismatch_is_visible_in_verified_chat_and_local_status_until_resynced() {
+    use crate::orca::handle_orca_ipc_conn;
+    use std::sync::Arc;
+    use tokio::net::UnixListener;
+    use tokio::sync::RwLock;
+
+    let mut c = Case::new().await;
+    let original = c.f.config();
+    let creds = c.f.bundle.load_feishu_creds(None).unwrap();
+    *c.f.apps.lock().unwrap() = json!([{
+        "appId":creds.app_id, "botId":"old", "botName":"Engineer Codex",
+        "region":"feishu", "wsState":"connected", "ownerOpenId":"owner"
+    }]);
+    let listener = UnixListener::bind(&c.f.bundle.ipc_socket).unwrap();
+    for (selector, mismatch) in [("master", true), ("old", false)] {
+        let raw = format!("{original}\nbot_id = \"{selector}\"\n");
+        fs::write(c.f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        c.f.bundle.config = toml::from_str(&raw).unwrap();
+        let ok = c.binding.reload(&c.f.client, &c.f.bundle, &creds, false).await;
+        assert_eq!(ok, !mismatch);
+        assert_eq!(c.binding.mismatched(), mismatch);
+        assert_eq!(c.binding.bot_id, "old");
+        assert_eq!(c.f.config(), raw);
+
+        let (cli, ()) = tokio::join!(crate::doctor::daemon_status(&c.f.bundle), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_orca_ipc_conn(stream, Arc::new(RwLock::new(c.binding.clone()))).await.unwrap();
+        });
+        assert!(cli.contains("linked=Engineer Codex (old)"));
+        assert_eq!(cli.contains("binding mismatch"), mismatch);
+        assert_eq!(cli.contains("re-run with the intended bot, or restore agent.toml"), mismatch);
+        assert_eq!(cli.contains("configured=Master (master)"), mismatch);
+        assert!(!cli.contains(&creds.app_secret));
+
+        c.run(item(selector, c.at, "/status")).await;
+        c.next();
+        let history = c.f.history.lock().unwrap();
+        let text = history.sent.last().unwrap()["content"].as_str().unwrap();
+        assert!(text.contains("实际绑定：Engineer Codex (old)"));
+        assert_eq!(text.contains("配置 Bot：Master (master)"), mismatch);
+        assert_eq!(text.contains("恢复 agent.toml"), mismatch);
+        assert!(!text.contains(&creds.app_secret));
+    }
+    assert_eq!(c.f.history.lock().unwrap().sent.len(), 2);
+    assert!(c.f.calls.lock().unwrap().iter().all(|(m, _)| {
+        matches!(m.as_str(), "bots.list" | "bots.lark.state")
+    }));
+}
+
+#[tokio::test]
 async fn trusted_switch_is_persisted_once_before_the_receiving_runtime_confirms() {
     for (cmd, target) in [
         ("/mode native", AgentMode::Native),
@@ -109,6 +160,70 @@ async fn trusted_switch_is_persisted_once_before_the_receiving_runtime_confirms(
         c.next();
         assert!(c.run(msg).await.is_none());
         assert!(c.f.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_committed_direct_exits_suppress_the_matching_owner_dm() {
+    use crate::orca::owner_alert::observe;
+    for case in [
+        "committed",
+        "rolled-back",
+        "different-bot",
+        "different-baseline",
+    ] {
+        let mut c = Case::new().await;
+        *c.f.apps.lock().unwrap() = json!([{
+            "appId":c.f.api.app_id(), "botId":"old", "region":"feishu",
+            "wsState":"connected", "ownerOpenId":"owner"
+        }]);
+        let mut baseline = c.f.bundle.clone();
+        if case == "different-baseline" {
+            baseline.config.orca.bot_id = Some("unobserved".into());
+        }
+        assert!(observe(&baseline, &c.f.api, Some(&c.f.client), None, None).is_none());
+        let Some(BridgeExit::SwitchMode {
+            origin: Some(origin),
+            ..
+        }) = c.run(item("switch", c.at, "/mode native")).await
+        else {
+            panic!("verified direct exit missing");
+        };
+        let raw = c.f.config();
+        if case == "rolled-back" {
+            assert!(origin.fail().await);
+            fs::write(c.f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        }
+        let switch = origin.commit();
+        assert_eq!(switch.is_none(), case == "rolled-back");
+        if let Some(s) = &switch {
+            assert_eq!(s.sender_open_id, "owner");
+            assert_eq!(s.chat_id, "origin");
+        }
+        if case == "different-bot" {
+            fs::write(
+                c.f.bundle.dir.join("agent.toml"),
+                format!("{raw}\nbot_id = \"master\"\n"),
+            )
+            .unwrap();
+        }
+        c.f.bundle.config = toml::from_str(&c.f.config()).unwrap();
+        let dm = observe(&c.f.bundle, &c.f.api, Some(&c.f.client), None, switch);
+        if case == "committed" {
+            assert!(dm.is_none());
+            assert!(c.f.history.lock().unwrap().sent.is_empty());
+        } else {
+            dm.unwrap().await.unwrap();
+            let history = c.f.history.lock().unwrap();
+            let message = history.sent.last().unwrap();
+            assert_eq!(message["receive_id"], "owner");
+            assert!(
+                message["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no matching change record")
+            );
+        }
     }
 }
 
@@ -224,7 +339,7 @@ async fn ignores_unproven_senders_chats_edits_replies_and_non_commands() {
         c.next();
     }
     for text in [
-        "/status",
+        "/status extra",
         "/help",
         "/bots",
         "/mode native please",

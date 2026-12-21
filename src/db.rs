@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod binding;
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -28,6 +30,7 @@ pub struct SessionRecord {
     pub chat_id: String,
     pub engine: String,
     pub session_id: String,
+    pub reported_model: Option<String>,
     pub turns: i64,
     pub updated_at: String,
 }
@@ -98,12 +101,27 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite db at {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let has_model = |db: &Connection| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='reported_model')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if !has_model(&conn)? {
+            // A CLI and the daemon can open the same pre-upgrade database.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !has_model(&tx)? {
+                tx.execute("ALTER TABLE sessions ADD COLUMN reported_model TEXT", [])?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -204,7 +222,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT chat_id, engine, session_id, turns, updated_at FROM sessions WHERE chat_id = ?1",
+                "SELECT chat_id, engine, session_id, turns, updated_at, reported_model FROM sessions WHERE chat_id = ?1",
                 params![chat_id],
                 |r| {
                     Ok(SessionRecord {
@@ -213,6 +231,7 @@ impl Store {
                         session_id: r.get(2)?,
                         turns: r.get(3)?,
                         updated_at: r.get(4)?,
+                        reported_model: r.get(5)?,
                     })
                 },
             )
@@ -221,17 +240,30 @@ impl Store {
     }
 
     pub fn upsert_session(&self, chat_id: &str, engine: &str, session_id: &str) -> Result<()> {
+        self.upsert_session_model(chat_id, engine, session_id, None)
+    }
+
+    pub fn upsert_session_model(
+        &self,
+        chat_id: &str,
+        engine: &str,
+        session_id: &str,
+        reported_model: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO sessions (chat_id, engine, session_id, turns, updated_at)
-             VALUES (?1, ?2, ?3, 1, ?4)
+            "INSERT INTO sessions (chat_id, engine, session_id, turns, updated_at, reported_model)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)
              ON CONFLICT(chat_id) DO UPDATE SET
                engine = excluded.engine,
                session_id = excluded.session_id,
+               reported_model = COALESCE(excluded.reported_model, CASE
+                 WHEN sessions.engine = excluded.engine AND sessions.session_id = excluded.session_id
+                 THEN sessions.reported_model END),
                turns = sessions.turns + 1,
                updated_at = excluded.updated_at",
-            params![chat_id, engine, session_id, now],
+            params![chat_id, engine, session_id, now, reported_model],
         )?;
         Ok(())
     }
@@ -248,7 +280,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let changed = match previous {
             Some(row) => conn.execute(
-                "UPDATE sessions SET session_id = ?1, updated_at = ?2, turns = turns + 1
+                "UPDATE sessions SET session_id = ?1, updated_at = ?2, turns = turns + 1, reported_model = NULL
                  WHERE chat_id = ?3 AND engine = ?4 AND session_id = ?5 AND updated_at = ?6 AND turns = ?7",
                 params![session_id, now, chat_id, engine, row.session_id, row.updated_at, row.turns],
             )?,
@@ -708,10 +740,31 @@ CREATE TABLE IF NOT EXISTS orca_mode_origin (
     private INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS running_binding (
+    instance TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    bot_id TEXT,
+    observed_at TEXT NOT NULL,
+    audit_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS last_chat_switch (
+    instance TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    sender_open_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    before_mode TEXT NOT NULL,
+    before_bot_id TEXT,
+    after_mode TEXT NOT NULL,
+    after_bot_id TEXT,
+    consumed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     chat_id TEXT PRIMARY KEY,
     engine TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    reported_model TEXT,
     turns INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
@@ -768,6 +821,27 @@ CREATE TABLE IF NOT EXISTS spawns (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_sessions_and_keeps_reports_only_for_the_same_engine_and_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("namo.db");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE sessions (chat_id TEXT PRIMARY KEY, engine TEXT, session_id TEXT, turns INTEGER, updated_at TEXT);
+             INSERT INTO sessions VALUES ('chat','codex','one',1,'then');",
+        ).unwrap();
+        let store = Store::open(&path).unwrap();
+        let report = || store.get_session("chat").unwrap().unwrap().reported_model;
+        assert_eq!(report(), None);
+        store.upsert_session_model("chat", "codex", "one", Some("actual")).unwrap();
+        store.upsert_session("chat", "codex", "one").unwrap();
+        assert_eq!(report().as_deref(), Some("actual"));
+        store.upsert_session("chat", "codex", "two").unwrap();
+        assert_eq!(report(), None);
+        store.upsert_session_model("chat", "codex", "two", Some("new")).unwrap();
+        store.upsert_session("chat", "claude", "two").unwrap();
+        assert_eq!(report(), None);
+    }
 
     #[test]
     fn dedups_messages_and_tracks_sessions() {

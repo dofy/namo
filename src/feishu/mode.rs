@@ -3,6 +3,7 @@ use super::{AgentBundle, AgentMode, FeishuApi, InboundMessage, Store};
 use crate::config::{
     AgentConfig, replace_agent_config, set_agent_mode_in_toml, set_orca_bot_id_in_toml,
 };
+use crate::db::binding::ChatSwitch;
 use crate::orca::{
     NlModeCommand, OrcaRpcClient, mode_authorized, paired_owner, parse_nl_mode_command,
     try_attach_running,
@@ -12,7 +13,7 @@ use serde_json::Value;
 use std::{
     fs,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -32,6 +33,7 @@ struct Transition {
     bundle: AgentBundle,
     api: FeishuApi,
     departing_bot: Option<String>,
+    applied_by: OnceLock<String>,
     settled: AtomicBool,
 }
 
@@ -79,6 +81,7 @@ impl ModeOrigin {
             bundle: bundle.clone(),
             api: api.clone(),
             departing_bot,
+            applied_by: OnceLock::new(),
             settled: AtomicBool::new(false),
         }));
         self
@@ -104,10 +107,10 @@ impl ModeOrigin {
 
     /// Mark the destination ready before sending its one confirmation.
     /// A later disconnect belongs to the new runtime, not this transition.
-    pub(crate) fn commit(&self) {
-        let Some(t) = &self.transition else { return };
+    pub(crate) fn commit(&self) -> Option<ChatSwitch> {
+        let t = self.transition.as_ref()?;
         if t.settled.swap(true, Ordering::AcqRel) {
-            return;
+            return None;
         }
         if let Some(bot) = &t.departing_bot
             && Store::open(&t.bundle.db_path)
@@ -123,6 +126,18 @@ impl ModeOrigin {
         {
             tracing::warn!("failed to retire previous direct origin");
         }
+        let sender_open_id = t.applied_by.get()?.clone();
+        if fs::read_to_string(t.bundle.dir.join("agent.toml")).ok()? != t.after {
+            return None;
+        }
+        let before: AgentConfig = toml::from_str(&t.before).ok()?;
+        let after: AgentConfig = toml::from_str(&t.after).ok()?;
+        Some(ChatSwitch {
+            sender_open_id,
+            chat_id: self.chat_id.clone(),
+            before: (&before).into(),
+            after: (&after).into(),
+        })
     }
 
     /// Report exactly once, using the original app even if configuration changed.
@@ -147,12 +162,15 @@ impl ModeOrigin {
         restored
     }
 
-    pub(crate) fn apply(&self) -> Result<()> {
+    pub(crate) fn apply(&self, sender_open_id: &str) -> Result<()> {
         let t = self
             .transition
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing transition"))?;
-        replace_agent_config(&t.bundle.dir, &t.before, &t.after)
+        ensure!(!sender_open_id.trim().is_empty(), "missing verified sender");
+        replace_agent_config(&t.bundle.dir, &t.before, &t.after)?;
+        let _ = t.applied_by.set(sender_open_id.to_owned());
+        Ok(())
     }
 }
 
@@ -267,6 +285,38 @@ mod tests {
     use crate::orca::fixture::Fixture;
     use serde_json::json;
     use tokio::sync::{Mutex, RwLock, mpsc};
+
+    #[tokio::test]
+    async fn verified_native_switch_is_explained_only_when_the_receiver_commits() {
+        use crate::orca::owner_alert::observe;
+        let mut f = Fixture::new().await;
+        let raw = f.config().replace("mode = \"orca\"", "mode = \"native\"");
+        fs::write(f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        f.bundle.config = toml::from_str(&raw).unwrap();
+        *f.apps.lock().unwrap() = json!([{
+            "appId":f.api.app_id(), "region":"feishu", "ownerOpenId":"owner", "botId":"master"
+        }]);
+        assert!(observe(&f.bundle, &f.api, Some(&f.client), None, None).is_none());
+        let msg = InboundMessage {
+            message_id: "om_switch".into(),
+            chat_id: "origin".into(),
+            chat_type: "p2p".into(),
+            sender_open_id: "owner".into(),
+            text: "/mode orca-hub".into(),
+            attachments: vec![],
+            mentions_bot: false,
+        };
+        let before = authorized_snapshot(&msg, &f.bundle, &f.api, &[], Some(&f.client))
+            .await
+            .unwrap();
+        let origin = prepare(&msg, &f.api, &f.bundle, before, AgentMode::OrcaHub, None).unwrap();
+        origin.apply(&msg.sender_open_id).unwrap();
+        f.bundle.config = toml::from_str(&f.config()).unwrap();
+        origin.verify(&f.bundle, None).unwrap();
+        let switch = origin.commit().unwrap();
+        assert!(observe(&f.bundle, &f.api, Some(&f.client), None, Some(switch)).is_none());
+        assert!(f.history.lock().unwrap().sent.is_empty());
+    }
 
     #[tokio::test]
     async fn native_exit_requires_app_owner_or_explicit_user_and_no_pre_ack() {

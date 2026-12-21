@@ -14,7 +14,7 @@ use crate::feishu::FeishuRuntime;
 use crate::feishu::ModeOrigin;
 use crate::feishu::api::FeishuApi;
 use crate::feishu::ws::start_ws_loop;
-use crate::orca::{BridgeExit, run_orca_bridge};
+use crate::orca::{BridgeExit, owner_alert, run_orca_bridge};
 use crate::orca_hub::{HubExit, run_orca_hub};
 use crate::triggers::run_trigger_poller;
 
@@ -48,9 +48,11 @@ pub async fn run_up(
 ) -> Result<()> {
     let mut pending: Option<ModeOrigin> = None;
     let mut hub_change = None;
+    let mut departing_owner = None;
     loop {
         let origin = pending.take();
         let change = hub_change.take();
+        let owner = departing_owner.take();
         // Configuration load is part of startup too. On any failure use the
         // originating API and snapshots, never credentials from a later edit.
         let run: Result<_> = async {
@@ -68,14 +70,18 @@ pub async fn run_up(
                 )
                 .await?
                 {
-                    BridgeExit::Shutdown => None,
-                    BridgeExit::SwitchMode { origin, .. } => Some((origin, None)),
+                    (BridgeExit::Shutdown, _) => None,
+                    (BridgeExit::SwitchMode { origin, .. }, paired) => {
+                        departing_owner = paired;
+                        Some((origin, None))
+                    }
                 },
                 AgentMode::OrcaHub => match run_orca_hub(
                     agent_dir,
                     creds_override,
                     extra_allow_users.clone(),
                     origin.as_ref(),
+                    owner,
                 )
                 .await?
                 {
@@ -89,6 +95,7 @@ pub async fn run_up(
                     creds_override,
                     extra_allow_users.clone(),
                     origin.as_ref(),
+                    owner,
                 )
                 .await?
                 {
@@ -152,6 +159,7 @@ async fn run_native_up(
     creds_override: Option<&Path>,
     extra_allow_users: Vec<String>,
     switched_notify_chat: Option<&ModeOrigin>,
+    owner: Option<owner_alert::DepartingOwner>,
 ) -> Result<NativeExit> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
@@ -213,8 +221,11 @@ async fn run_native_up(
         return Err(err);
     }
 
+    let switch = switched_notify_chat.and_then(ModeOrigin::commit);
+    owner_alert::observe(&*bundle_lock.read().await, &api, None, owner, switch);
+
     // 1. Hot-reload watcher for agent.toml & agent.md (also detects live switch to mode=orca)
-    let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx);
+    let _watcher = start_hot_reload_watcher(watch_dir, bundle_lock.clone(), mode_switch_tx, api.clone());
 
     // 2. Unix domain socket IPC server (`namo ask`, `namo inbox --release`)
     let rt_ipc = runtime.clone();
@@ -230,7 +241,6 @@ async fn run_native_up(
     let trigger_task = tokio::spawn(run_trigger_poller(store.clone(), runtime.clone()));
 
     if let Some(origin) = switched_notify_chat {
-        origin.commit();
         let cid = &origin.chat_id;
         let notice = format!(
             "✅ 已切回 `native` 模式（当前引擎：`{initial_engine}`），Namo 原生卡片与记忆已接管。"
@@ -297,6 +307,7 @@ fn start_hot_reload_watcher(
     dir: std::path::PathBuf,
     bundle_lock: Arc<RwLock<AgentBundle>>,
     mode_switch_tx: mpsc::UnboundedSender<(AgentMode, Option<ModeOrigin>)>,
+    api: FeishuApi,
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -327,6 +338,7 @@ fn start_hot_reload_watcher(
                         let _ = mode_switch_tx.send((reloaded.config.agent.mode, None));
                         break;
                     }
+                    owner_alert::observe(&reloaded, &api, None, None, None);
                     *bundle_lock.write().await = reloaded;
                     info!(dir = %dir.display(), "hot-reloaded agent.toml / agent.md");
                 }

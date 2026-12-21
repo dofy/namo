@@ -35,11 +35,12 @@ launch = "serve"       # 没有运行中的 Orca 时：serve | desktop | none
 | `/bot <名称\|编号>` | 「切到 PM」「找 Engineer 聊」 | 在 Bot 的 Home Chat 中与它对话。 |
 | `/new <项目名\|编号> [agent]` | 「在 namo 新建会话」 | 在项目中新建 chat 会话并进入。 |
 | `/history [条数]`、`/h` | 「看看最近记录」 | 查看最近消息（默认 8 条，最多 30 条）。 |
-| `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态与当前目标。 |
+| `/status` | 「当前在哪个会话」 | 查看模式、Orca 状态、当前会话或 Bot 的 Agent 和模型。未提供的字段显示 `unknown`，Bot 默认模型会单独标注。 |
 | `/mode …` | 「切回原生模式」 | 切换模式，见[切换模式](./#switch-modes)。 |
 
 ## 使用提示
 
+- 经核验的 `/mode orca` 继承当前聊天的 Bot 后只发回执，不另发私信。聊天切换以外的模式或配置 Bot 变更会[私信提醒已配对机主](./#owner-alerts)。`/bot` 和 `/use` 只切换当前聊天的目标。
 - **编号从 1 开始。** `/bot 2`、`/use 2` 和 `/new 2` 分别使用 `/bots`、`/sessions` 和 `/projects` 的编号。「切到 2」按本聊天最近列出的 Bot 或会话选择，保留筛选条件。编号为 0、越界或列表为空时，Hub 只回复一条提示，不切换、不转发。
 - **按名称选择 Bot。** 如果「切到 Engineer」匹配到多个 Bot，Hub 会为每个候选给出可直接发送的命令，例如 `/bot Engineer Freefall`、`/bot Engineer AGY`。重名时使用 Bot ID，不给候选单独编号。
 - **一句话切换并发问。** 「切到 PM，帮我看下进度」会先切到该 Bot，再把问题发过去。

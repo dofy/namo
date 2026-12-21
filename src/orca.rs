@@ -25,7 +25,10 @@ use crate::feishu::api::FeishuApi;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod mode_poll;
+pub(crate) mod owner_alert;
 mod receipt;
+mod status;
+use status::BindingConfig;
 pub(crate) use mode_poll::{authorized as mode_authorized, send_notice as send_mode_notice};
 
 const RUNTIME_METADATA_FILE: &str = "orca-runtime.json";
@@ -148,6 +151,9 @@ pub fn parse_feishu_mode_command(raw: &str) -> Option<FeishuModeCommand> {
     let cleaned = strip_leading_feishu_mentions(candidate);
     let mut parts = cleaned.split_whitespace();
     let verb = parts.next()?;
+    if verb.eq_ignore_ascii_case("/status") && parts.next().is_none() {
+        return Some(FeishuModeCommand::Status);
+    }
     if verb.eq_ignore_ascii_case("/bot") {
         let selector = parts.collect::<Vec<_>>().join(" ");
         return direct_selector(&selector).then_some(FeishuModeCommand::HubOnly);
@@ -1109,6 +1115,7 @@ pub struct HandoffBinding {
     pub ws_state: String,
     pub pairing_code: Option<String>,
     pub status: String,
+    configured: BindingConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1118,10 +1125,17 @@ pub struct OrcaBotSummary {
     pub name: String,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default, deserialize_with = "model_name")]
+    pub model: Option<String>,
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
     pub lark_apps: Vec<OrcaBotLarkLink>,
+}
+
+fn model_name<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(de)?;
+    Ok(value.as_str().and_then(crate::engine::status_name).map(String::from))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1420,6 +1434,8 @@ pub struct OrcaAgentRow {
     pub kind: String,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default, deserialize_with = "model_name")]
+    pub model: Option<String>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -1490,6 +1506,8 @@ pub struct OrcaAgentReadResult {
     pub kind: String,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default, deserialize_with = "model_name")]
+    pub model: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -1912,9 +1930,6 @@ pub(crate) async fn sync_target(
     change: Option<&crate::orca_hub::HandoffChange>,
 ) -> Result<HandoffBinding> {
     let app_id = creds.app_id.trim();
-    let app_secret = creds.app_secret.trim();
-    let region = bundle.feishu_region();
-
     let (bot_id, bot_name) = if let Some(change) = change {
         // A deleted or paused target must not fall through to fuzzy matching or creation.
         let (enabled, bots) = fetch_orca_bots(client).await?;
@@ -1927,6 +1942,21 @@ pub(crate) async fn sync_target(
     } else {
         resolve_or_create_orca_bot(client, bundle, app_id).await?
     };
+    sync_resolved_bot(client, bundle, creds, force_reconnect, bot_id, bot_name).await
+}
+
+async fn sync_resolved_bot(
+    client: &OrcaRpcClient,
+    bundle: &AgentBundle,
+    creds: &FeishuCredentials,
+    force_reconnect: bool,
+    bot_id: String,
+    bot_name: String,
+) -> Result<HandoffBinding> {
+    let app_id = creds.app_id.trim();
+    let app_secret = creds.app_secret.trim();
+    let region = bundle.feishu_region();
+    let configured = BindingConfig::from_bundle(bundle);
     let apps = fetch_orca_lark_apps(client).await?;
 
     if let Some(existing) = apps.iter().find(|a| a.app_id == app_id) {
@@ -1943,6 +1973,7 @@ pub(crate) async fn sync_target(
             && existing.pairing_code.is_none()
         {
             return Ok(HandoffBinding {
+                configured,
                 bot_id,
                 bot_name,
                 app_id: app_id.to_string(),
@@ -2013,6 +2044,7 @@ pub(crate) async fn sync_target(
         .map(String::from);
 
     Ok(HandoffBinding {
+        configured,
         bot_id,
         bot_name,
         app_id: app_id.to_string(),
@@ -2105,7 +2137,7 @@ pub async fn run_orca_bridge(
     origin: Option<&ModeOrigin>,
     extra_allow_users: &[String],
     change: Option<&crate::orca_hub::HandoffChange>,
-) -> Result<BridgeExit> {
+) -> Result<(BridgeExit, Option<owner_alert::DepartingOwner>)> {
     let initial = AgentBundle::load(agent_dir)?;
     let creds = initial.load_feishu_creds(creds_override)?;
     let creds_path = initial.feishu_creds_path(creds_override)?;
@@ -2141,13 +2173,13 @@ pub async fn run_orca_bridge(
     log_handoff_binding(&binding);
     let mut mode_poll = mode_poll::ModePoll::open(&initial, &binding, origin);
     let mut recovery = mode_poll::Recovery::default();
+    let switch = origin.and_then(ModeOrigin::commit);
+    owner_alert::observe(&initial, &feishu_api, Some(&managed.client), None, switch);
     let mut receipt = if let Some(origin) = origin {
-        origin.commit();
         receipt::Receipt::start(origin, &initial, &feishu_api, &binding, creds_override)
     } else {
         receipt::Receipt::default()
     };
-
     let state = Arc::new(RwLock::new(binding.clone()));
     let ipc_sock_c = ipc_socket.clone();
     let ipc_state = state.clone();
@@ -2216,18 +2248,32 @@ pub async fn run_orca_bridge(
                                 }
                                 receipt.replace();
                                 pending_sync = None;
-                                if new_creds.app_id != current_creds.app_id
+                                let previous = binding.clone();
+                                let synced = binding.reload(
+                                    &managed.client, &reloaded, &new_creds, creds_changed,
+                                ).await;
+                                *state.write().await = binding.clone();
+                                if !synced {
+                                    // Keep the old connector, credentials and poll origin. Still
+                                    // honor access revocations and the new on-disk bot selector.
+                                    current_bundle.config.access = reloaded.config.access;
+                                    current_bundle.config.orca.bot_id = reloaded.config.orca.bot_id;
+                                    owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None, None);
+                                    continue;
+                                }
+                                if binding.app_id != previous.app_id
                                     && current_bundle.config.orca.disconnect_on_stop
                                 {
                                     let _ = disconnect_feishu_handoff(
                                         &managed.client,
-                                        &binding.bot_id,
-                                        &binding.app_id,
+                                        &previous.bot_id,
+                                        &previous.app_id,
                                     )
                                     .await;
                                 }
-                                if (new_creds.app_id != current_creds.app_id
-                                    || reloaded.feishu_region() != current_bundle.feishu_region()
+                                if (binding.app_id != previous.app_id
+                                    || binding.bot_id != previous.bot_id
+                                    || binding.region != previous.region
                                     || reloaded.db_path != current_bundle.db_path)
                                     && let Some(poll) = mode_poll.take()
                                 {
@@ -2237,22 +2283,9 @@ pub async fn run_orca_bridge(
                                 current_bundle = reloaded;
                                 current_creds = new_creds;
                                 health_secs = current_bundle.config.orca.poll_interval_secs.max(3);
-                                match sync_feishu_handoff(
-                                    &managed.client,
-                                    &current_bundle,
-                                    &current_creds,
-                                    creds_changed,
-                                )
-                                .await
-                                {
-                                    Ok(updated) => {
-                                        last_ws_state = updated.ws_state.clone();
-                                        binding = updated.clone();
-                                        *state.write().await = updated;
-                                        log_handoff_binding(&binding);
-                                    }
-                                    Err(e) => warn!("failed to re-sync Feishu handoff after reload: {e}"),
-                                }
+                                last_ws_state = binding.ws_state.clone();
+                                log_handoff_binding(&binding);
+                                owner_alert::observe(&current_bundle, &current_api, Some(&managed.client), None, None);
                             }
                             Err(e) => warn!("hot-reload skipped (invalid Feishu credentials): {e}"),
                         }
@@ -2281,6 +2314,10 @@ pub async fn run_orca_bridge(
                         );
                         last_ws_state = app.ws_state.clone();
                         binding.ws_state = app.ws_state.clone();
+                        *state.write().await = binding.clone();
+                    }
+                    if let Some(name) = &app.bot_name && name != &binding.bot_name {
+                        binding.bot_name.clone_from(name);
                         *state.write().await = binding.clone();
                     }
                     if app.ws_state == "connected" && app.pairing_code.is_none()
@@ -2345,7 +2382,7 @@ pub async fn run_orca_bridge(
                     match ensure_orca_runtime(&current_bundle.config.orca).await {
                         Ok(next) => {
                             managed = next;
-                            if let Ok(updated) = sync_feishu_handoff(
+                            if !binding.mismatched() && let Ok(updated) = sync_feishu_handoff(
                                 &managed.client,
                                 &current_bundle,
                                 &current_creds,
@@ -2382,7 +2419,7 @@ pub async fn run_orca_bridge(
                     receipt.replace();
                     pending_sync = None;
                     managed.client = reattached;
-                    if let Ok(updated) = sync_feishu_handoff(
+                    if !binding.mismatched() && let Ok(updated) = sync_feishu_handoff(
                         &managed.client,
                         &current_bundle,
                         &current_creds,
@@ -2403,6 +2440,11 @@ pub async fn run_orca_bridge(
         .finish(matches!(exit_reason, BridgeExit::Shutdown))
         .await;
     ipc_task.abort();
+    let owner = if matches!(exit_reason, BridgeExit::SwitchMode { .. }) {
+        owner_alert::before_disconnect(&managed.client, &current_bundle, &binding).await
+    } else {
+        None
+    };
     let result = mode_poll::finish(
         &managed.client,
         &binding,
@@ -2413,7 +2455,7 @@ pub async fn run_orca_bridge(
     .await;
     managed.stop_managed_child().await;
     let _ = fs::remove_file(&ipc_socket);
-    result
+    result.map(|exit| (exit, owner))
 }
 
 fn log_handoff_binding(b: &HandoffBinding) {
@@ -2510,7 +2552,7 @@ async fn handle_orca_ipc_conn(
             let b = state.read().await;
             IpcResponse {
                 ok: true,
-                message: format!("pong (orca mode; bot={}, ws={})", b.bot_name, b.ws_state),
+                message: b.cli_status(),
             }
         }
         IpcRequest::Ask { .. } | IpcRequest::ReleaseQuarantine { .. } => IpcResponse {
@@ -2907,6 +2949,7 @@ user_data_path = "{}"
             id: "bot_only".into(),
             name: "Engineer".into(),
             agent: Some("codex".into()),
+            model: None,
             paused: false,
             lark_apps: vec![],
         }];
@@ -2923,6 +2966,7 @@ user_data_path = "{}"
                 id: "bot_pm".into(),
                 name: "PM".into(),
                 agent: Some("claude".into()),
+                model: None,
                 paused: false,
                 lark_apps: vec![],
             },
@@ -2930,6 +2974,7 @@ user_data_path = "{}"
                 id: "bot_eng".into(),
                 name: "Engineer".into(),
                 agent: Some("codex".into()),
+                model: None,
                 paused: false,
                 lark_apps: vec![],
             },
@@ -3130,6 +3175,7 @@ user_data_path = "{}"
                 id: "bot_master".into(),
                 name: "Master".into(),
                 agent: Some("claude".into()),
+                model: None,
                 paused: false,
                 lark_apps: vec![],
             },
@@ -3137,6 +3183,7 @@ user_data_path = "{}"
                 id: "bot_codex".into(),
                 name: "Engineer Codex".into(),
                 agent: Some("codex".into()),
+                model: None,
                 paused: false,
                 lark_apps: vec![],
             },
@@ -3144,6 +3191,7 @@ user_data_path = "{}"
                 id: "bot_agy".into(),
                 name: "Engineer AGY".into(),
                 agent: Some("agy".into()),
+                model: None,
                 paused: false,
                 lark_apps: vec![],
             },

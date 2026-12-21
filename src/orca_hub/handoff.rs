@@ -87,10 +87,6 @@ impl HandoffChange {
         })
     }
 
-    fn apply(&self, dir: &Path) -> Result<()> {
-        crate::config::replace_agent_config(dir, &self.before, &self.after)
-    }
-
     pub(crate) fn verify(&self, dir: &Path, app: &str) -> Result<()> {
         ensure!(
             self.app_id == app && fs::read_to_string(dir.join("agent.toml"))? == self.after,
@@ -202,7 +198,7 @@ impl OrcaHubRuntime {
             change.after.clone(),
             None,
         );
-        change.apply(&bundle.dir).map_err(|_| FAILED)?;
+        origin.apply(&msg.sender_open_id).map_err(|_| FAILED)?;
         if self
             .mode_switch_tx
             .send((AgentMode::Orca, Some(origin.clone())))

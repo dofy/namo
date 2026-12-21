@@ -391,7 +391,7 @@ impl FeishuRuntime {
                     if pending.is_some() || self.is_shutting_down() {
                         return Ok(());
                     }
-                    if tx.is_closed() || origin.apply().is_err() {
+                    if tx.is_closed() || origin.apply(&msg.sender_open_id).is_err() {
                         drop(pending);
                         self.send_plain_reply(&msg, "切换失败，无法保存模式。")
                             .await?;
@@ -520,6 +520,7 @@ impl FeishuRuntime {
         let mut dirty_struct = false;
         let mut last_width_mode = card::resolve_width_mode(&card_cfg, &render_state);
         let mut interrupted_by_shutdown = false;
+        let mut reported = None;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -542,9 +543,10 @@ impl FeishuRuntime {
             };
             render_state.elapsed_ms = started.elapsed().as_millis() as u64;
             match ev {
-                StreamEvent::Init { model, .. } => {
-                    if model.is_some() {
-                        render_state.model_name = model;
+                StreamEvent::Init { session_id, model } => {
+                    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+                        render_state.model_name = Some(model.clone());
+                        reported = Some((session_id, model));
                         dirty_struct = true;
                     }
                 }
@@ -632,9 +634,13 @@ impl FeishuRuntime {
                 render_state.elapsed_ms = summary.duration_ms;
                 render_state.tokens = summary.tokens;
                 if let Some(sid) = &summary.session_id {
-                    let _ = self
-                        .store
-                        .upsert_session(&msg.chat_id, &resolved_engine.name, sid);
+                    let model = reported
+                        .as_ref()
+                        .filter(|(init_sid, _)| init_sid.as_ref().is_none_or(|s| s == sid))
+                        .map(|(_, model)| model.as_str());
+                    let _ = self.store.upsert_session_model(
+                        &msg.chat_id, &resolved_engine.name, sid, model,
+                    );
                 }
                 let _ = self.store.record_message(
                     &format!("out_{}", uuid::Uuid::new_v4()),
@@ -765,7 +771,16 @@ impl FeishuRuntime {
                     .get(chat_id)
                     .cloned()
                     .unwrap_or_else(|| bundle.config.agent.engine.clone());
-                let sess = self.store.get_session(chat_id).ok().flatten();
+                let providers = load_providers().unwrap_or_default();
+                let resolved = engine::resolve_engine(&eng, &providers).ok();
+                let eng = resolved.as_ref().map_or(eng.as_str(), |r| &r.name);
+                let sess = self.store.get_session(chat_id).ok().flatten().filter(|s| s.engine == eng);
+                let model = engine::model_status(
+                    self.model_overrides.lock().await.get(chat_id).map(String::as_str),
+                    bundle.config.agent.model.as_deref(),
+                    resolved.as_ref().and_then(|r| r.model.as_deref()),
+                    sess.as_ref().and_then(|s| s.reported_model.as_deref()),
+                );
                 let card = bundle
                     .config
                     .feishu
@@ -779,7 +794,7 @@ impl FeishuRuntime {
                     .unwrap_or_else(|| "plain".into());
                 let turns = sess.as_ref().map(|s| s.turns).unwrap_or(0);
                 ok(format!(
-                    "**{} 运行状态**\n- 模式：`native`（`/mode orca-hub` 或说「切到 orca-hub」进控制台，`/mode orca` 切 Orca 原生）\n- 引擎：`{}`\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
+                    "**{} 运行状态**\n- 模式：`native`（`/mode orca-hub` 或说「切到 orca-hub」进控制台，`/mode orca` 切 Orca 原生）\n- 引擎：`{}`\n- 模型：{model}\n- 当前会话轮数：`{}`\n- 卡片配置：`{}`\n- 工作目录：`{}`",
                     bundle.config.agent.display_name,
                     eng,
                     turns,
@@ -1666,6 +1681,48 @@ mod tests {
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn native_status_respects_chat_overrides_reports_and_reset() {
+        let mut f = crate::orca::fixture::Fixture::new().await;
+        f.bundle.config.agent.mode = AgentMode::Native;
+        f.bundle.config.agent.engine = "claude-code".into();
+        f.bundle.config.agent.model = Some("configured".into());
+        let rt = FeishuRuntime::new(
+            Arc::new(RwLock::new(f.bundle.clone())),
+            Store::open(&f.bundle.db_path).unwrap(),
+            f.api.clone(),
+            vec![],
+            1,
+        );
+        let status = async |chat| {
+            let Some(SlashAction::ReplyOnly(text)) = rt.maybe_handle_slash_command(chat, "/status").await else {
+                panic!("missing /status reply");
+            };
+            assert!(!text.contains("sec_super_secret_value"));
+            text
+        };
+        assert!(status("a").await.contains("configured (config)"));
+        rt.maybe_handle_slash_command("a", "/engine codex").await;
+        rt.maybe_handle_slash_command("a", "/model requested").await;
+        assert!(status("a").await.contains("requested (override)"));
+        rt.store.upsert_session_model("a", "codex", "sid", Some("actual")).unwrap();
+        let text = status("a").await;
+        assert!(text.contains("引擎：`codex`"));
+        assert!(text.contains("actual (reported by engine) · requested (override)"));
+        assert!(!status("b").await.contains("actual"));
+        rt.maybe_handle_slash_command("a", "/model default").await;
+        assert!(status("a").await.contains("actual (reported by engine) · configured (config)"));
+        rt.maybe_handle_slash_command("a", "/reset").await;
+        assert!(!status("a").await.contains("actual"));
+        rt.bundle.write().await.config.agent.model = None;
+        assert!(status("a").await.contains("unknown (engine default)"));
+        assert_eq!(engine::model_status(None, None, Some("base"), None), "base (engine default)");
+        assert_eq!(
+            engine::model_status(None, None, Some("base"), Some("base")),
+            "base (reported by engine, engine default)"
+        );
+    }
 
     #[test]
     fn control_text_allows_delivery_updates_but_not_late_or_unverifiable_edits() {

@@ -45,6 +45,7 @@ const APPROVABLE: &[&str] = &[
 const UNGUARDED: &[&str] = &[
     "",
     "mode",
+    "status",
     "doctor",
     "version",
     "service status",
@@ -82,6 +83,55 @@ const UNGUARDED: &[&str] = &[
     "pr id",
     "rm id",
 ];
+
+#[tokio::test]
+async fn owner_terminal_mode_audit_matches_the_resolved_bot_binding() {
+    use crate::orca::{fixture::Fixture, owner_alert::observe};
+    let mut f = Fixture::new().await;
+    let home = f.bundle.dir.clone();
+    f.bundle.db_path = home
+        .join("instances")
+        .join(&f.bundle.config.agent.id)
+        .join("namo.db");
+    *f.apps.lock().unwrap() = json!([{
+        "appId":f.api.app_id(), "region":"feishu", "botId":"master-id",
+        "wsState":"connected", "ownerOpenId":"owner"
+    }]);
+    *f.catalog.lock().unwrap() = json!({
+        "botsEnabled":true, "bots":[{"id":"master-id","name":"Master"}]
+    });
+    assert!(observe(&f.bundle, &f.api, Some(&f.client), None, None).is_none());
+
+    let args = parse(&[
+        "mode",
+        "orca",
+        "--bot",
+        "Master",
+        "--dir",
+        home.to_str().unwrap(),
+    ]);
+    Guard::detect(Some(home.to_owned()), true, true, |_| false)
+        .check(&args)
+        .unwrap();
+    let parent: String = Connection::open(&f.bundle.db_path).unwrap().query_row(
+        "SELECT parent_process FROM cli_audit WHERE command='mode' AND result='allowed'
+         AND json_extract(arguments, '$.target')='orca' AND json_extract(arguments, '$.bot')='Master'",
+        [], |row| row.get(0),
+    ).unwrap();
+
+    f.bundle.config.orca.bot_id = Some("master-id".into());
+    observe(&f.bundle, &f.api, Some(&f.client), None, None)
+        .unwrap()
+        .await
+        .unwrap();
+    let history = f.history.lock().unwrap();
+    assert_eq!(history.sent.len(), 1);
+    let content: Value =
+        serde_json::from_str(history.sent[0]["content"].as_str().unwrap()).unwrap();
+    let dm = content["text"].as_str().unwrap();
+    assert!(dm.contains(&format!("namo mode，父进程：{parent}")));
+    assert!(!dm.contains("--bot") && !dm.contains("--dir") && !dm.contains(home.to_str().unwrap()));
+}
 
 #[test]
 fn new_subcommands_require_an_explicit_policy_review() {

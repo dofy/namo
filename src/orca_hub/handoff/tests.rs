@@ -1,5 +1,5 @@
 use super::*;
-use crate::orca::{fixture::Fixture, sync_target};
+use crate::orca::{fixture::Fixture, owner_alert::observe, sync_target};
 use crate::orca_hub::format_hub_help;
 use crate::orca_hub::test_support::{bind, msg, setup};
 use serde_json::json;
@@ -76,6 +76,62 @@ async fn real_hub_entry_checks_sender_and_inherits_only_this_chats_live_bot_once
         f.history.lock().unwrap().sent.is_empty(),
         "no extra pending receipt"
     );
+}
+
+#[tokio::test]
+async fn hub_switch_consumes_only_the_matching_inherited_bot_change() {
+    let (mut f, rt, mut rx) = setup().await;
+    bind(&rt, "origin", "home-master");
+    *f.apps.lock().unwrap() = json!([{
+        "appId":f.api.app_id(), "region":"feishu", "botId":"master",
+        "wsState":"connected", "ownerOpenId":"owner"
+    }]);
+    assert!(observe(&f.bundle, &f.api, Some(&f.client), None, None).is_none());
+    let before = f.config();
+    rt.process_authorized_message(msg("origin", "/mode orca"))
+        .await
+        .unwrap();
+    let origin = rx.try_recv().unwrap().1.unwrap();
+    let after = f.config();
+    f.bundle.config = toml::from_str(&after).unwrap();
+    origin.verify(&f.bundle, None).unwrap();
+    let switch = origin.commit().unwrap();
+    assert!(observe(&f.bundle, &f.api, Some(&f.client), None, Some(switch)).is_none());
+    assert!(origin.commit().is_none());
+    assert!(f.history.lock().unwrap().sent.is_empty());
+    let db = rusqlite::Connection::open(&f.bundle.db_path).unwrap();
+    let matched: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM last_chat_switch WHERE instance=?1
+         AND source='feishu' AND sender_open_id='owner' AND chat_id='origin'
+         AND before_mode='orca-hub' AND before_bot_id='old'
+         AND after_mode='orca' AND after_bot_id='master' AND consumed_at IS NOT NULL)",
+            [&f.bundle.config.agent.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(matched);
+
+    // Repeating even the exact same transition by hand must still alert.
+    for raw in [before, after] {
+        fs::write(f.bundle.dir.join("agent.toml"), &raw).unwrap();
+        f.bundle.config = toml::from_str(&raw).unwrap();
+        observe(&f.bundle, &f.api, Some(&f.client), None, None)
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let history = f.history.lock().unwrap();
+    assert_eq!(history.sent.len(), 2);
+    for dm in &history.sent {
+        assert_eq!(dm["receive_id"], "owner");
+        assert!(
+            dm["content"]
+                .as_str()
+                .unwrap()
+                .contains("no matching change record")
+        );
+    }
 }
 
 #[tokio::test]
@@ -272,24 +328,37 @@ async fn conflicts_and_disappearing_bots_do_not_rebind_or_create() {
     assert_eq!(f.config(), old);
 }
 
-#[test]
-fn failed_write_and_rollback_do_not_clobber_later_edits() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agent.toml");
-    let before = "[agent]\nid = \"test\"\nmode = \"orca-hub\"\n";
-    let change = HandoffChange::prepare(before.into(), "app", "master".into()).unwrap();
+#[tokio::test]
+async fn failed_write_and_rollback_do_not_clobber_later_edits() {
+    let (f, _rt, _rx) = setup().await;
+    let dir = &f.bundle.dir;
+    let path = dir.join("agent.toml");
+    let file_count = fs::read_dir(dir).unwrap().count();
+    let before = f.config();
+    let change = HandoffChange::prepare(before.clone(), "app", "master".into()).unwrap();
+    let stage = || {
+        ModeOrigin::new("origin".into(), true).staged(
+            &f.api,
+            &f.bundle,
+            change.before.clone(),
+            change.after.clone(),
+            None,
+        )
+    };
     let edited = format!("{before}# external edit\n");
     fs::write(&path, &edited).unwrap();
-    assert!(change.apply(dir.path()).is_err());
+    let failed = stage();
+    assert!(failed.apply("owner").is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     fs::write(&path, before).unwrap();
-    change.apply(dir.path()).unwrap();
-    assert!(change.verify(dir.path(), "other").is_err());
+    stage().apply("owner").unwrap();
+    assert!(failed.commit().is_none());
+    assert!(change.verify(dir, "other").is_err());
     let later = format!("{}# concurrent edit\n", change.after);
     fs::write(&path, &later).unwrap();
-    assert!(change.rollback(dir.path()).is_err());
+    assert!(change.rollback(dir).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), later);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), file_count);
     let help = format_hub_help();
     assert!(
         help.contains("整个应用") && help.contains("模型回复") && help.contains("一次 Namo 回执")
@@ -375,7 +444,7 @@ async fn hub_native_compare_and_replace_preserves_a_concurrent_edit() {
     .unwrap();
     let edited = format!("{before}# external update\n");
     fs::write(f.bundle.dir.join("agent.toml"), &edited).unwrap();
-    assert!(change.apply().is_err());
+    assert!(change.apply(&message.sender_open_id).is_err());
     assert_eq!(f.config(), edited);
     assert!(rx.try_recv().is_err());
 }

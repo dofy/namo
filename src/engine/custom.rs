@@ -86,7 +86,7 @@ async fn run_http_request(
 
     let _ = tx.send(StreamEvent::Init {
         session_id: req.session_id.clone(),
-        model: Some(model.clone()),
+        model: None,
     });
 
     let client = build_http_client(url);
