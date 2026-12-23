@@ -133,10 +133,13 @@ pub(crate) async fn start_receiver(
     events: mpsc::UnboundedSender<serde_json::Value>,
     origin: Option<&ModeOrigin>,
     identity: impl Future<Output = ()>,
+    config_review: Option<std::sync::Arc<crate::feishu::config_review::ConfigReview>>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(origin) = origin else {
         identity.await;
-        return start_ws_loop(api_host, creds, events, None).await.map(Some);
+        return start_ws_loop(api_host, creds, events, None, config_review)
+            .await
+            .map(Some);
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     tokio::select! {
@@ -147,7 +150,7 @@ pub(crate) async fn start_receiver(
             tokio::time::timeout_at(deadline, identity)
                 .await
                 .context("Feishu identity lookup exceeded transition deadline")?;
-            start_ws_loop(api_host, creds, events, Some(deadline)).await
+            start_ws_loop(api_host, creds, events, Some(deadline), config_review).await
         } => return result.map(Some),
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), origin.fail()).await;
@@ -188,6 +191,7 @@ async fn run_native_up(
         mpsc::unbounded_channel::<(AgentMode, Option<ModeOrigin>)>();
     let pending_mode_origin: Arc<Mutex<Option<ModeOrigin>>> = Arc::new(Mutex::new(None));
 
+    let config_review = crate::feishu::config_review::from_bundle(&initial);
     let bundle_lock = Arc::new(RwLock::new(initial));
     let api = FeishuApi::new(api_host.clone(), creds.clone());
     let runtime = Arc::new(
@@ -207,6 +211,7 @@ async fn run_native_up(
         ev_tx,
         switched_notify_chat,
         runtime.init_bot_identity(),
+        config_review,
     )
     .await?
     else {

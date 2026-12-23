@@ -223,6 +223,7 @@ pub async fn run_orca_hub(
     let pending_mode_origin: Arc<Mutex<Option<handoff::Pending>>> = Arc::new(Mutex::new(None));
     let (shutdown_tx, _) = watch::channel(false);
 
+    let config_review = crate::feishu::config_review::from_bundle(&initial);
     let bundle_lock = Arc::new(RwLock::new(initial));
     let orca_lock = Arc::new(RwLock::new(managed.client.clone()));
     let api = FeishuApi::new(api_host.clone(), creds.clone());
@@ -251,6 +252,7 @@ pub async fn run_orca_hub(
         ev_tx,
         switched_notify_chat,
         runtime.init_bot_identity(),
+        config_review,
     )
     .await
     {

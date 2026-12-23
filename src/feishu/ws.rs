@@ -4,6 +4,7 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -13,6 +14,7 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::config::FeishuCredentials;
+use crate::feishu::config_review::{self, ConfigReview};
 
 const FRAME_CONTROL: i32 = 0;
 const FRAME_DATA: i32 = 1;
@@ -116,6 +118,7 @@ pub async fn start_ws_loop(
     creds: FeishuCredentials,
     event_tx: mpsc::UnboundedSender<Value>,
     deadline: Option<Instant>,
+    config_review: Option<Arc<ConfigReview>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -133,7 +136,7 @@ pub async fn start_ws_loop(
     Ok(tokio::spawn(async move {
         tokio::select! {
             _ = event_tx.closed() => {}
-            _ = run_ws_loop(http, api_host, creds, &event_tx, first) => {}
+            _ = run_ws_loop(http, api_host, creds, &event_tx, first, config_review) => {}
         }
     }))
 }
@@ -165,6 +168,7 @@ async fn run_ws_loop(
     creds: FeishuCredentials,
     event_tx: &mpsc::UnboundedSender<Value>,
     mut first: Option<Connection>,
+    config_review: Option<Arc<ConfigReview>>,
 ) {
     let mut backoff_secs = 2u64;
     loop {
@@ -175,7 +179,10 @@ async fn run_ws_loop(
         match result {
             Ok(socket) => {
                 backoff_secs = socket.cfg.reconnect_interval.clamp(2, 30);
-                if serve_connection(socket, event_tx).await.is_err() {
+                if serve_connection(socket, event_tx, &creds.app_id, config_review.clone())
+                    .await
+                    .is_err()
+                {
                     warn!("Feishu WebSocket disconnected");
                 }
             }
@@ -252,6 +259,22 @@ async fn pull_endpoint(
     Ok((data.url, data.client_config, service_id))
 }
 
+/// ACK carrying a card callback response, as the official SDKs send it:
+/// `{"code":200,"data":<base64 of the response JSON>}`.
+fn card_ack(frame: Frame, mut headers: Vec<Header>, start: Instant, response: &Value) -> Frame {
+    use base64::Engine as _;
+    headers.push(Header {
+        key: "biz_rt".into(),
+        value: start.elapsed().as_millis().to_string(),
+    });
+    let data = base64::engine::general_purpose::STANDARD.encode(response.to_string());
+    Frame {
+        headers,
+        payload: json!({ "code": 200, "data": data }).to_string().into_bytes(),
+        ..frame
+    }
+}
+
 async fn serve_connection(
     Connection {
         socket: ws_stream,
@@ -259,6 +282,8 @@ async fn serve_connection(
         mut cfg,
     }: Connection,
     event_tx: &mpsc::UnboundedSender<Value>,
+    app_id: &str,
+    config_review: Option<Arc<ConfigReview>>,
 ) -> Result<()> {
     info!("Feishu WebSocket connected");
     let (mut sink, mut stream) = ws_stream.split();
@@ -266,9 +291,14 @@ async fn serve_connection(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut fragments: HashMap<String, FragmentBucket> = HashMap::new();
+    // Card callbacks answer in their ACK; slow ones finish off the read loop.
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<Frame>();
 
     loop {
         tokio::select! {
+            Some(ack) = ack_rx.recv() => {
+                sink.send(WsMsg::Binary(ack.encode_to_vec().into())).await?;
+            }
             _ = ping_interval.tick() => {
                 let frame = Frame {
                     seq_id: 0,
@@ -353,7 +383,38 @@ async fn serve_connection(
                             };
 
                             if let Some(raw_json) = merged_bytes {
-                                if let Ok(ev) = serde_json::from_slice::<Value>(&raw_json) {
+                                let parsed = serde_json::from_slice::<Value>(&raw_json);
+                                if let Ok(ev) = &parsed
+                                    && ev.pointer("/header/event_type").and_then(Value::as_str)
+                                        == Some("card.action.trigger")
+                                {
+                                    let feature = ev
+                                        .pointer("/event/action/value/feature")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    info!(
+                                        frame_type = msg_type,
+                                        feature,
+                                        handler = config_review.is_some(),
+                                        "Feishu card action received"
+                                    );
+                                }
+                                // Card callbacks arrive as "card" or "event" frames
+                                // depending on the callback version; both answer in the ACK.
+                                if let (Ok(ev), Some(handler)) = (&parsed, &config_review)
+                                    && config_review::is_config_review(ev)
+                                {
+                                    let (ev, handler, app_id, ack_tx) =
+                                        (ev.clone(), handler.clone(), app_id.to_string(), ack_tx.clone());
+                                    let headers = frame.headers.clone();
+                                    let frame = Frame { payload: Vec::new(), ..frame };
+                                    tokio::spawn(async move {
+                                        let response = handler.respond(&app_id, &ev).await;
+                                        let _ = ack_tx.send(card_ack(frame, headers, start, &response));
+                                    });
+                                    continue;
+                                }
+                                if let Ok(ev) = parsed {
                                     let _ = event_tx.send(ev);
                                 } else {
                                     warn!("failed to parse merged Feishu event JSON");
@@ -459,6 +520,7 @@ mod tests {
             },
             tx,
             Some(Instant::now() + Duration::from_secs(60)),
+            None,
         );
         tokio::pin!(start);
         timeout(Duration::from_secs(3), async {
