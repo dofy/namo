@@ -2503,6 +2503,11 @@ fn start_orca_watcher(
     let creds_name = creds_path.file_name().map(|s| s.to_os_string());
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(ev) = res {
+            // Linux inotify reports reads (open/access/close-nowrite) as events;
+            // reloading reads agent.toml/agent.md, so counting them loops forever.
+            if matches!(ev.kind, notify::EventKind::Access(_)) {
+                return;
+            }
             let relevant = ev.paths.iter().any(|p| {
                 let name = p.file_name();
                 name.and_then(|s| s.to_str()) == Some("agent.toml")
