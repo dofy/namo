@@ -1,5 +1,6 @@
 pub mod api;
 pub mod card;
+pub mod config_review;
 pub mod ws;
 
 use anyhow::Result;

@@ -41,6 +41,12 @@ coalesce_ms = 1200
 # Automatically download incoming image/file attachments so the agent can inspect them
 download_attachments = true
 
+# Optional: forward Admin Console config-review card clicks (card.action.trigger)
+# to the Admin Console backend. Needs "使用长连接接收回调" plus the
+# card.action.trigger callback in the Feishu developer console.
+# [feishu.config_review]
+# env_file = "~/.config/octo-config-review/config-review.env"
+
 [feishu.card]
 # Card delivery mode: "streaming" (CardKit 2.0) | "patch" (interactive message patch) | "plain" (markdown post)
 mode = "streaming"

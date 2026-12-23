@@ -465,6 +465,7 @@ async fn first_websocket_handshake_gates_commit_but_a_later_disconnect_cannot_un
             tx,
             Some(&staged),
             async {},
+            None,
         )
         .await;
         tokio::time::timeout(std::time::Duration::from_secs(2), server)

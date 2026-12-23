@@ -190,6 +190,16 @@ pub struct FeishuSection {
     pub download_attachments: bool,
     #[serde(default)]
     pub card: CardConfig,
+    /// Admin Console config-review card callbacks (see `feishu::config_review`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_review: Option<ConfigReviewConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigReviewConfig {
+    /// Env file with `CONFIG_REVIEW_FEISHU_{STAGING,PRODUCTION}_{ORIGIN,CALLBACK_SECRET}`.
+    /// Read on every click; never passed to engines.
+    pub env_file: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
