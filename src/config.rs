@@ -746,6 +746,41 @@ pub fn set_agent_mode_in_dir(agent_dir: &Path, mode: AgentMode) -> Result<()> {
     Ok(())
 }
 
+/// Linux inotify reports reads (open/access/close-nowrite) as events;
+/// reloading reads agent.toml/agent.md, so counting them loops forever.
+pub(crate) fn should_trigger_reload(
+    ev: &notify::Event,
+    watched_names: &[&std::ffi::OsStr],
+) -> bool {
+    if matches!(ev.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
+    ev.paths
+        .iter()
+        .any(|p| p.file_name().is_some_and(|name| watched_names.contains(&name)))
+}
+
+pub(crate) fn is_agent_bundle_reload_event(ev: &notify::Event) -> bool {
+    should_trigger_reload(
+        ev,
+        &[
+            std::ffi::OsStr::new("agent.toml"),
+            std::ffi::OsStr::new("agent.md"),
+        ],
+    )
+}
+
+pub(crate) fn is_orca_reload_event(
+    ev: &notify::Event,
+    creds_name: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(cn) = creds_name {
+        should_trigger_reload(ev, &[std::ffi::OsStr::new("agent.toml"), cn])
+    } else {
+        should_trigger_reload(ev, &[std::ffi::OsStr::new("agent.toml")])
+    }
+}
+
 fn default_display_name() -> String {
     "Namo".to_string()
 }
@@ -957,5 +992,333 @@ theme = "auto"
         assert_eq!(parsed5.agent.mode, AgentMode::OrcaHub);
         assert!(parsed5.agent.mode.uses_orca());
         assert_eq!(parsed5.feishu.as_ref().unwrap().card.mode, "streaming");
+    }
+
+    fn make_event(kind: notify::EventKind, paths: Vec<PathBuf>) -> notify::Event {
+        notify::Event {
+            kind,
+            paths,
+            attrs: notify::event::EventAttributes::new(),
+        }
+    }
+
+    #[test]
+    fn reload_filters_reject_all_access_event_variants() {
+        use notify::EventKind;
+        use notify::event::{AccessKind, AccessMode};
+        use std::ffi::OsStr;
+
+        let access_kinds = [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Open(AccessMode::Write),
+            AccessKind::Open(AccessMode::Execute),
+            AccessKind::Open(AccessMode::Other),
+            AccessKind::Close(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Write),
+            AccessKind::Close(AccessMode::Execute),
+            AccessKind::Close(AccessMode::Other),
+            AccessKind::Other,
+        ];
+        let creds_name = OsStr::new("creds.json");
+        let files = ["agent.toml", "agent.md", "creds.json"];
+
+        for kind in access_kinds {
+            for file in files {
+                let ev = make_event(EventKind::Access(kind), vec![PathBuf::from(file)]);
+                assert!(
+                    !is_agent_bundle_reload_event(&ev),
+                    "bundle filter accepted {kind:?} for {file}"
+                );
+                assert!(
+                    !is_orca_reload_event(&ev, Some(creds_name)),
+                    "orca filter (with creds) accepted {kind:?} for {file}"
+                );
+                assert!(
+                    !is_orca_reload_event(&ev, None),
+                    "orca filter (no creds) accepted {kind:?} for {file}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reload_filters_accept_writes_and_renames_only_for_watched_names() {
+        use notify::EventKind;
+        use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
+        use std::ffi::OsStr;
+
+        let write_kinds = [
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ];
+        let creds_name = OsStr::new("creds.json");
+
+        for kind in write_kinds {
+            // Watched files
+            for file in ["agent.toml", "agent.md"] {
+                let ev = make_event(kind, vec![PathBuf::from("/tmp/agent").join(file)]);
+                assert!(
+                    is_agent_bundle_reload_event(&ev),
+                    "bundle filter rejected {kind:?} for {file}"
+                );
+            }
+            for file in ["agent.toml", "creds.json"] {
+                let ev = make_event(kind, vec![PathBuf::from("/tmp/agent").join(file)]);
+                assert!(
+                    is_orca_reload_event(&ev, Some(creds_name)),
+                    "orca filter rejected {kind:?} for {file}"
+                );
+            }
+
+            // Unrelated files
+            for file in ["notes.txt", ".agent.toml.tmp"] {
+                let ev = make_event(kind, vec![PathBuf::from("/tmp/agent").join(file)]);
+                assert!(
+                    !is_agent_bundle_reload_event(&ev),
+                    "bundle filter accepted unrelated {file} for {kind:?}"
+                );
+                assert!(
+                    !is_orca_reload_event(&ev, Some(creds_name)),
+                    "orca filter accepted unrelated {file} for {kind:?}"
+                );
+            }
+
+            // agent.md is not watched by orca when creds_name != "agent.md"
+            let md_ev = make_event(kind, vec![PathBuf::from("/tmp/agent/agent.md")]);
+            assert!(!is_orca_reload_event(&md_ev, Some(creds_name)));
+            assert!(!is_orca_reload_event(&md_ev, None));
+
+            // creds.json is ignored when creds_name is None
+            let creds_ev = make_event(kind, vec![PathBuf::from("/tmp/agent/creds.json")]);
+            assert!(!is_orca_reload_event(&creds_ev, None));
+
+            // Empty paths and paths without file_name()
+            assert!(!is_agent_bundle_reload_event(&make_event(kind, vec![])));
+            assert!(!is_orca_reload_event(
+                &make_event(kind, vec![]),
+                Some(creds_name)
+            ));
+            for nameless in [PathBuf::from("/"), PathBuf::from("..")] {
+                let ev = make_event(kind, vec![nameless]);
+                assert!(!is_agent_bundle_reload_event(&ev));
+                assert!(!is_orca_reload_event(&ev, Some(creds_name)));
+            }
+        }
+
+        // Multi-path atomic rename from temp file to agent.toml
+        let rename_ev = make_event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            vec![
+                PathBuf::from("/tmp/agent/.agent.toml.tmp"),
+                PathBuf::from("/tmp/agent/agent.toml"),
+            ],
+        );
+        assert!(is_agent_bundle_reload_event(&rename_ev));
+        assert!(is_orca_reload_event(&rename_ev, Some(creds_name)));
+        assert!(is_orca_reload_event(&rename_ev, None));
+    }
+
+    #[test]
+    fn simulated_reload_loop_does_not_retrigger_on_self_reads() {
+        use notify::EventKind;
+        use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RenameMode};
+
+        let read_sequence = |name: &str| {
+            let path = PathBuf::from("/tmp/agent").join(name);
+            vec![
+                make_event(
+                    EventKind::Access(AccessKind::Open(AccessMode::Read)),
+                    vec![path.clone()],
+                ),
+                make_event(EventKind::Access(AccessKind::Read), vec![path.clone()]),
+                make_event(
+                    EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                    vec![path],
+                ),
+            ]
+        };
+
+        let mut reloads = 0usize;
+        let run_batch = |events: Vec<notify::Event>, reloads: &mut usize| {
+            if events.iter().any(is_agent_bundle_reload_event) {
+                *reloads += 1;
+                // Simulate the reload reading agent.toml and agent.md back.
+                let mut follow_up = read_sequence("agent.toml");
+                follow_up.extend(read_sequence("agent.md"));
+                assert!(
+                    !follow_up.iter().any(is_agent_bundle_reload_event),
+                    "self-reads after reload must not re-trigger reload"
+                );
+            }
+        };
+
+        // 1. Repeated reads produce 0 reloads.
+        for _ in 0..3 {
+            run_batch(read_sequence("agent.toml"), &mut reloads);
+            run_batch(read_sequence("agent.md"), &mut reloads);
+        }
+        assert_eq!(reloads, 0);
+
+        // 2. In-place write triggers reload #1 with 0 follow-up reloads.
+        run_batch(
+            vec![make_event(
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                vec![PathBuf::from("/tmp/agent/agent.toml")],
+            )],
+            &mut reloads,
+        );
+        assert_eq!(reloads, 1);
+
+        // 3. Atomic temp-file replace triggers reload #2 with 0 follow-up reloads.
+        let tmp = PathBuf::from("/tmp/agent/.agent.md.tmp");
+        let target = PathBuf::from("/tmp/agent/agent.md");
+        run_batch(
+            vec![
+                make_event(EventKind::Create(CreateKind::File), vec![tmp.clone()]),
+                make_event(
+                    EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                    vec![tmp.clone()],
+                ),
+                make_event(
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                    vec![tmp, target],
+                ),
+            ],
+            &mut reloads,
+        );
+        assert_eq!(reloads, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_inotify_tests {
+        use super::*;
+        use notify::{RecursiveMode, Watcher};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+
+        struct InstanceDirGuard(PathBuf);
+
+        impl Drop for InstanceDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn hot_reload_bundle_watcher_ignores_inotify_reads_and_reloads_on_writes() {
+            let dir = tempfile::tempdir().unwrap();
+            let agent_id = format!("hot-reload-test-{}", uuid::Uuid::new_v4());
+            let _cleanup = namo_home()
+                .ok()
+                .map(|home| InstanceDirGuard(home.join("instances").join(&agent_id)));
+
+            let toml_v1 = format!(
+                "[agent]\nid = \"{agent_id}\"\ndisplay_name = \"v1\"\nengine = \"agy\"\n"
+            );
+            let toml_v2 = format!(
+                "[agent]\nid = \"{agent_id}\"\ndisplay_name = \"v2\"\nengine = \"agy\"\n"
+            );
+            let config_path = dir.path().join("agent.toml");
+            let persona_path = dir.path().join("agent.md");
+            fs::write(&config_path, toml_v1).unwrap();
+            fs::write(&persona_path, "persona v1").unwrap();
+
+            let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+            let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(String, String)>();
+            let access_seen = Arc::new(AtomicUsize::new(0));
+            let access_seen_cb = Arc::clone(&access_seen);
+
+            let mut watcher =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(ev) = res {
+                        if matches!(ev.kind, notify::EventKind::Access(_)) {
+                            access_seen_cb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if is_agent_bundle_reload_event(&ev) {
+                            let _ = tx.send(());
+                        }
+                    }
+                })
+                .unwrap();
+            watcher
+                .watch(dir.path(), RecursiveMode::NonRecursive)
+                .unwrap();
+
+            let reload_count = Arc::new(AtomicUsize::new(0));
+            let reload_count_task = Arc::clone(&reload_count);
+            let watch_dir = dir.path().to_path_buf();
+            let reload_task = tokio::spawn(async move {
+                while rx.recv().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    while rx.try_recv().is_ok() {}
+                    let loaded = AgentBundle::load(&watch_dir).unwrap();
+                    reload_count_task.fetch_add(1, Ordering::SeqCst);
+                    let _ = done_tx.send((loaded.config.agent.display_name, loaded.persona_text));
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // 1. Repeated reads emit inotify Access events but trigger 0 reloads.
+            for _ in 0..5 {
+                let _ = fs::read_to_string(&config_path).unwrap();
+                let _ = fs::read_to_string(&persona_path).unwrap();
+            }
+            let _ = AgentBundle::load(dir.path()).unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(reload_count.load(Ordering::SeqCst), 0);
+            assert!(
+                access_seen.load(Ordering::SeqCst) > 0,
+                "expected Linux inotify to emit Access events on reads"
+            );
+
+            // 2. In-place write triggers reload #1; reload's own reads emit Access without looping.
+            let access_before_write = access_seen.load(Ordering::SeqCst);
+            fs::write(&config_path, toml_v2).unwrap();
+            let (name, persona) = tokio::time::timeout(Duration::from_secs(3), done_rx.recv())
+                .await
+                .expect("timed out waiting for reload #1")
+                .expect("reload task exited unexpectedly");
+            assert_eq!(name, "v2");
+            assert_eq!(persona, "persona v1");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                access_seen.load(Ordering::SeqCst) > access_before_write,
+                "expected Access events during in-place write reload"
+            );
+            assert_eq!(reload_count.load(Ordering::SeqCst), 1);
+
+            // 3. Atomic temp-file replace triggers reload #2 without a follow-up loop.
+            let tmp_persona = dir.path().join(".agent.md.tmp");
+            fs::write(&tmp_persona, "persona v2").unwrap();
+            fs::rename(tmp_persona, &persona_path).unwrap();
+            let (name, persona) = tokio::time::timeout(Duration::from_secs(3), done_rx.recv())
+                .await
+                .expect("timed out waiting for reload #2")
+                .expect("reload task exited unexpectedly");
+            assert_eq!(name, "v2");
+            assert_eq!(persona, "persona v2");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(reload_count.load(Ordering::SeqCst), 2);
+
+            // 4. Unrelated file write is ignored.
+            fs::write(dir.path().join("notes.txt"), "unrelated").unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(reload_count.load(Ordering::SeqCst), 2);
+
+            drop(watcher);
+            reload_task.abort();
+        }
     }
 }

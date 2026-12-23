@@ -2502,20 +2502,10 @@ fn start_orca_watcher(
 ) -> Option<RecommendedWatcher> {
     let creds_name = creds_path.file_name().map(|s| s.to_os_string());
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(ev) = res {
-            // Linux inotify reports reads (open/access/close-nowrite) as events;
-            // reloading reads agent.toml/agent.md, so counting them loops forever.
-            if matches!(ev.kind, notify::EventKind::Access(_)) {
-                return;
-            }
-            let relevant = ev.paths.iter().any(|p| {
-                let name = p.file_name();
-                name.and_then(|s| s.to_str()) == Some("agent.toml")
-                    || (creds_name.is_some() && name == creds_name.as_deref())
-            });
-            if relevant {
-                let _ = tx.send(());
-            }
+        if let Ok(ev) = res
+            && crate::config::is_orca_reload_event(&ev, creds_name.as_deref())
+        {
+            let _ = tx.send(());
         }
     })
     .ok()?;
@@ -3213,5 +3203,90 @@ user_data_path = "{}"
         assert_eq!(find_bot_by_selector(&bots, "agy").unwrap().id, "bot_agy");
         // Ambiguous partial match ("engineer" matches both Engineer Codex & Engineer AGY)
         assert!(find_bot_by_selector(&bots, "engineer").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_inotify_tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn start_orca_watcher_ignores_inotify_reads_and_watches_only_toml_and_creds() {
+            let dir = TempDir::new().unwrap();
+            let config_path = dir.path().join("agent.toml");
+            let persona_path = dir.path().join("agent.md");
+            let creds_path = dir.path().join("creds.json");
+
+            fs::write(&config_path, "[agent]\nid = \"orca-test\"\n").unwrap();
+            fs::write(&persona_path, "persona v1").unwrap();
+            fs::write(&creds_path, "{\"app_id\":\"a\",\"app_secret\":\"s\"}").unwrap();
+
+            let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+            let watcher = start_orca_watcher(dir.path(), &creds_path, tx)
+                .expect("start_orca_watcher failed");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // 1. Repeated reads of agent.toml and creds.json produce no signal.
+            for _ in 0..5 {
+                let _ = fs::read_to_string(&config_path).unwrap();
+                let _ = fs::read_to_string(&creds_path).unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), rx.recv())
+                    .await
+                    .is_err(),
+                "expected reads not to trigger start_orca_watcher"
+            );
+
+            // 2. In-place write to creds.json triggers a signal; draining and reading triggers no loop.
+            fs::write(&creds_path, "{\"app_id\":\"b\",\"app_secret\":\"s\"}").unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("timed out waiting for creds.json write")
+                    .is_some()
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while rx.try_recv().is_ok() {}
+            let _ = fs::read_to_string(&creds_path).unwrap();
+            let _ = fs::read_to_string(&config_path).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), rx.recv())
+                    .await
+                    .is_err(),
+                "expected post-reload reads not to re-trigger start_orca_watcher"
+            );
+
+            // 3. Atomic temp-file rename over agent.toml triggers a signal; draining and reading triggers no loop.
+            let tmp_config = dir.path().join(".agent.toml.tmp");
+            fs::write(&tmp_config, "[agent]\nid = \"orca-test-v2\"\n").unwrap();
+            fs::rename(tmp_config, &config_path).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("timed out waiting for agent.toml atomic rename")
+                    .is_some()
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while rx.try_recv().is_ok() {}
+            let _ = fs::read_to_string(&config_path).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), rx.recv())
+                    .await
+                    .is_err(),
+                "expected post-rename read not to re-trigger start_orca_watcher"
+            );
+
+            // 4. Write to agent.md (not watched by start_orca_watcher) produces no signal.
+            fs::write(&persona_path, "persona v2").unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                    .await
+                    .is_err(),
+                "expected agent.md write not to trigger start_orca_watcher"
+            );
+
+            drop(watcher);
+        }
     }
 }

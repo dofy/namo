@@ -311,21 +311,10 @@ fn start_hot_reload_watcher(
 ) -> Option<RecommendedWatcher> {
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(ev) = res {
-            // Linux inotify reports reads (open/access/close-nowrite) as events;
-            // reloading reads agent.toml/agent.md, so counting them loops forever.
-            if matches!(ev.kind, notify::EventKind::Access(_)) {
-                return;
-            }
-            let relevant = ev.paths.iter().any(|p| {
-                matches!(
-                    p.file_name().and_then(|s| s.to_str()),
-                    Some("agent.toml") | Some("agent.md")
-                )
-            });
-            if relevant {
-                let _ = tx.send(());
-            }
+        if let Ok(ev) = res
+            && crate::config::is_agent_bundle_reload_event(&ev)
+        {
+            let _ = tx.send(());
         }
     })
     .ok()?;
