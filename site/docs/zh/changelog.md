@@ -2,6 +2,15 @@
 
 每个版本的完整说明、安装包和校验文件见 [GitHub Releases](https://github.com/dofy/namo/releases)。当前版本为 **v%NAMO_VERSION%**。
 
+## v2.0.8 {#v2-0-8}
+
+[发布说明](https://github.com/dofy/namo/releases/tag/v2.0.8)
+
+- 新增 `[feishu.config_review]`，在飞书卡片上直接批准或驳回 Admin Console 配置审核。
+- `/status` 显示各会话使用的模型，发现绑定漂移时提醒配对的机主。
+- Agent 控制面操作需机主授权；飞书 WebSocket 分阶段握手失败会自动重试。
+- 修复 Linux 上热加载死循环，以及 Orca Hub 的 Bot 编号、自然语言切换和直连 `/status` 问题。
+
 ## v2.0.7 {#v2-0-7}
 
 [发布说明](https://github.com/dofy/namo/releases/tag/v2.0.7)
