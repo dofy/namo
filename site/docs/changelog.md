@@ -2,6 +2,15 @@
 
 Full notes, assets, and checksums for each version are on [GitHub Releases](https://github.com/dofy/namo/releases). The current version is **v%NAMO_VERSION%**.
 
+## v2.0.8 {#v2-0-8}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.0.8)
+
+- Forward Admin Console config-review card decisions (approve / reject) from Feishu with `[feishu.config_review]`.
+- Show each session's model in `/status`, flag binding drift and alert the paired owner.
+- Guard agent control-plane commands behind owner approval, and retry staged Feishu WebSocket handshakes.
+- Fix a hot-reload loop on Linux, plus Orca Hub fixes for bot numbering, natural-language switching and direct `/status`.
+
 ## v2.0.7 {#v2-0-7}
 
 [Release notes](https://github.com/dofy/namo/releases/tag/v2.0.7)
