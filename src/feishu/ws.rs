@@ -384,8 +384,24 @@ async fn serve_connection(
 
                             if let Some(raw_json) = merged_bytes {
                                 let parsed = serde_json::from_slice::<Value>(&raw_json);
+                                if let Ok(ev) = &parsed
+                                    && ev.pointer("/header/event_type").and_then(Value::as_str)
+                                        == Some("card.action.trigger")
+                                {
+                                    let feature = ev
+                                        .pointer("/event/action/value/feature")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    info!(
+                                        frame_type = msg_type,
+                                        feature,
+                                        handler = config_review.is_some(),
+                                        "Feishu card action received"
+                                    );
+                                }
+                                // Card callbacks arrive as "card" or "event" frames
+                                // depending on the callback version; both answer in the ACK.
                                 if let (Ok(ev), Some(handler)) = (&parsed, &config_review)
-                                    && msg_type == "card"
                                     && config_review::is_config_review(ev)
                                 {
                                     let (ev, handler, app_id, ack_tx) =
