@@ -109,16 +109,16 @@ namo init
 也可以非交互运行：
 
 ```bash
-namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --mode native --allow-user ou_xxx --yes
+namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
 ```
 
 生成的目录：
 
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # 模式、引擎、访问控制、飞书、卡片与 Orca 设置（热重载）
-├── agent.md     # 人格与规则（热重载，native 模式）
-├── memory/      # Markdown 记忆，按体积预算注入（native 模式）
+├── agent.toml   # 引擎、访问控制、飞书与卡片设置（热重载）
+├── agent.md     # 人格与规则（热重载）
+├── memory/      # Markdown 记忆，按体积预算注入
 └── assets/      # 可选 PNG/GIF 头像
 ```
 
@@ -128,7 +128,6 @@ namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --mode native --all
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"
 engine = "agy"
 
 [access]
@@ -156,7 +155,7 @@ namo env set ANTHROPIC_API_KEY=... --dir ~/namo-agents/mimi
 ## 4. 检查并运行 {#run}
 
 ```bash
-namo doctor --dir ~/namo-agents/mimi             # 检查引擎、飞书授权、数据库、Orca
+namo doctor --dir ~/namo-agents/mimi             # 检查引擎、飞书授权、数据库
 namo up --dir ~/namo-agents/mimi                 # 前台运行
 ```
 
@@ -171,18 +170,7 @@ namo service logs --dir ~/namo-agents/mimi -n 40
 
 `agent.toml` 和 `agent.md` 随时可以修改，Namo 会热重载，飞书连接不断开。
 
-## 5. 切换模式（可选） {#switch-modes}
-
-```bash
-namo mode                       # 查看当前模式与本机 Orca 状态
-namo mode orca-hub              # 写入 [agent].mode，运行中的 `namo up` 会实时切换
-namo mode orca --bot PM         # 移交给某个 Orca Bot，并保存 [orca].bot_id
-namo mode native
-```
-
-在飞书里发送 `/mode orca-hub`，或直接说「切到 orca-hub」。如何选择见[运行模式](/zh/modes/)。
-
-<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI 欢迎屏、模式切换与终端对话" width="1000" height="1000" loading="lazy" />
+<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI 欢迎屏与终端对话" width="1000" height="1000" loading="lazy" />
 
 ## Agent 目录查找规则 {#agent-dir}
 
@@ -196,7 +184,7 @@ namo mode native
 
 ## 下一步
 
-- [运行模式](/zh/modes/)：选择 `native`、`orca-hub` 或 `orca`。
+- [工作原理](/zh/guide/how-it-works)：消息流程、引擎、记忆、触发器与聊天指令。
 - [配置](/zh/reference/configuration)：卡片、头像、访问控制、provider。
 - [CLI 手册](/zh/reference/cli)：`chat`、`run`、`send`、`wait`、`cron`、`spawn` 等。
 - [常见问题与排错](/zh/faq)

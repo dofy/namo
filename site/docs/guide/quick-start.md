@@ -109,16 +109,16 @@ namo init
 Or run it without prompts:
 
 ```bash
-namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --mode native --allow-user ou_xxx --yes
+namo init ~/namo-agents/mimi --name "🍯 MiMi" --engine agy --allow-user ou_xxx --yes
 ```
 
 The result:
 
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # mode, engine, access, Feishu, card, and Orca settings (hot-reloaded)
-├── agent.md     # persona and rules (hot-reloaded, native mode)
-├── memory/      # Markdown memory injected within a size budget (native mode)
+├── agent.toml   # engine, access, Feishu, and card settings (hot-reloaded)
+├── agent.md     # persona and rules (hot-reloaded)
+├── memory/      # Markdown memory injected within a size budget
 └── assets/      # optional PNG/GIF avatars
 ```
 
@@ -128,7 +128,6 @@ A minimal `agent.toml`:
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"
 engine = "agy"
 
 [access]
@@ -156,7 +155,7 @@ See the [configuration reference](/reference/configuration) for every key.
 ## 4. Check and run {#run}
 
 ```bash
-namo doctor --dir ~/namo-agents/mimi             # engines, Feishu auth, DB, Orca
+namo doctor --dir ~/namo-agents/mimi             # engines, Feishu auth, DB
 namo up --dir ~/namo-agents/mimi                 # run in the foreground
 ```
 
@@ -171,18 +170,7 @@ namo service logs --dir ~/namo-agents/mimi -n 40
 
 Edit `agent.toml` or `agent.md` at any time. Namo hot-reloads them without dropping the Feishu connection.
 
-## 5. Switch modes (optional) {#switch-modes}
-
-```bash
-namo mode                       # show the current mode and Orca availability
-namo mode orca-hub              # write [agent].mode; a running `namo up` switches live
-namo mode orca --bot PM         # hand the bot to one Orca bot and save [orca].bot_id
-namo mode native
-```
-
-In Feishu, send `/mode orca-hub` or say "switch to orca-hub". Read [Run modes](/modes/) to choose.
-
-<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI welcome, mode switch, and terminal chat" width="1000" height="1000" loading="lazy" />
+<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI welcome and terminal chat" width="1000" height="1000" loading="lazy" />
 
 ## How Namo finds the agent directory {#agent-dir}
 
@@ -196,7 +184,7 @@ Global state (credentials, providers, encrypted env, master key) lives in `~/.na
 
 ## Next steps
 
-- [Run modes](/modes/): pick `native`, `orca-hub`, or `orca`.
+- [How it works](/guide/how-it-works): message flow, engines, memory, triggers, chat commands.
 - [Configuration](/reference/configuration): cards, avatars, access control, providers.
 - [CLI manual](/reference/cli): `chat`, `run`, `send`, `wait`, `cron`, `spawn`, and more.
 - [FAQ & troubleshooting](/faq)

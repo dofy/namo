@@ -21,7 +21,7 @@ fn agent_cannot_self_approve_env_writes_and_audit_never_contains_values() {
                 "demo",
             ]);
         if agent {
-            cli.env("ORCA_AGENT_SESSION_ID", "private-marker-value")
+            cli.env("CODEX_SESSION_ID", "private-marker-value")
                 .args(["--owner-approved", reason]);
         }
         cli.output().unwrap()
@@ -58,7 +58,7 @@ fn agent_cannot_self_approve_env_writes_and_audit_never_contains_values() {
     assert_eq!(rows[0][0], "refused");
     assert_eq!(rows[1][0], "refused");
     assert_eq!(rows[1][1], "Home Chat approved rotation");
-    assert_eq!(rows[1][3], r#"["ORCA_AGENT_SESSION_ID"]"#);
+    assert_eq!(rows[1][3], r#"["CODEX_SESSION_ID"]"#);
     assert_eq!(rows[2][0], "allowed");
     assert_eq!(rows[2][3], "[]");
     let log = fs::read_to_string(home.join("logs/demo.err.log")).unwrap();

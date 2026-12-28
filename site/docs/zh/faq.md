@@ -1,6 +1,6 @@
 # 常见问题与排错
 
-先运行 `namo doctor --dir <agent-dir>`。它会检查引擎、CLI 工具、飞书凭据、数据库、守护进程和 Orca，并列出缺失项。
+先运行 `namo doctor --dir <agent-dir>`。它会检查引擎、CLI 工具、飞书凭据、数据库和守护进程，并列出缺失项。
 
 ## 机器人不回复
 
@@ -34,24 +34,6 @@ open_id 按飞书应用区分，其他应用的 ID 不能用。先给机器人�
 ## HTTP 网关返回 400 或 422
 
 部分 OpenAI 兼容网关不接受 `stream_options`。错误信息指向 `stream_options` 或 `include_usage` 时，Namo 会去掉它重试一次。想跳过这次失败的首次请求，在 provider 中设置 `stream_options = false`。见 [Provider](/zh/reference/configuration#providers)。
-
-## 切换到 orca-hub 或 orca 后自动回退
-
-Namo 连不上 Orca 时会回退。请检查：
-
-- Orca 正在运行（`Orca.app` 或 `orca serve`），或 `[orca].launch` 为 `serve` 或 `desktop`，而不是 `none`。
-- `orca` CLI 在 `PATH` 中，或 `[orca].binary` 指向它。
-- 通过 SSH 访问的无界面 Mac 上设置了 `use_orcad = true`。
-
-失败原因会显示在聊天中。
-
-## orca 模式要求输入配对码
-
-Namo 首次绑定新的 `app_id` 时，需要在与机器人的私聊中发送 `pair <code>`。在飞书中切换时，Namo 会把配对码发到当前会话；用 CLI 切换时，配对码打印在 `namo up` 日志里。见 [orca 模式](/zh/modes/orca#pairing)。
-
-## orca-hub 中消息没有到达会话
-
-Orca 只能向 `chat` 会话发消息。遇到终端型会话时，用 `/new <项目>` 新开 chat 会话。用 `/status` 查看当前目标。
 
 ## Namo 的数据存在哪里？
 

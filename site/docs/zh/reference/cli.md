@@ -7,11 +7,10 @@
 ```bash
 namo                                    # 欢迎摘要：引擎、Agent、守护进程状态
 namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] \
-          [--mode native|orca-hub|orca] [--allow-user <ou_xxx>]... [--yes]
+          [--allow-user <ou_xxx>]... [--yes]
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
-namo mode [native|orca-hub|orca] [--bot <name|id>] [--dir <dir>]
-namo status [--dir <dir>]               # 本机守护进程与直连绑定
-namo doctor [--dir <dir>] [--json]      # 引擎、CLI 工具、飞书授权、数据库、守护进程、Orca
+namo status [--dir <dir>]               # 本机守护进程状态
+namo doctor [--dir <dir>] [--json]      # 引擎、CLI 工具、飞书授权、数据库、守护进程
 namo version
 ```
 
@@ -20,9 +19,8 @@ namo version
 | `namo` | 欢迎摘要：检测到的引擎、当前 Agent 和守护进程状态。 |
 | `namo init` | 引导式创建新的 Agent 目录（默认 `~/namo-agents/namo`），自动检测已安装的引擎和飞书凭据。`--yes` 跳过交互，直接采用检测结果。 |
 | `namo up` | 运行单进程守护进程：飞书长连接、CardKit 2.0 卡片、热重载、IPC 和 `wait` / `cron` 轮询。 |
-| `namo mode` | 查看模式与 Orca 状态，或切换模式。运行中的 `namo up` 会实时切换。 |
-| `namo status` | 查询本机守护进程状态，直连时显示配置与实际绑定的 Bot，以及重载同步失败提示。 |
-| `namo doctor` | 检查引擎、CLI 工具、飞书凭据、数据库、守护进程和 Orca。 |
+| `namo status` | 查询本机守护进程状态。 |
+| `namo doctor` | 检查引擎、CLI 工具、飞书凭据、数据库和守护进程。 |
 | `namo version` | 输出版本号。 |
 
 ## 对话与消息
@@ -34,7 +32,7 @@ namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<单次提问>"]
 # 单次调用任意引擎，无需 Agent 目录
 namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "<prompt>"
 
-# 通过 Unix IPC 向运行中的守护进程投递任务（native 与 orca-hub）
+# 通过 Unix IPC 向运行中的守护进程投递任务
 namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
 
 # 直接向飞书发送零 token 通知、图片或卡片
@@ -64,7 +62,7 @@ namo inbox [--all] [--release <id>] [--dir <dir>]              # 未知发送者
 
 ## 触发器 {#triggers}
 
-`wait` 与 `cron` 在 `native` 模式下可用。触发器存储在 SQLite 中，由 `namo up` 轮询执行。
+触发器存储在 SQLite 中，由 `namo up` 轮询执行。
 
 ```bash
 namo wait timer  --in 15m --prompt "检查部署状态" [--chat <oc_xxx>]          # 或 --at <RFC3339>

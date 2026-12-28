@@ -4,116 +4,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentMode {
-    /// Namo native runtime (Feishu WS + CardKit 2.0 + memory + engines + triggers).
-    #[default]
-    #[serde(alias = "agent")]
-    Native,
-    /// Thin entry-point mode: reuses Feishu bot credentials and hands full Feishu handling over to Orca.
-    Orca,
-    /// Orca hub/router mode: Namo owns Feishu WS & CardKit 2.0 cards and routes interactively to any
-    /// Orca project, session, or bot via Orca's local Unix socket RPC.
-    #[serde(alias = "hub")]
-    OrcaHub,
-}
-
-impl AgentMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Orca => "orca",
-            Self::OrcaHub => "orca-hub",
-        }
-    }
-
-    pub fn uses_orca(&self) -> bool {
-        matches!(self, Self::Orca | Self::OrcaHub)
-    }
-}
-
-impl std::fmt::Display for AgentMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OrcaLaunchPolicy {
-    /// Attach to any running Orca (App or `orca serve`) first; if neither is running, launch `orca serve`.
-    #[default]
-    #[serde(alias = "auto")]
-    Serve,
-    /// Attach to any running Orca first; if neither is running, launch `Orca.app` via `orca open`.
-    Desktop,
-    /// Attach only: never auto-launch Orca if neither `Orca.app` nor `orca serve` is running.
-    #[serde(alias = "attach")]
-    None,
-}
-
-impl OrcaLaunchPolicy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Serve => "serve",
-            Self::Desktop => "desktop",
-            Self::None => "none",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrcaSection {
-    /// Fallback launch policy when no Orca runtime is currently reachable.
-    /// Namo ALWAYS attaches to an already-running Orca (App or `orca serve`) first.
-    /// "serve" (default) | "desktop" | "none"
-    #[serde(default)]
-    pub launch: OrcaLaunchPolicy,
-    /// Optional explicit path to the `orca` CLI binary.
-    #[serde(default)]
-    pub binary: Option<String>,
-    /// Optional Orca `userData` path (`ORCA_USER_DATA_PATH`).
-    /// Leave omitted to share Orca.app's default profile & settings.
-    #[serde(default)]
-    pub user_data_path: Option<String>,
-    /// Optional explicit Orca Bot ID to bind the Feishu app to.
-    /// If omitted, matches by linked `app_id`, then by `display_name`/`id`, or auto-creates a bot.
-    #[serde(default)]
-    pub bot_id: Option<String>,
-    /// Optional Orca bot agent used when auto-creating a new Orca bot (e.g. "codex", "claude", "antigravity").
-    #[serde(default)]
-    pub bot_agent: Option<String>,
-    /// Force pure-Node `orcad` (`ORCA_SERVE_RUNTIME=orcad`) when launching `orca serve` (useful on headless SSH macOS).
-    #[serde(default)]
-    pub use_orcad: bool,
-    /// Extra CLI arguments appended when Namo launches `orca serve`.
-    #[serde(default)]
-    pub serve_args: Vec<String>,
-    /// Disconnect Orca's Lark connector for this `app_id` when `namo up` stops or switches back to native mode.
-    #[serde(default = "default_true")]
-    pub disconnect_on_stop: bool,
-    /// Health poll interval in seconds while monitoring Orca runtime & Feishu WS status.
-    #[serde(default = "default_orca_poll_secs")]
-    pub poll_interval_secs: u64,
-}
-
-impl Default for OrcaSection {
-    fn default() -> Self {
-        Self {
-            launch: OrcaLaunchPolicy::default(),
-            binary: None,
-            user_data_path: None,
-            bot_id: None,
-            bot_agent: None,
-            use_orcad: false,
-            serve_args: Vec::new(),
-            disconnect_on_stop: true,
-            poll_interval_secs: default_orca_poll_secs(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub agent: AgentSection,
@@ -121,8 +11,6 @@ pub struct AgentConfig {
     pub access: AccessSection,
     #[serde(default)]
     pub feishu: Option<FeishuSection>,
-    #[serde(default)]
-    pub orca: OrcaSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,9 +18,6 @@ pub struct AgentSection {
     pub id: String,
     #[serde(default = "default_display_name")]
     pub display_name: String,
-    /// Runtime mode: "native" (default, Namo handles Feishu/cards/memory/engines) | "orca" (handoff to Orca).
-    #[serde(default)]
-    pub mode: AgentMode,
     #[serde(default = "default_persona")]
     pub persona: String,
     #[serde(default = "default_engine")]
@@ -421,18 +306,6 @@ impl AgentBundle {
             .unwrap_or_else(|| self.dir.clone())
     }
 
-    pub fn is_orca_mode(&self) -> bool {
-        self.config.agent.mode == AgentMode::Orca
-    }
-
-    pub fn is_orca_hub_mode(&self) -> bool {
-        self.config.agent.mode == AgentMode::OrcaHub
-    }
-
-    pub fn uses_orca(&self) -> bool {
-        self.config.agent.mode.uses_orca()
-    }
-
     pub fn feishu_creds_path(&self, override_path: Option<&Path>) -> Result<PathBuf> {
         if let Some(p) = override_path {
             Ok(p.to_path_buf())
@@ -553,209 +426,6 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-/// Updates `[agent].mode` in raw TOML text without disturbing comments, formatting,
-/// or `mode = ...` keys inside other tables such as `[feishu.card]`.
-pub fn set_agent_mode_in_toml(raw: &str, mode: AgentMode) -> Result<String> {
-    let mode_line = format!("mode = \"{}\"", mode.as_str());
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut in_agent_section = false;
-    let mut saw_agent_section = false;
-    let mut replaced_mode = false;
-    let mut insert_idx: Option<usize> = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let is_table_header = trimmed.starts_with('[') && !trimmed.starts_with("[[")
-            && trimmed.ends_with(']');
-        if is_table_header || trimmed.starts_with("[[") {
-            let section = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
-            if in_agent_section && !replaced_mode && insert_idx.is_none() {
-                insert_idx = Some(out_lines.len());
-            }
-            in_agent_section = section == "agent";
-            if in_agent_section {
-                saw_agent_section = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
-        }
-
-        if in_agent_section && !replaced_mode {
-            // Match active `mode = ...` key (ignoring commented lines starting with `#`).
-            if let Some(rest) = trimmed.strip_prefix("mode") {
-                let rest_trimmed = rest.trim_start();
-                if rest_trimmed.starts_with('=') {
-                    let indent_len = line.len() - line.trim_start().len();
-                    let indent = &line[..indent_len];
-                    out_lines.push(format!("{indent}{mode_line}"));
-                    replaced_mode = true;
-                    continue;
-                }
-            }
-        }
-        out_lines.push(line.to_string());
-    }
-
-    if !saw_agent_section {
-        bail!("missing [agent] section in agent.toml");
-    }
-
-    if !replaced_mode {
-        if let Some(idx) = insert_idx {
-            out_lines.insert(idx, mode_line);
-        } else {
-            out_lines.push(mode_line);
-        }
-    }
-
-    let mut updated = out_lines.join("\n");
-    if raw.ends_with('\n') || !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    // Validate the resulting TOML before letting callers write it to disk.
-    let parsed: AgentConfig = toml::from_str(&updated)
-        .context("updated agent.toml failed validation")?;
-    if parsed.agent.mode != mode {
-        bail!("failed to update [agent].mode to `{}`", mode.as_str());
-    }
-    Ok(updated)
-}
-
-/// Updates `[orca].bot_id` in raw TOML text without disturbing comments or other tables.
-pub fn set_orca_bot_id_in_toml(raw: &str, bot_id: &str) -> Result<String> {
-    let escaped = bot_id.replace('\\', "\\\\").replace('"', "\\\"");
-    let bot_line = format!("bot_id = \"{escaped}\"");
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut in_orca_section = false;
-    let mut saw_orca_section = false;
-    let mut replaced = false;
-    let mut insert_idx: Option<usize> = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let is_table_header =
-            (trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']'))
-                || trimmed.starts_with("[[");
-        if is_table_header {
-            let section = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
-            if in_orca_section && !replaced && insert_idx.is_none() {
-                insert_idx = Some(out_lines.len());
-            }
-            in_orca_section = section == "orca";
-            if in_orca_section {
-                saw_orca_section = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
-        }
-        if in_orca_section
-            && !replaced
-            && let Some(rest) = trimmed.strip_prefix("bot_id")
-            && rest.trim_start().starts_with('=')
-        {
-            let indent_len = line.len() - line.trim_start().len();
-            let indent = &line[..indent_len];
-            out_lines.push(format!("{indent}{bot_line}"));
-            replaced = true;
-            continue;
-        }
-        out_lines.push(line.to_string());
-    }
-
-    if !saw_orca_section {
-        if !out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
-            out_lines.push(String::new());
-        }
-        out_lines.push("[orca]".to_string());
-        out_lines.push(bot_line);
-    } else if !replaced {
-        if let Some(idx) = insert_idx {
-            out_lines.insert(idx, bot_line);
-        } else {
-            out_lines.push(bot_line);
-        }
-    }
-
-    let mut updated = out_lines.join("\n");
-    if raw.ends_with('\n') || !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    let parsed: AgentConfig = toml::from_str(&updated)
-        .context("updated agent.toml failed validation after setting [orca].bot_id")?;
-    if parsed.orca.bot_id.as_deref() != Some(bot_id) {
-        bail!("failed to update [orca].bot_id");
-    }
-    Ok(updated)
-}
-
-/// Atomically updates `[orca].bot_id` in `<agent_dir>/agent.toml`.
-pub fn set_orca_bot_id_in_dir(agent_dir: &Path, bot_id: &str) -> Result<()> {
-    let config_path = agent_dir.join("agent.toml");
-    let raw = fs::read_to_string(&config_path)
-        .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let updated = set_orca_bot_id_in_toml(&raw, bot_id)?;
-    let tmp_path = agent_dir.join(format!(".agent.toml.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, updated)
-        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &config_path).with_context(|| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to replace {}", config_path.display())
-    })?;
-    Ok(())
-}
-
-/// Atomically install a mode transition only if its input snapshot still matches.
-pub(crate) fn replace_agent_config(dir: &Path, expected: &str, updated: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let path = dir.join("agent.toml");
-    let tmp = dir.join(format!(".agent.toml.{}", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let mut write = || -> Result<()> {
-        file.write_all(updated.as_bytes())?;
-        file.set_permissions(fs::metadata(&path)?.permissions())?;
-        file.sync_all()?;
-        anyhow::ensure!(
-            fs::read_to_string(&path)? == expected,
-            "concurrent configuration change"
-        );
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    };
-    let result = write();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
-}
-
-/// Atomically updates `[agent].mode` in `<agent_dir>/agent.toml`.
-pub fn set_agent_mode_in_dir(agent_dir: &Path, mode: AgentMode) -> Result<()> {
-    let config_path = agent_dir.join("agent.toml");
-    let raw = fs::read_to_string(&config_path)
-        .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let updated = set_agent_mode_in_toml(&raw, mode)?;
-    let tmp_path = agent_dir.join(format!(".agent.toml.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, updated)
-        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &config_path).with_context(|| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to replace {}", config_path.display())
-    })?;
-    Ok(())
-}
-
 /// Linux inotify reports reads (open/access/close-nowrite) as events;
 /// reloading reads agent.toml/agent.md, so counting them loops forever.
 pub(crate) fn should_trigger_reload(
@@ -778,17 +448,6 @@ pub(crate) fn is_agent_bundle_reload_event(ev: &notify::Event) -> bool {
             std::ffi::OsStr::new("agent.md"),
         ],
     )
-}
-
-pub(crate) fn is_orca_reload_event(
-    ev: &notify::Event,
-    creds_name: Option<&std::ffi::OsStr>,
-) -> bool {
-    if let Some(cn) = creds_name {
-        should_trigger_reload(ev, &[std::ffi::OsStr::new("agent.toml"), cn])
-    } else {
-        should_trigger_reload(ev, &[std::ffi::OsStr::new("agent.toml")])
-    }
 }
 
 fn default_display_name() -> String {
@@ -848,9 +507,6 @@ fn default_avatar_scale() -> String {
 fn default_avatar_position() -> String {
     "left".to_string()
 }
-fn default_orca_poll_secs() -> u64 {
-    15
-}
 
 #[cfg(test)]
 mod tests {
@@ -905,105 +561,6 @@ accent_dark = "rgba(255,168,52,1)"
         assert_eq!(colors.accent_dark.as_deref(), Some("rgba(255,168,52,1)"));
     }
 
-    #[test]
-    fn parses_agent_mode_and_orca_section_defaults() {
-        let native_cfg: AgentConfig = toml::from_str(
-            r#"
-[agent]
-id = "mimi"
-"#,
-        )
-        .unwrap();
-        assert_eq!(native_cfg.agent.mode, AgentMode::Native);
-        assert_eq!(native_cfg.orca.launch, OrcaLaunchPolicy::Serve);
-        assert!(native_cfg.orca.disconnect_on_stop);
-        assert!(!native_cfg.orca.use_orcad);
-        assert_eq!(native_cfg.orca.poll_interval_secs, 15);
-
-        let alias_cfg: AgentConfig = toml::from_str(
-            r#"
-[agent]
-id = "mimi"
-mode = "agent"
-"#,
-        )
-        .unwrap();
-        assert_eq!(alias_cfg.agent.mode, AgentMode::Native);
-
-        let orca_cfg: AgentConfig = toml::from_str(
-            r#"
-[agent]
-id = "mimi"
-mode = "orca"
-
-[feishu]
-credentials = "~/.namo/feishu-creds.json"
-domain = "lark"
-
-[orca]
-launch = "desktop"
-bot_id = "bot_123"
-bot_agent = "codex"
-use_orcad = true
-disconnect_on_stop = false
-poll_interval_secs = 30
-"#,
-        )
-        .unwrap();
-        assert_eq!(orca_cfg.agent.mode, AgentMode::Orca);
-        assert_eq!(orca_cfg.orca.launch, OrcaLaunchPolicy::Desktop);
-        assert_eq!(orca_cfg.orca.bot_id.as_deref(), Some("bot_123"));
-        assert_eq!(orca_cfg.orca.bot_agent.as_deref(), Some("codex"));
-        assert!(orca_cfg.orca.use_orcad);
-        assert!(!orca_cfg.orca.disconnect_on_stop);
-        assert_eq!(orca_cfg.orca.poll_interval_secs, 30);
-    }
-
-    #[test]
-    fn set_agent_mode_preserves_comments_and_feishu_card_mode() {
-        let raw = r#"# Top comment
-[agent]
-id = "mimi"
-display_name = "🍯 MiMi"
-engine = "agy"
-
-[feishu]
-credentials = "~/.namo/feishu-creds.json"
-
-[feishu.card]
-mode = "streaming"
-theme = "auto"
-"#;
-        let to_orca = set_agent_mode_in_toml(raw, AgentMode::Orca).unwrap();
-        let parsed: AgentConfig = toml::from_str(&to_orca).unwrap();
-        assert_eq!(parsed.agent.mode, AgentMode::Orca);
-        assert_eq!(parsed.feishu.as_ref().unwrap().card.mode, "streaming");
-        assert!(to_orca.contains("# Top comment"));
-
-        let back_native = set_agent_mode_in_toml(&to_orca, AgentMode::Native).unwrap();
-        let parsed2: AgentConfig = toml::from_str(&back_native).unwrap();
-        assert_eq!(parsed2.agent.mode, AgentMode::Native);
-        assert_eq!(parsed2.feishu.as_ref().unwrap().card.mode, "streaming");
-        // Ensure no duplicate `mode =` lines were added inside [agent].
-        assert_eq!(back_native.matches("mode = ").count(), 2);
-
-        let with_bot = set_orca_bot_id_in_toml(&to_orca, "bot_eng_1").unwrap();
-        let parsed3: AgentConfig = toml::from_str(&with_bot).unwrap();
-        assert_eq!(parsed3.orca.bot_id.as_deref(), Some("bot_eng_1"));
-        assert_eq!(parsed3.feishu.as_ref().unwrap().card.mode, "streaming");
-
-        let updated_bot = set_orca_bot_id_in_toml(&with_bot, "bot_pm_2").unwrap();
-        let parsed4: AgentConfig = toml::from_str(&updated_bot).unwrap();
-        assert_eq!(parsed4.orca.bot_id.as_deref(), Some("bot_pm_2"));
-        assert_eq!(updated_bot.matches("bot_id = ").count(), 1);
-
-        let to_hub = set_agent_mode_in_toml(&updated_bot, AgentMode::OrcaHub).unwrap();
-        let parsed5: AgentConfig = toml::from_str(&to_hub).unwrap();
-        assert_eq!(parsed5.agent.mode, AgentMode::OrcaHub);
-        assert!(parsed5.agent.mode.uses_orca());
-        assert_eq!(parsed5.feishu.as_ref().unwrap().card.mode, "streaming");
-    }
-
     fn make_event(kind: notify::EventKind, paths: Vec<PathBuf>) -> notify::Event {
         notify::Event {
             kind,
@@ -1016,7 +573,6 @@ theme = "auto"
     fn reload_filters_reject_all_access_event_variants() {
         use notify::EventKind;
         use notify::event::{AccessKind, AccessMode};
-        use std::ffi::OsStr;
 
         let access_kinds = [
             AccessKind::Any,
@@ -1033,8 +589,7 @@ theme = "auto"
             AccessKind::Close(AccessMode::Other),
             AccessKind::Other,
         ];
-        let creds_name = OsStr::new("creds.json");
-        let files = ["agent.toml", "agent.md", "creds.json"];
+        let files = ["agent.toml", "agent.md"];
 
         for kind in access_kinds {
             for file in files {
@@ -1042,14 +597,6 @@ theme = "auto"
                 assert!(
                     !is_agent_bundle_reload_event(&ev),
                     "bundle filter accepted {kind:?} for {file}"
-                );
-                assert!(
-                    !is_orca_reload_event(&ev, Some(creds_name)),
-                    "orca filter (with creds) accepted {kind:?} for {file}"
-                );
-                assert!(
-                    !is_orca_reload_event(&ev, None),
-                    "orca filter (no creds) accepted {kind:?} for {file}"
                 );
             }
         }
@@ -1059,7 +606,6 @@ theme = "auto"
     fn reload_filters_accept_writes_and_renames_only_for_watched_names() {
         use notify::EventKind;
         use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
-        use std::ffi::OsStr;
 
         let write_kinds = [
             EventKind::Modify(ModifyKind::Data(DataChange::Any)),
@@ -1070,7 +616,6 @@ theme = "auto"
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
         ];
-        let creds_name = OsStr::new("creds.json");
 
         for kind in write_kinds {
             // Watched files
@@ -1081,13 +626,6 @@ theme = "auto"
                     "bundle filter rejected {kind:?} for {file}"
                 );
             }
-            for file in ["agent.toml", "creds.json"] {
-                let ev = make_event(kind, vec![PathBuf::from("/tmp/agent").join(file)]);
-                assert!(
-                    is_orca_reload_event(&ev, Some(creds_name)),
-                    "orca filter rejected {kind:?} for {file}"
-                );
-            }
 
             // Unrelated files
             for file in ["notes.txt", ".agent.toml.tmp"] {
@@ -1096,31 +634,13 @@ theme = "auto"
                     !is_agent_bundle_reload_event(&ev),
                     "bundle filter accepted unrelated {file} for {kind:?}"
                 );
-                assert!(
-                    !is_orca_reload_event(&ev, Some(creds_name)),
-                    "orca filter accepted unrelated {file} for {kind:?}"
-                );
             }
-
-            // agent.md is not watched by orca when creds_name != "agent.md"
-            let md_ev = make_event(kind, vec![PathBuf::from("/tmp/agent/agent.md")]);
-            assert!(!is_orca_reload_event(&md_ev, Some(creds_name)));
-            assert!(!is_orca_reload_event(&md_ev, None));
-
-            // creds.json is ignored when creds_name is None
-            let creds_ev = make_event(kind, vec![PathBuf::from("/tmp/agent/creds.json")]);
-            assert!(!is_orca_reload_event(&creds_ev, None));
 
             // Empty paths and paths without file_name()
             assert!(!is_agent_bundle_reload_event(&make_event(kind, vec![])));
-            assert!(!is_orca_reload_event(
-                &make_event(kind, vec![]),
-                Some(creds_name)
-            ));
             for nameless in [PathBuf::from("/"), PathBuf::from("..")] {
                 let ev = make_event(kind, vec![nameless]);
                 assert!(!is_agent_bundle_reload_event(&ev));
-                assert!(!is_orca_reload_event(&ev, Some(creds_name)));
             }
         }
 
@@ -1133,8 +653,6 @@ theme = "auto"
             ],
         );
         assert!(is_agent_bundle_reload_event(&rename_ev));
-        assert!(is_orca_reload_event(&rename_ev, Some(creds_name)));
-        assert!(is_orca_reload_event(&rename_ev, None));
     }
 
     #[test]

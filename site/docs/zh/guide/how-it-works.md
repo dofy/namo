@@ -1,10 +1,10 @@
-# native 模式
+# 工作原理
 
-`native` 是默认模式。Namo 自己当助手：它持有飞书连接，用本机引擎执行每一轮对话，并渲染流式卡片。
+Namo 持有飞书/Lark 长连接，用本机引擎执行每一轮对话，并渲染自适应流式卡片。
 
 ```toml
 [agent]
-mode = "native"
+id = "mimi"
 engine = "agy"     # agy | claude | codex | opencode | gemini | 任意 provider id
 ```
 
@@ -41,7 +41,7 @@ engine = "agy"     # agy | claude | codex | opencode | gemini | 任意 provider 
 
 ## 触发器
 
-`native` 模式运行存储在 SQLite 中的持久化触发器。`namo up` 轮询它们，并把结果发到飞书：
+Namo 运行存储在 SQLite 中的持久化触发器。`namo up` 轮询它们，并把结果发到飞书：
 
 ```bash
 namo wait timer --in 15m --prompt "检查部署状态"
@@ -57,15 +57,12 @@ namo cron add "@morning" --prompt "发送每日站会摘要"
 
 | 指令 | 作用 |
 |---|---|
-| `/status` | 查看模式、引擎、模型及来源、会话轮数、卡片配置和工作目录。 |
+| `/status` | 查看引擎、模型及来源、会话轮数、卡片配置和工作目录。 |
 | `/engine <name>` | 为当前会话切换引擎（`agy`、`claude`、`codex` 或自定义 provider）。 |
 | `/model <name\|default>` | 设置或恢复当前会话的模型。 |
 | `/reset`、`/new` | 清空当前会话上下文。 |
-| `/mode …` | 切换模式，见[切换模式](./#switch-modes)。 |
 
 模型依次取当前聊天的 `/model` 设置、`[agent].model`、引擎默认值（未提供名称时显示 `unknown`）。如果引擎在会话初始化时报告了实际模型，`/status` 优先显示它；与请求值不同时，两者都会显示。
-
-除经核验的聊天切换外，实例模式或配置的 Orca Bot 变化时会[私信提醒已配对机主](./#owner-alerts)。聊天中的 `/engine` 和 `/model` 设置不会触发提醒。
 
 ## 在终端里使用
 
