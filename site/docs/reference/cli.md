@@ -7,11 +7,10 @@ Run `namo <command> --help` for the full flag list of any command. Commands that
 ```bash
 namo                                    # welcome summary: engines, agent, daemon status
 namo init [<dir>] [--id <id>] [--name "<display_name>"] [--engine <eng>] \
-          [--mode native|orca-hub|orca] [--allow-user <ou_xxx>]... [--yes]
+          [--allow-user <ou_xxx>]... [--yes]
 namo up [--dir <dir>] [--feishu <creds.json>] [--allow-user <ou_xxx>]...
-namo mode [native|orca-hub|orca] [--bot <name|id>] [--dir <dir>]
-namo status [--dir <dir>]               # local daemon and direct binding
-namo doctor [--dir <dir>] [--json]      # engines, CLI tools, Feishu auth, DB, daemon, Orca
+namo status [--dir <dir>]               # local daemon status
+namo doctor [--dir <dir>] [--json]      # engines, CLI tools, Feishu auth, DB, daemon
 namo version
 ```
 
@@ -20,9 +19,8 @@ namo version
 | `namo` | Welcome summary: detected engines, the current agent, and daemon status. |
 | `namo init` | Guided setup for a new agent directory (default `~/namo-agents/namo`). Detects installed engines and the Feishu credentials. `--yes` accepts the detected defaults without prompts. |
 | `namo up` | Run the single-process daemon: Feishu WebSocket, CardKit 2.0 cards, hot-reload, IPC, and the `wait` / `cron` poller. |
-| `namo mode` | Show the mode and Orca availability, or switch mode. A running `namo up` switches live. |
-| `namo status` | Ask the local daemon for its status. In direct mode, compare the configured and linked bots and check for a failed reload. |
-| `namo doctor` | Check engines, CLI tools, Feishu credentials, the database, the daemon, and Orca. |
+| `namo status` | Ask the local daemon for its status. |
+| `namo doctor` | Check engines, CLI tools, Feishu credentials, the database, and the daemon. |
 | `namo version` | Print the version. |
 
 ## Chat and messaging
@@ -34,7 +32,7 @@ namo chat [--dir <dir>] [--engine <eng>] [--model <model>] ["<single-shot prompt
 # One-shot call to any engine; no agent directory needed
 namo run <engine> [--model <model>] [--dir <workdir>] [--instance <env-id>] -- "<prompt>"
 
-# Send a prompt to the running daemon over Unix IPC (native and orca-hub)
+# Send a prompt to the running daemon over Unix IPC
 namo ask "<prompt>" [--chat <oc_xxx>] [--dir <dir>]
 
 # Send a zero-token notification, image, or card to Feishu
@@ -64,7 +62,7 @@ namo inbox [--all] [--release <id>] [--dir <dir>]              # messages from u
 
 ## Triggers {#triggers}
 
-`wait` and `cron` work in `native` mode. Triggers are stored in SQLite, and `namo up` polls them.
+Triggers are stored in SQLite, and `namo up` polls them.
 
 ```bash
 namo wait timer  --in 15m --prompt "Check deployment" [--chat <oc_xxx>]      # or --at <RFC3339>

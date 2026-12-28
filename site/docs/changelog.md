@@ -2,6 +2,14 @@
 
 Full notes, assets, and checksums for each version are on [GitHub Releases](https://github.com/dofy/namo/releases). The current version is **v%NAMO_VERSION%**.
 
+## v2.1.0 {#v2-1-0}
+
+[Release notes](https://github.com/dofy/namo/releases/tag/v2.1.0)
+
+- Remove runtime `mode` switching (`namo mode`, `namo init --mode`, `[agent].mode`, `/mode`) and all Orca / Orca Hub integration (`[orca]`, RPC bridge, direct handoff).
+- Focus Namo on its single-process native runtime: local engines, `agent.md`, Markdown memory, adaptive CardKit 2.0 cards, `wait`/`cron` triggers, and `namo spawn` worktrees.
+- Update READMEs, CLI docs, and the website to reflect the simplified architecture.
+
 ## v2.0.8 {#v2-0-8}
 
 [Release notes](https://github.com/dofy/namo/releases/tag/v2.0.8)

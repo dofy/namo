@@ -15,11 +15,10 @@ const RELEASE_URL = `${REPO}/releases/tag/v${version}`
 function nav(lang: 'en' | 'zh'): DefaultTheme.NavItem[] {
   const p = lang === 'zh' ? '/zh' : ''
   const t = lang === 'zh'
-    ? { guide: '指南', modes: '运行模式', reference: '参考', config: '配置', cli: 'CLI', changelog: '更新日志', faq: '常见问题', release: '发布说明' }
-    : { guide: 'Guide', modes: 'Run modes', reference: 'Reference', config: 'Configuration', cli: 'CLI', changelog: 'Changelog', faq: 'FAQ', release: 'Release notes' }
+    ? { guide: '指南', reference: '参考', config: '配置', cli: 'CLI', changelog: '更新日志', faq: '常见问题', release: '发布说明' }
+    : { guide: 'Guide', reference: 'Reference', config: 'Configuration', cli: 'CLI', changelog: 'Changelog', faq: 'FAQ', release: 'Release notes' }
   return [
     { text: t.guide, link: `${p}/guide/quick-start`, activeMatch: `^${p}/guide/` },
-    { text: t.modes, link: `${p}/modes/`, activeMatch: `^${p}/modes/` },
     {
       text: t.reference,
       activeMatch: `^${p}/reference/`,
@@ -44,16 +43,10 @@ function sidebar(lang: 'en' | 'zh'): DefaultTheme.Sidebar {
   const zh = lang === 'zh'
   return [
     {
-      text: zh ? '开始' : 'Getting started',
-      items: [{ text: zh ? '快速开始' : 'Quick start', link: `${p}/guide/quick-start` }],
-    },
-    {
-      text: zh ? '运行模式' : 'Run modes',
+      text: zh ? '指南' : 'Guide',
       items: [
-        { text: zh ? '概览' : 'Overview', link: `${p}/modes/` },
-        { text: 'native', link: `${p}/modes/native` },
-        { text: 'orca-hub', link: `${p}/modes/orca-hub` },
-        { text: 'orca', link: `${p}/modes/orca` },
+        { text: zh ? '快速开始' : 'Quick start', link: `${p}/guide/quick-start` },
+        { text: zh ? '工作原理' : 'How it works', link: `${p}/guide/how-it-works` },
       ],
     },
     {

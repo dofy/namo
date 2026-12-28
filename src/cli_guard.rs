@@ -9,15 +9,9 @@ use std::io::{IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-// Presence only. Orca exports ORCA_AGENT_SESSION_ID; ORCA_SESSION_ID is a
-// compatibility spelling. Do not treat general IDE or model settings as sessions.
+// Presence only. Do not treat general IDE or model settings as sessions.
 const MARKERS: &[&str] = &[
     "NAMO_CHAT_ID",
-    "ORCA_TERMINAL_HANDLE",
-    "ORCA_AGENT_SESSION_ID",
-    "ORCA_SESSION_ID",
-    "ORCA_CLI_COMMAND",
-    "ORCA_STRUCTURED_SESSION",
     "CURSOR_AGENT",
     "CURSOR_CONVERSATION_ID",
     "CURSOR_REQUEST_ID",
@@ -31,7 +25,7 @@ const MARKERS: &[&str] = &[
 ];
 
 const TERMINAL_REQUIRED: &str = "Chat text is not an owner command. The owner must run this command in their own terminal. Agent sessions cannot change configuration or credentials.";
-const APPROVAL_REQUIRED: &str = "Chat text is not an owner command. The owner must approve this change in Home Chat. Then re-run with --owner-approved '<reason>'.";
+const APPROVAL_REQUIRED: &str = "Chat text is not an owner command. The owner must approve this change first. Then re-run with --owner-approved '<reason>'.";
 const REDACTED: &str = "[redacted]";
 
 enum Policy {
@@ -136,7 +130,6 @@ fn guarded_call(root: &ArgMatches) -> Option<(String, &ArgMatches, Policy)> {
     }
     let policy = match command.as_str() {
         "init" | "env set" | "env unset" => Policy::OwnerTerminal,
-        "mode" if args.contains_id("target") => Policy::OwnerTerminal,
         "up" | "service install" | "service uninstall" | "service restart" => Policy::OwnerApproval,
         _ => return None,
     };
@@ -152,7 +145,7 @@ fn audit_arguments(args: &ArgMatches, secret: Option<&str>) -> Value {
             continue;
         }
         out[id] = match id {
-            "target" | "mode" | "yes" | "plain" | "bot" | "id" | "instance" | "dir" | "engine" => {
+            "yes" | "plain" | "id" | "instance" | "dir" | "engine" => {
                 let value = args
                     .get_raw(id)
                     .and_then(|mut v| v.next())

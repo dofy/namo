@@ -7,9 +7,9 @@ Namo reads two kinds of files:
 
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # mode, engine, access, Feishu, card, and Orca settings
-├── agent.md     # persona and rules (native mode)
-├── memory/      # Markdown memory (native mode)
+├── agent.toml   # engine, access, Feishu, and card settings
+├── agent.md     # persona and rules
+├── memory/      # Markdown memory
 └── assets/      # optional PNG/GIF avatars
 ```
 
@@ -21,7 +21,6 @@ The full annotated template is [examples/agent.toml](https://github.com/dofy/nam
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"               # native (default) | orca-hub | orca   (aliases: agent, hub)
 persona = "agent.md"
 engine = "agy"                # agy | claude | codex | opencode | gemini | any provider id
 # model = "claude-sonnet-4-5"
@@ -32,7 +31,7 @@ concurrency = 4               # max concurrent turns across chats
 turn_timeout_secs = 600
 memory_dir = "memory"
 
-[access]                      # applies in native and orca-hub modes
+[access]
 allow_users = ["ou_xxxxxxxx"] # app-specific Feishu open_ids
 allow_chats = []
 allow_all = false
@@ -44,10 +43,6 @@ credentials = "~/.namo/feishu-creds.json"
 domain = "feishu"             # feishu (open.feishu.cn) | lark (open.larksuite.com)
 coalesce_ms = 1200            # merge rapid messages from the same sender
 download_attachments = true
-
-[orca]                        # used by orca-hub and orca modes
-launch = "serve"              # when no Orca is running: serve (default) | desktop | none
-# bot_id = ""                 # orca mode: pin an Orca bot (also set by `namo mode orca --bot`)
 ```
 
 ### `[agent]`
@@ -56,7 +51,6 @@ launch = "serve"              # when no Orca is running: serve (default) | deskt
 |---|---|---|
 | `id` | required | Agent ID. Used for the database, IPC socket, and env store. |
 | `display_name` | `"Namo"` | Name on Feishu cards. |
-| `mode` | `"native"` | `native`, `orca-hub`, or `orca`. See [Run modes](/modes/). |
 | `persona` | `"agent.md"` | Persona file, relative to the agent directory. |
 | `engine` | `"agy"` | Built-in engine or a provider ID from `providers.toml`. |
 | `model` | engine default | Model override. Chats can change it with `/model`. |
@@ -68,8 +62,6 @@ launch = "serve"              # when no Orca is running: serve (default) | deskt
 | `memory_dir` | `"memory"` | Markdown memory directory. Namo injects up to 24 KB and 250 lines. |
 
 ### `[access]`
-
-Used in `native` and `orca-hub` modes. In `orca` mode, Orca pairing replaces it.
 
 | Key | Default | Description |
 |---|---|---|
@@ -90,25 +82,7 @@ Used in `native` and `orca-hub` modes. In `orca` mode, Orca pairing replaces it.
 | `coalesce_ms` | `1200` | Merge rapid messages from the same sender within this window. |
 | `download_attachments` | `true` | Download incoming images and files so the engine can read them. |
 
-### `[orca]` {#orca}
-
-Used by `orca-hub` and `orca`. Namo always attaches to a running Orca first (`Orca.app` or `orca serve`). These keys control what happens otherwise.
-
-| Key | Default | Description |
-|---|---|---|
-| `launch` | `"serve"` | Fallback when no Orca is running: `serve` starts `orca serve`, `desktop` opens `Orca.app`, `none` fails. |
-| `binary` | auto | Path to the `orca` CLI. |
-| `user_data_path` | Orca default | Orca `userData` directory. Omit it to share `Orca.app`'s profile. |
-| `bot_id` | none | `orca` mode: the Orca bot to bind. If unset, Namo matches by `app_id`, then by `display_name` or `id`, or creates a bot. |
-| `bot_agent` | Orca default | Agent for bots that Namo creates, and the default for `/new` in `orca-hub`. |
-| `use_orcad` | `false` | Run the pure-Node `orcad` runtime (useful on headless macOS over SSH). |
-| `serve_args` | `[]` | Extra arguments when Namo starts `orca serve`. |
-| `disconnect_on_stop` | `true` | `orca` mode: disconnect Orca's Lark connection when `namo up` stops or switches mode. |
-| `poll_interval_secs` | `15` | Health check interval for the Orca runtime and Feishu connection. |
-
 ## Cards (`[feishu.card]`) {#cards}
-
-Used in `native` and `orca-hub` modes.
 
 ```toml
 [feishu.card]

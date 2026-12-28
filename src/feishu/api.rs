@@ -30,10 +30,6 @@ impl FeishuApi {
         }
     }
 
-    pub(crate) fn app_id(&self) -> &str {
-        self.creds.app_id.trim()
-    }
-
     pub async fn tenant_token(&self) -> Result<String> {
         {
             let guard = self.token_cache.lock().await;
@@ -340,88 +336,6 @@ impl FeishuApi {
         }
         tokio::fs::write(dest, &bytes).await?;
         Ok(())
-    }
-
-    /// Fetch only the metadata used to revalidate a legacy handoff candidate.
-    /// IDs come from local storage and must remain a single URL segment.
-    async fn origin_metadata(&self, kind: &str, id: &str) -> Result<Value> {
-        anyhow::ensure!(
-            !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
-            "invalid Feishu resource ID"
-        );
-        let tok = self.tenant_token().await?;
-        let url = format!("{}/open-apis/im/v1/{kind}/{id}", self.api_host);
-        let response: Value = self
-            .http
-            .get(url)
-            .bearer_auth(&tok)
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        check_code(&response, "Feishu origin lookup")?;
-        Ok(response["data"].clone())
-    }
-
-    pub(crate) async fn is_private_chat(&self, chat: &str) -> Result<bool> {
-        let data = self.origin_metadata("chats", chat).await?;
-        anyhow::ensure!(
-            data.get("chat_id").is_none_or(|id| id == chat)
-                && data.get("app_id").is_none_or(|id| id == self.app_id()),
-            "chat identity mismatch"
-        );
-        match data["chat_mode"].as_str() {
-            Some("p2p") => Ok(true),
-            Some("group" | "topic") => Ok(false),
-            _ => bail!("unknown chat type"),
-        }
-    }
-
-    pub(crate) async fn message_by_id(&self, id: &str) -> Result<Value> {
-        let data = self.origin_metadata("messages", id).await?;
-        let items = data["items"].as_array().context("missing message")?;
-        let [item] = items.as_slice() else {
-            bail!("ambiguous message")
-        };
-        anyhow::ensure!(item["message_id"] == id, "message identity mismatch");
-        Ok(item.clone())
-    }
-
-    pub async fn list_recent_messages(&self, chat_id: &str, page_size: usize) -> Result<Vec<Value>> {
-        let tok = self.tenant_token().await?;
-        let url = format!("{}/open-apis/im/v1/messages", self.api_host);
-        let resp: Value = self
-            .http
-            .get(&url)
-            .bearer_auth(&tok)
-            .query(&[
-                ("container_id_type", "chat"),
-                ("container_id", chat_id),
-                ("sort_type", "ByCreateTimeDesc"),
-                ("page_size", &page_size.clamp(1, 20).to_string()),
-            ])
-            .send()
-            .await?
-            .json()
-            .await?;
-        check_code(&resp, "im/v1/messages list")?;
-        Ok(resp
-            .pointer("/data/items")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    pub async fn send_markdown_post(&self, chat_id: &str, markdown: &str) -> Result<String> {
-        let content = serde_json::to_string(&json!({
-            "zh_cn": { "content": [[{ "tag": "md", "text": markdown }]] }
-        }))?;
-        self.send_message("chat_id", chat_id, "post", &content).await
     }
 
     pub async fn upload_image(&self, path: &Path) -> Result<String> {

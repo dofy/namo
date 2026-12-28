@@ -7,9 +7,9 @@ Namo 读取两类文件：
 
 ```text
 ~/namo-agents/mimi/
-├── agent.toml   # 模式、引擎、访问控制、飞书、卡片与 Orca 设置
-├── agent.md     # 人格与规则（native 模式）
-├── memory/      # Markdown 记忆（native 模式）
+├── agent.toml   # 引擎、访问控制、飞书与卡片设置
+├── agent.md     # 人格与规则
+├── memory/      # Markdown 记忆
 └── assets/      # 可选 PNG/GIF 头像
 ```
 
@@ -21,7 +21,6 @@ Namo 读取两类文件：
 [agent]
 id = "mimi"
 display_name = "🍯 MiMi"
-mode = "native"               # native（默认）| orca-hub | orca（别名：agent、hub）
 persona = "agent.md"
 engine = "agy"                # agy | claude | codex | opencode | gemini | 任意 provider id
 # model = "claude-sonnet-4-5"
@@ -32,7 +31,7 @@ concurrency = 4               # 跨会话最大并发轮数
 turn_timeout_secs = 600
 memory_dir = "memory"
 
-[access]                      # native 与 orca-hub 模式生效
+[access]
 allow_users = ["ou_xxxxxxxx"] # 应用维度的飞书 open_id
 allow_chats = []
 allow_all = false
@@ -44,10 +43,6 @@ credentials = "~/.namo/feishu-creds.json"
 domain = "feishu"             # feishu（open.feishu.cn）| lark（open.larksuite.com）
 coalesce_ms = 1200            # 合并同一发送者的连续消息
 download_attachments = true
-
-[orca]                        # orca-hub 与 orca 模式使用
-launch = "serve"              # 没有运行中的 Orca 时：serve（默认）| desktop | none
-# bot_id = ""                 # orca 模式：固定绑定的 Orca Bot（`namo mode orca --bot` 也会写入）
 ```
 
 ### `[agent]`
@@ -56,7 +51,6 @@ launch = "serve"              # 没有运行中的 Orca 时：serve（默认）|
 |---|---|---|
 | `id` | 必填 | Agent ID，用于数据库、IPC socket 和环境变量存储。 |
 | `display_name` | `"Namo"` | 飞书卡片上显示的名称。 |
-| `mode` | `"native"` | `native`、`orca-hub` 或 `orca`，见[运行模式](/zh/modes/)。 |
 | `persona` | `"agent.md"` | 人格文件，相对 Agent 目录。 |
 | `engine` | `"agy"` | 内置引擎或 `providers.toml` 中的 provider ID。 |
 | `model` | 引擎默认 | 模型覆盖。会话中可用 `/model` 修改。 |
@@ -68,8 +62,6 @@ launch = "serve"              # 没有运行中的 Orca 时：serve（默认）|
 | `memory_dir` | `"memory"` | Markdown 记忆目录。Namo 最多注入 24 KB、250 行。 |
 
 ### `[access]`
-
-用于 `native` 与 `orca-hub` 模式。`orca` 模式由 Orca 配对代替。
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
@@ -90,25 +82,7 @@ launch = "serve"              # 没有运行中的 Orca 时：serve（默认）|
 | `coalesce_ms` | `1200` | 在该时间窗口内合并同一发送者的连续消息。 |
 | `download_attachments` | `true` | 下载收到的图片和文件，供引擎读取。 |
 
-### `[orca]` {#orca}
-
-`orca-hub` 与 `orca` 模式使用。Namo 总是优先连接已运行的 Orca（`Orca.app` 或 `orca serve`），以下配置决定其他情况下的行为。
-
-| 配置项 | 默认值 | 说明 |
-|---|---|---|
-| `launch` | `"serve"` | 没有运行中的 Orca 时：`serve` 启动 `orca serve`，`desktop` 打开 `Orca.app`，`none` 直接报错。 |
-| `binary` | 自动查找 | `orca` CLI 路径。 |
-| `user_data_path` | Orca 默认 | Orca `userData` 目录。省略即与 `Orca.app` 共用配置。 |
-| `bot_id` | 无 | `orca` 模式：要绑定的 Orca Bot。未设置时按 `app_id` 匹配，再按 `display_name` 或 `id` 匹配，都没有则自动创建。 |
-| `bot_agent` | Orca 默认 | Namo 自动创建 Bot 时使用的 Agent，也是 `orca-hub` 中 `/new` 的默认 Agent。 |
-| `use_orcad` | `false` | 使用纯 Node 的 `orcad` 运行时（适合通过 SSH 访问的无界面 macOS）。 |
-| `serve_args` | `[]` | Namo 启动 `orca serve` 时追加的参数。 |
-| `disconnect_on_stop` | `true` | `orca` 模式：`namo up` 停止或切换模式时断开 Orca 的 Lark 连接。 |
-| `poll_interval_secs` | `15` | Orca 运行时与飞书连接的健康检查间隔（秒）。 |
-
 ## 卡片（`[feishu.card]`） {#cards}
-
-用于 `native` 与 `orca-hub` 模式。
 
 ```toml
 [feishu.card]

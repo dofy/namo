@@ -6,26 +6,24 @@ use tokio::net::UnixListener;
 use tokio::process::Command;
 
 #[tokio::test]
-async fn status_and_doctor_show_the_same_local_binding_warning() {
+async fn status_and_doctor_show_the_same_daemon_detail() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(
         dir.join("agent.toml"),
-        "[agent]\nid = 'test'\ndisplay_name = 'Test'\nmode = 'orca'\n",
+        "[agent]\nid = 'test'\ndisplay_name = 'Test'\nengine = 'agy'\n",
     )
     .unwrap();
     let state = dir.join("instances/test");
     fs::create_dir_all(&state).unwrap();
     let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
-    let detail = "orca: ws=connected configured=New (a) linked=Old (b)\nERROR: Orca binding mismatch after reload; re-run with the intended bot, or restore agent.toml.";
+    let detail = "ws=connected engine=agy";
     for args in [&["status"][..], &["doctor"], &["doctor", "--json"]] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_namo"));
         cmd.args(args)
             .env("HOME", dir)
             .env("NAMO_HOME", dir)
-            .env("NAMO_AGENT_DIR", dir)
-            .env("ORCA_USER_DATA_PATH", dir.join("orca"))
-            .env("ORCA_AGENT_SESSION_ID", "fixture");
+            .env("NAMO_AGENT_DIR", dir);
         let reply = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
@@ -53,6 +51,8 @@ async fn status_and_doctor_show_the_same_local_binding_warning() {
         if args.contains(&"--json") {
             let report: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(report["agent"]["daemon_detail"], detail);
+            assert!(report["agent"].get("mode").is_none());
+            assert!(report["agent"].get("orca").is_none());
         } else {
             assert!(text.contains(detail));
         }

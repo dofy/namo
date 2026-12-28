@@ -2,6 +2,14 @@
 
 每个版本的完整说明、安装包和校验文件见 [GitHub Releases](https://github.com/dofy/namo/releases)。当前版本为 **v%NAMO_VERSION%**。
 
+## v2.1.0 {#v2-1-0}
+
+[发布说明](https://github.com/dofy/namo/releases/tag/v2.1.0)
+
+- 移除运行模式切换（`namo mode`、`namo init --mode`、`[agent].mode`、`/mode`）以及全部 Orca / Orca Hub 接入逻辑（`[orca]`、RPC 桥接与直连移交）。
+- 聚焦单进程原生运行时：本机多引擎、`agent.md`、Markdown 记忆、自适应 CardKit 2.0 卡片、`wait`/`cron` 触发器与 `namo spawn` worktree 会话。
+- 同步精简 README、CLI 手册与文档站内容。
+
 ## v2.0.8 {#v2-0-8}
 
 [发布说明](https://github.com/dofy/namo/releases/tag/v2.0.8)

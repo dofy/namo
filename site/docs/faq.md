@@ -1,6 +1,6 @@
 # FAQ & troubleshooting
 
-Start with `namo doctor --dir <agent-dir>`. It checks engines, CLI tools, Feishu credentials, the database, the daemon, and Orca, and it prints what is missing.
+Start with `namo doctor --dir <agent-dir>`. It checks engines, CLI tools, Feishu credentials, the database, and the daemon, and it prints what is missing.
 
 ## The bot does not reply
 
@@ -34,24 +34,6 @@ Streaming needs CardKit 2.0 and the `cardkit:card:read` and `cardkit:card:write`
 ## My HTTP gateway returns 400 or 422
 
 Some OpenAI-compatible gateways reject `stream_options`. Namo retries once without it when the error names `stream_options` or `include_usage`. To skip the failed first request, set `stream_options = false` on the provider. See [Providers](/reference/configuration#providers).
-
-## A switch to orca-hub or orca rolls back
-
-Namo rolls back when it cannot reach Orca. Check that:
-
-- Orca is running (`Orca.app` or `orca serve`), or `[orca].launch` is `serve` or `desktop`, not `none`.
-- The `orca` CLI is on `PATH`, or `[orca].binary` points to it.
-- On a headless Mac over SSH, `use_orcad = true` is set.
-
-The chat shows the error from the failed switch.
-
-## orca mode asks for a pairing code
-
-The first time Namo links a new `app_id`, send `pair <code>` in a private chat with the bot. When you switched from Feishu, Namo posts the code in that chat. When you switched from the CLI, the `namo up` log shows it. See [orca mode](/modes/orca#pairing).
-
-## In orca-hub, my message did not reach the session
-
-Orca can send messages only to `chat` sessions. For a terminal session, run `/new <project>` to open a chat session. Use `/status` to see the selected target.
 
 ## Where does Namo keep its data?
 

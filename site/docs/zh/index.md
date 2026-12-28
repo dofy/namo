@@ -6,7 +6,7 @@ titleTemplate: 把飞书/Lark 机器人变成本地 AI 助手
 hero:
   name: Namo
   text: 把飞书/Lark 机器人变成你的本地 AI 助手
-  tagline: 一个 Rust 二进制文件。跑你自己的引擎，或把同一个机器人路由到任意 Orca 项目、会话或 Bot。
+  tagline: 一个 Rust 二进制文件。自带本地引擎、人格设定、Markdown 记忆与自适应 CardKit 2.0 卡片。
   image:
     src: /images/namo-logo.webp
     alt: Namo 标志
@@ -15,25 +15,25 @@ hero:
       text: 快速开始
       link: /zh/guide/quick-start
     - theme: alt
-      text: 运行模式
-      link: /zh/modes/
+      text: 工作原理
+      link: /zh/guide/how-it-works
     - theme: alt
       text: GitHub
       link: https://github.com/dofy/namo
 
 features:
-  - title: native
-    details: Namo 自己当助手。使用本机引擎（agy、claude、codex、任意 CLI 或 HTTP provider）、agent.md 里的人格设定和 Markdown 记忆，支持 wait 与 cron 触发器。
-    link: /zh/modes/native
-    linkText: 默认模式
-  - title: orca-hub
-    details: 用一个飞书机器人远程操控所有 Orca 项目、会话和 Bot。指令零 token，一句话切换并发问，卡片由 Namo 流式渲染。
-    link: /zh/modes/orca-hub
-    linkText: 路由到 Orca
-  - title: orca
-    details: 把机器人交给某个 Orca Bot，使用 Orca 原生的飞书体验（它自己的卡片、审批按钮和话题）。Namo 接好之后只负责监控。
-    link: /zh/modes/orca
-    linkText: 移交给 Orca
+  - title: 开放多引擎框架
+    details: 内置 agy、claude、codex 流式驱动，并在 providers.toml 支持任意 PTY/单次 CLI 或 OpenAI 兼容 HTTP 接口。
+    link: /zh/reference/configuration#providers
+    linkText: Provider 配置
+  - title: 一个目录即一个 Agent
+    details: agent.toml、agent.md 与 memory/ 定义全部行为，保存即热重载，飞书长连接不断开。
+    link: /zh/guide/how-it-works
+    linkText: 工作原理
+  - title: 持久化触发器与 Worktree
+    details: 内置 SQLite wait 与 cron 触发器，以及通过 namo spawn 在隔离 Git worktree 中运行的后台编码 Agent。
+    link: /zh/reference/cli#triggers
+    linkText: CLI 手册
 ---
 
 ## 自适应飞书卡片
@@ -44,19 +44,13 @@ features:
 
 ## 其余的事交给 CLI
 
-<p class="lead">引导式 <code>namo init</code>、实时切换模式、带思考过程和工具步骤的终端对话、单次调用任意引擎，以及在 Git worktree 里运行的后台编码 Agent。</p>
+<p class="lead">引导式 <code>namo init</code>、带思考过程和工具步骤的终端对话、单次调用任意引擎，以及在 Git worktree 里运行的后台编码 Agent。</p>
 
-<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI 欢迎屏、模式切换与终端对话" width="1000" height="1000" loading="lazy" />
-
-## 一个机器人，三种模式
-
-<p class="lead">三种模式共用同一套飞书机器人凭据。在飞书里发 <code>/mode …</code>、直接说，或用 <code>namo mode …</code> 切换。切换失败自动回退。</p>
-
-<img class="shot" src="/images/runtime-modes.zh-CN.webp" alt="Namo 运行模式：native、orca-hub、orca" width="1440" height="890" loading="lazy" />
+<img class="shot narrow" src="/images/cli-preview.webp" alt="Namo CLI 欢迎屏与终端对话" width="1000" height="1000" loading="lazy" />
 
 <div class="links">
   <a href="/zh/guide/quick-start">安装 Namo →</a>
-  <a href="/zh/modes/">对比运行模式 →</a>
+  <a href="/zh/guide/how-it-works">工作原理 →</a>
   <a href="/zh/reference/configuration">配置参考 →</a>
   <a href="https://github.com/dofy/namo">GitHub 源码 →</a>
 </div>
